@@ -319,6 +319,23 @@ test('unapproved keys are disabled after 24 hours', { skip: !DB && 'set TEST_DAT
   await auto.tick();
   const { rows: [r] } = await s.db.query('SELECT status, disabled_at FROM hl_agent_keys WHERE account_id = $1', [b.id]);
   assert.equal(r.status, 'unused'); assert.ok(r.disabled_at);
+  // The signing service out of reach: KMS disables the version all the same; it counts as disabled only once the signing
+  // service has recorded the end too, at a later pass (#255 review).
+  const c = await account(s.db);
+  const agentC = await agentKeyFor(c);
+  await s.db.query(`UPDATE hl_agent_keys SET created_at = now() - interval '25 hours' WHERE account_id = $1`, [c.id]);
+  const signerClient = require('../src/signer/client');
+  const endHsmKey = signerClient.endHsmKey;
+  const ends = [];
+  signerClient.endHsmKey = async b => { ends.push(b.key_version); throw new signerClient.SignerUnavailable('the signing service did not answer'); };
+  try { await auto.tick(); } finally { signerClient.endHsmKey = endHsmKey; }
+  assert.equal(ends.length, 1, 'the signing service was asked');
+  assert.equal(s.kms.stateOf(agentC), 'DISABLED', 'disabled in KMS without the signing service');
+  const notYet = (await s.db.query('SELECT disabled_at FROM hl_agent_keys WHERE account_id = $1', [c.id])).rows[0];
+  assert.equal(notYet.disabled_at, null, 'not counted as disabled until the signing service records it');
+  await auto.tick();
+  const done = (await s.db.query('SELECT disabled_at FROM hl_agent_keys WHERE account_id = $1', [c.id])).rows[0];
+  assert.ok(done.disabled_at, 'counted once the signing service has it');
 
 });
 

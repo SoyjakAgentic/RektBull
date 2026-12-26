@@ -278,13 +278,16 @@ async function retire() {
     try {
       // A request KMS never made has nothing to disable; one KMS made after this row's last read is found by its name.
       const version = row.key_version || `${keyName(row)}/cryptoKeyVersions/1`;
-      // The signing service records the end first, for good: a version enabled again in KMS later never signs (SG2-7).
-      await signerClient.endHsmKey({ key_version: version, why: `its grant ended (${row.status})` });
+      // Both, each whatever the other does: the signing service records the end, for good, so a version enabled again in
+      // KMS later never signs (SG2-7); KMS disables it, so it signs nothing now even while the signing service can't be
+      // reached (#255 review). The key counts as disabled only once both are done; the next pass retries either.
+      const ended = await signerClient.endHsmKey({ key_version: version, why: `its grant ended (${row.status})` }).then(() => null, err => err);
       try {
         await disable(version);
       } catch (err) {
         if (grpcCode(err) !== NOT_FOUND || row.key_version) throw err; // a key that was never made
       }
+      if (ended) throw ended;
       await db.query('UPDATE hl_agent_keys SET disabled_at = now() WHERE id = $1', [row.id]);
       logger.info('hyperliquid agent key disabled', { key: row.id, status: row.status });
     } catch (err) {

@@ -256,7 +256,9 @@ signed: an open only within 10 minutes of signing, under the terms it was signed
 a stop-loss, a cancel or a sweep at any time). Each order, stop-loss and cancel names the trade service's intent it's
 for, and the signing service signs one transaction per intent: asked again for one (its answer lost on the way back,
 or the trade service stopped before it recorded it), it answers with the transaction it signed, never a second one at
-the key's next nonce, and the trade service reads it back as sent (`/internal/signer/gmx/intent`). When the user's
+the key's next nonce, and the trade service reads it back as sent (`/internal/signer/gmx/intent`). A retry that
+arrives while the first request is still signing waits on the account's lock and looks the intent up again there,
+before the 24-hour limit, so it's answered with that transaction, never refused for counting the same open twice. When the user's
 newer terms arrive, an open signed under older ones and still not mined is replaced at its nonce by a transfer of
 nothing to the account's own wallet, at a higher fee. That is best effort, not a guarantee: when the key's ETH can't
 pay for the replacement, or the open's fee is already at the service's cap, it's logged for the owner and the open may

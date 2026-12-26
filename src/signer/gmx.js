@@ -280,7 +280,9 @@ async function sign(req, { now = Date.now() } = {}) {
   };
   let raw;
   try {
-    raw = await signOnce(open, signNow, { account, subaccount, v, g, digest });
+    const out = await signOnce(open, signNow, { account, subaccount, v, g, digest, intent });
+    if (out.had) return again(out.had, { account, kind, now });
+    raw = out.raw;
   } catch (err) {
     // The same intent signed at the same moment by another request: its transaction is the answer.
     if (err.code !== '23505' || !intent) throw err;
@@ -293,19 +295,29 @@ async function sign(req, { now = Date.now() } = {}) {
   return { tx_hash: ethers.keccak256(raw), sent, checks };
 }
 
-/** Signs, in one transaction with its log row (an open also under the account's lock, within its 24-hour limit). */
-async function signOnce(open, signNow, { account, subaccount, v, g, digest }) {
+/**
+ * Signs, in one transaction with its log row (an open also under the account's lock, within its 24-hour limit):
+ * { raw }, or { had } when its intent was signed meanwhile. An open's intent is looked up again under the lock, before
+ * its terms and its 24-hour limit: a retry that waited there while the first request signed it (that request's answer
+ * lost, not its work) gets that transaction, never refused for the open it would be counting twice (#255 review).
+ */
+async function signOnce(open, signNow, { account, subaccount, v, g, digest, intent }) {
   if (open) {
     return ledger.withAccount(`gmx:${account}`, async c => {
+      if (intent) {
+        const { rows: [had] } = await c.query('SELECT * FROM signer.gmx_signatures WHERE subaccount = $1 AND intent = $2 AND raw IS NOT NULL', [subaccount, intent]);
+        if (had) return { had };
+      }
       if (!await ledger.gmxTermsStill(c, subaccount, v.terms.issuedAt)) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409);
       const used = await ledger.gmxUsedToday(c, account);
       if (used + open.size > v.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.size)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit');
       await c.query('INSERT INTO signer.gmx_opens (tx_hash, account, subaccount, market, size_usd, nonce) VALUES ($1, $2, $3, $4, $5, $6)',
         [digest, account, subaccount, open.market, Math.round(open.size * 100) / 100, g.nonce]);
-      return signNow(c);
+      return { raw: await signNow(c) };
     });
   }
-  return ledger.tx(signNow);
+  // Other kinds take no lock: the same intent signed at the same moment meets the unique index (23505, above).
+  return { raw: await ledger.tx(signNow) };
 }
 
 /** What this service signed for an intent of this key, or null. */

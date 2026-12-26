@@ -336,6 +336,25 @@ test('#255 review: one transaction per intent: asked again (its answer lost), th
   await assert.rejects(s.ledger.query(`INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, intent) VALUES ($1, $2, '0x00', 'open', '{}', 'gmx:intent-1')`, [s.sub, s.account]), /duplicate key/);
 });
 
+test('#255 review: a retry waiting on the account\'s lock while the first signs its intent gets that transaction, never over_day_limit', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s, { maxDayUsd: 500 }); // room for one $400 open a day, not two
+  const ask = openReq(s, { intent: 'gmx:intent-race' });
+  // The first held at the lock until the second has asked too: both miss the lookup before the lock.
+  const real = s.ledger.withAccount;
+  let calls = 0;
+  let letGo;
+  const gate = new Promise(r => { letGo = r; });
+  s.ledger.withAccount = async (...a) => { if (++calls === 1) await gate; else letGo(); return real.apply(s.ledger, a); };
+  let answers;
+  try { answers = await Promise.all([gmx.sign(ask), gmx.sign(ask)]); } finally { s.ledger.withAccount = real; }
+  assert.equal(calls, 2, 'both reached the lock');
+  assert.equal(answers[0].tx_hash, answers[1].tx_hash, 'one transaction, both answered with it');
+  assert.ok(answers.some(a => a.checks.some(c => c.check === 'intent' && c.signed_before)));
+  const { rows: [{ n }] } = await s.ledger.query(`SELECT count(*)::int AS n FROM signer.gmx_signatures WHERE intent = 'gmx:intent-race'`);
+  assert.equal(n, 1, 'signed once');
+});
+
 test('property: whatever is asked, only GMX orders paying the account, or a sweep to it, with that account\'s own key', { skip: !DB && 'set TEST_DATABASE_URL to run', timeout: 600000 }, async t => {
   const { gen } = require('./helpers/fuzz');
   const s = await setup(t);
