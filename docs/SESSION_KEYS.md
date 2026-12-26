@@ -19,10 +19,10 @@ fully hacked RektBull can't go past them.
 | Guarantee | Enforced by | If RektBull is hacked |
 |---|---|---|
 | Only RektBull's session key can use the permission | Onchain (redeemer restriction) | — |
-| It expires (30 days at most) and the user can revoke it any time | Onchain (expiry; user disables the delegation) | Revocation still works: it's the user's own transaction |
+| It expires (30 days at most) and the user can revoke it any time | Onchain (expiry; the page's "Stop all automatic trading", sent from the user's own wallet: the router's `revoke()`, MetaMask's nonce moved on, each linked Safe's session ended) | Revocation still works: it's the user's own transaction |
 | It can only call the **RektBull Trade Router** (section 2) | Onchain (allowed targets and methods) | Can't call anything else |
 | Bought tokens go only to the user's own wallet; the fee is at most 1% and goes only to RektBull's fixed fee wallet; the price can't be far worse than an onchain reference price | Onchain (the Trade Router's fixed rules; no transfer methods allowed) | **Can't withdraw, and can't route value out through fees or bad prices** |
-| Spending is capped per trade and per day/week, per token | Onchain (period spending limits) | Worst case: bad trades up to the cap |
+| Trading is capped per trade and per period (a day by default), in dollars across all tokens; while the grant lasts, selling what the router bought isn't counted | Onchain (the Trade Router's limits) | Worst case: bad trades up to the cap, and sales of what the router bought |
 | Due diligence, honeypot and tax checks, slippage, approve-each mode | RektBull's trade service (off-chain) | These could be bypassed |
 
 **The remaining risk, stated plainly:** a hacked RektBull could make poor
@@ -35,7 +35,7 @@ on 0x, only back into this wallet, until 8 December. Revoke any time."*
 
 | Limit | Default | Notes |
 |---|---|---|
-| Per day | **$10,000** | Trading volume, not funds: the dollar value of all trades in the day, at the reference price. Enforced onchain by the Trade Router |
+| Per day | **$10,000** | Trading volume, not funds: the dollar value of the trades counted in a period, at the reference price. A period starts with the first trade after the last one ended (saving limits starts a new one); selling what the router bought isn't counted. Enforced onchain by the Trade Router |
 | Per trade | **$500** | Enforced onchain by the Trade Router |
 | Expiry | 7 days | At most 30 |
 | Mode | Approve each | Autonomous is opt-in |
@@ -80,7 +80,7 @@ in approve-each mode, where the user signs every trade.
 |---|---|---|---|
 | **MetaMask** | EVM | ERC-7710 delegation with caveat enforcers, on an account upgraded with EIP-7702 (MetaMask Delegation Framework; ERC-7715 "Advanced Permissions" prompt) | All six caveats below |
 | **Coinbase Smart Wallet** | EVM (Base first) | Already a smart account. Coinbase's own **Spend Permissions** let a spender *pull tokens to itself*, which is a withdrawal power, so they are **not** used. It qualifies only through a permission that can call a swap contract and require the output back in the wallet (ERC-7715 support, if available) | That such a permission exists and enforces "output back to the wallet" |
-| **Safe** | EVM | **Smart Sessions** module (Rhinestone/Biconomy, ERC-7579) through the Safe7579 adapter; the Safe's owners install it in one Safe transaction | Same six guarantees with Smart Sessions policies |
+| **Safe** | EVM | The **RektBull Safe Module** (milestone 3, below): the Safe's owners enable it and name RektBull's key on it, in ordinary Safe transactions | Built: the module's own break-it and audit tests |
 | **Phantom** | Solana (and EVM) | On Solana: a smart wallet (Squads Smart Account or Swig) controlled by the user's Phantom key, with a session-key role (section 3). On EVM: only if Phantom supports EIP-7702 upgrades or ERC-7715; otherwise approve-each | Section 3's devnet proof |
 
 **Order:** MetaMask (the reference implementation) → Safe → Coinbase Smart
@@ -106,11 +106,11 @@ every trade:
   feed or a pool TWAP) by more than a fixed slippage bound, so a deliberately
   bad price can't move value out. Tokens without a reference price fall back
   to approve-each;
-- the input never exceeds the per-trade limit encoded in the user's grant.
+- the counted input never exceeds the per-trade limit the user set (while the grant lasts, selling what the router bought for them isn't counted, up to that amount).
 
 ### The caveats on every RektBull delegation
 
-Exact enforcer names and parameters to be confirmed in milestone 0:
+The plan, before milestone 0 (as built, the limits are the Trade Router's, and the caveats are the five under "as built" below):
 1. **Redeemer:** only RektBull's session-key address may redeem it.
 2. **Timestamp:** valid from now until the expiry the user chose (at most 30 days).
 3. **Allowed targets and methods:** the Trade Router's swap function, and
@@ -153,21 +153,31 @@ exactly what this design rules out.
   can't change them. One standing approval to the router is safe, because the
   router only ever pulls from the account calling it.
 - **Caveats used:** Redeemer, Timestamp, AllowedTargets (router only),
-  AllowedMethods (`swap` only). Spending-limit enforcers and the
+  AllowedMethods (`swap` only), and Nonce (the wallet's nonce on MetaMask's
+  NonceEnforcer when it was signed: the page's stop moves the nonce on, which
+  ends every such delegation for good, even one RektBull no longer has on
+  record; the second Opus audit's TS2-1). Spending-limit enforcers and the
   balance-change check weren't needed: the router does both, with prices.
 - **Selling what RektBull bought is exempt from the limits.** The router
-  records, per user and token, how much it bought for them; selling up to
-  that amount doesn't count toward the per-trade or daily limit, so an exit is
-  never blocked. Tokens the user had before still count. Revoke and the price
-  check still apply to exempt sells. Only trades that counted toward the
+  records, per user and token, how much it bought for them; while the grant
+  lasts, selling up to that amount doesn't count toward the per-trade or daily
+  limit, so those limits don't block an exit. Once the grant has ended nothing
+  trades, exits included, until the user sets new limits (the second Opus
+  audit's TS2-7); and the wallet's own caps (its approval to the router, or a
+  Coinbase spend permission's day) can hold a sale back, so the exit watcher
+  sells what they allow and the rest later (TS2-4). Tokens the user had before
+  still count. Revoke and the price check still apply to exempt sells. Only trades that counted toward the
   limits earn the exemption (the output of an exempt sale doesn't), so what
   can be sold freely is capped by the capped buys. (Fixed after the November
   2026 audit: finding H-1, AUDIT_BRIEF.md section 8.) The exemption belongs to
   the grant it was earned under: revoking, or setting limits after the grant
   has ended, ends it, so a credit from an old grant can't cover tokens the user
-  got elsewhere (the second AI audit's M-1). Renewing or changing the limits
-  while the grant is still live keeps it, so the positions it opened can still
-  be closed in one sale (the re-review's N-3). Because exits don't count, one
+  got elsewhere (the second AI audit's M-1). Lowering either limit ends it too
+  (the second Opus audit's TS2-3: a tightening otherwise kept every credit).
+  Renewing while the grant is still live, at the same or higher limits, keeps
+  it, so the positions it opened can still be closed in one sale (the
+  re-review's N-3); credits then add up across the renewals, so a chain of
+  renewals can sell more than one grant's buys this way. Because exits don't count, one
   sale of everything bought can be larger than the per-trade and daily limits,
   and over a whole grant up to **twice** (days × daily limit) can change hands;
   the permission screen says so (the re-review's N-1 corrected an earlier
@@ -279,9 +289,22 @@ cost is a few dollars a month in total.
 - **Fees:** a flat fee taken inside the swap (0x `swapFeeBps` to the fee
   wallet), as Soyjak does. Gas is paid by RektBull's gas wallet and covered by
   the fee.
-- **Revocation:** the user revokes onchain (disable the delegation), and
-  RektBull's "Stop trading" button also stops it off-chain at once. A watcher
-  checks each grant's onchain status before every trade.
+- **Revocation:** "Stop all automatic trading" stops RektBull off-chain at
+  once, then gives the wallet calls that stop the session key onchain
+  (`POST /v1/trading/auto/stop`, `permissions.stop`), which the user's own
+  wallet sends: the router's `revoke()` for its own limits, for a MetaMask
+  account `incrementNonce` on MetaMask's NonceEnforcer (ending every Trade
+  Router delegation it signed), and for each Safe it linked the module's
+  `revokeFor(safe)` (any one owner; the second Opus audit's TS2-1 and TS2-2).
+  A Safe's own limits on the router can only be cleared from the Safe, so the
+  page lists that call for its owners. A Safe whose session is live but that
+  the signed-in wallet no longer owns gets its `revokeFor` listed for a current
+  owner, and the page says the stop isn't finished until it's sent. The calls
+  are for the network the stop was asked for, and the wallet is asked on that
+  network; the page names any other network the account had automatic trading
+  on, for a stop there too. Every trade is simulated first, so a stopped grant
+  is refused before anything is signed. An exit is queued only under the
+  permission it was sized for (`queue`'s `permissionId`).
 
 ## 6. What comes from Soyjak
 
@@ -323,8 +346,9 @@ cost is a few dollars a month in total.
   Ethereum's form (low-s, recovered v). Tested with a stand-in KMS; not yet
   run against real Google Cloud KMS.
 - **Permissions registry**: a delegation is stored only if it's from the
-  signed-in wallet, to RektBull's session key, with exactly the four caveats
-  (only RektBull's key, at most 30 days, only the router, only `swap`), signed
+  signed-in wallet, to RektBull's session key, with exactly the five caveats
+  (only RektBull's key, at most 30 days, only the router, only `swap`, only at
+  the wallet's current nonce, which register checks onchain), signed
   by the wallet, and the wallet is a MetaMask smart account with limits set on
   the router. MetaMask only for now; mainnet refused until the router is
   deployed there after the audit.
@@ -341,8 +365,8 @@ cost is a few dollars a month in total.
   MetaMask smart account, the user saves limits on the router from their
   wallet, gets test tokens and approves the router for them (sized to their
   limits), then signs the delegation RektBull offers
-  (`GET /v1/trading/auto/delegation`: exactly the four caveats, expiring with
-  their limits). The registry checks it in full before storing it.
+  (`GET /v1/trading/auto/delegation`: exactly the five caveats, expiring with
+  their limits, at the wallet's current nonce). The registry checks it in full before storing it.
 - **Autonomous trades** (`src/trade/autonomous.js`): queued by the user (or by
   the exit watcher), then the trade service builds the router swap, wraps it
   in a redemption of the user's delegation, **simulates it first** (anything
@@ -351,10 +375,12 @@ cost is a few dollars a month in total.
   and sends. It confirms from the router's own `Swapped` event. One sender at a
   time (advisory lock); the hash is recorded before broadcasting.
 - **Exits** (`src/trade/exits.js`, from Soyjak's position watcher): each
-  automatic position is valued at the router's reference price and sold in
-  full at the user's stop-loss (default 20%) or take-profit (default 50%).
-  The sale is exempt from the limits onchain. Users can change both or turn
-  exits off.
+  automatic position is valued at the router's reference price and sold at
+  the user's stop-loss (default 20%) or take-profit (default 50%): all of it,
+  or as much as the wallet's approval or Coinbase spend permission allows at
+  the time, and the rest at a later check (the user is alerted when an
+  approval is short). While the grant lasts the sale is exempt from the limits
+  onchain. Users can change both or turn exits off.
 - **Only tokens the router has a reference price for** can be traded
   automatically. Meme coins have none, so they stay approve-each: that's what
   keeps "a bad price can't move value out" true.
@@ -365,14 +391,16 @@ cost is a few dollars a month in total.
   Sepolia against MetaMask's real contracts: grant, a $100 buy (1% fee, tokens
   in the user's wallet, signature logged), a trade over the onchain limit and
   one on a stale price both refused before sending, a take-profit exit selling
-  everything without counting toward the limits, and "Stop trading".
+  everything without counting toward the limits, and "Stop all automatic
+  trading" (the wallet's own calls end the delegation by its nonce, and a
+  Safe's session by the module's `revokeFor`).
 - **Not yet tested with a real MetaMask:** the smart-account switch and
   MetaMask showing and signing the delegation. The browser test uses a
   stand-in wallet.
 
 ### Milestone 3, as built
 
-**Safe: the RektBull Safe Module** (`contracts/contracts/RektBullSafeModule.sol`, about 60 lines).
+**Safe: the RektBull Safe Module** (`contracts/contracts/RektBullSafeModule.sol`, 126 lines).
 The Safe's owners enable it and call `setSession(key, validUntil)`, both
 ordinary Safe transactions. The named key may then ask the module to make the
 Safe call one function, the router's `swap`: nothing else, no value, never a
@@ -381,11 +409,16 @@ any one owner with `revokeFor(safe)`, and RektBull's session key can give a
 session up with `renounce(safe)`, or give up every session it has at once, for
 good, with `retire()` (RektBull's kill switch if the key is ever at risk; a
 retired key can't trade or be named again). Disabling the module only pauses
-it: re-enabling it brings the session back, so `revoke()` is the stop, and the
-app's stop button must send it with the disabling (to build with the trade
-service integration; the re-review's N-3). `setSession`, `revoke`, `revokeFor`
+it: re-enabling it brings the session back, so ending the session is the
+stop. The page's "Stop all automatic trading" sends `revokeFor(safe)` from the
+signed-in owner's wallet for each Safe the account linked (the re-review's N-3,
+built after the second Opus audit's TS2-2). `setSession`, `revoke`, `revokeFor`
 and `renounce` refuse calls forwarded by a Safe's fallback handler (the second
-AI audit and its re-review, AUDIT_BRIEF.md section 8). The router applies its rules with the Safe as the
+AI audit and its re-review, AUDIT_BRIEF.md section 8), and so do the router's
+`setLimits`, `setOperator` and `revoke` (TS2-5). Never make the router or the
+module a Safe's fallback handler: the router's `swap` can't tell a forwarded
+call apart, so an outsider could then trade the Safe within the limits its
+owners set. The router applies its rules with the Safe as the
 account. A Safe is linked to RektBull by one of its owners, who signs in with
 their own wallet; RektBull checks onchain that they own it.
 

@@ -122,9 +122,12 @@ function build(e = env) {
     spender(id, n.router, 'RektBull Trade Router');
     contract(id, n.spendPermissionManager, 'Coinbase Spend Permission Manager', 'spend_permissions');
     contract(id, n.safeModule, 'RektBull Safe Module', 'safe_module');
+    // "Stop all automatic trading" moves the wallet's nonce on here, ending its Trade Router delegations (TS2-1).
+    contract(id, n.mm.NonceEnforcer, 'MetaMask NonceEnforcer', 'mm_nonce');
     delegations[id] = {
       manager: lower(n.delegationManager), router: n.router,
       redeemer: lower(n.mm.RedeemerEnforcer), targets: lower(n.mm.AllowedTargetsEnforcer), methods: lower(n.mm.AllowedMethodsEnforcer),
+      nonce: lower(n.mm.NonceEnforcer),
     };
   }
   // Polymarket on Polygon (src/polymarket/contracts.js).
