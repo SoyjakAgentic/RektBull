@@ -156,12 +156,20 @@ async function checkCancels(account, action, checks) {
   }
 }
 
-/** Records the orders about to be signed (in the signature's transaction): what a later cancel may name. */
+/**
+ * Records the orders about to be signed (in the signature's transaction): what a later cancel may name. A client id
+ * signed before is signed again only in the same market (the trade service sends an exit again as it was), so the
+ * record always names the market its client id was signed in, and a cancel by it can't reach another.
+ */
 async function recordOrders(c, account, agent, orders) {
   for (const o of orders) {
-    await c.query(
+    const cloid = String(o.c).toLowerCase();
+    const { rowCount } = await c.query(
       `INSERT INTO signer.hl_orders (account, cloid, agent, asset, reduce_only) VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (account, cloid) DO NOTHING`, [account, String(o.c).toLowerCase(), agent, o.a, Boolean(o.r)]);
+       ON CONFLICT (account, cloid) DO NOTHING`, [account, cloid, agent, o.a, Boolean(o.r)]);
+    if (rowCount) continue;
+    const { rows: [was] } = await c.query('SELECT asset FROM signer.hl_orders WHERE account = $1 AND cloid = $2', [account, cloid]);
+    if (was?.asset !== o.a) no('This client order id was signed before, in another market: a client id names one order.', 'cloid_reused', 409);
   }
 }
 

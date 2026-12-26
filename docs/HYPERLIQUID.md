@@ -127,7 +127,8 @@ what its owner signed.
   - a **cancel**: only of an order this service signed for that account, in that market: by its client id, as recorded
     when it was signed (`signer.hl_orders`; every automatic order carries one), or by Hyperliquid's order id only if
     Hyperliquid's record of that order names one of those client ids. Never an order the user placed themselves (their
-    own stop-loss above all). Cancels need no terms;
+    own stop-loss above all). Cancels need no terms. A client id signed before is signed again only in the same market
+    (an exit sent again as it was), so the record always names the market a cancel by it may reach;
   - the leverage cap (the terms', `HL_AUTO_MAX_LEVERAGE` and the market's) applies when terms arrive and at every open
     and leverage change, so lowering `HL_AUTO_MAX_LEVERAGE` holds for terms signed before; closes, stops and cancels go
     on any listed market, so taking a dex off `HL_AUTO_HIP3_DEXES` never strands a position on it;
