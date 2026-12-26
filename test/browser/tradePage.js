@@ -338,13 +338,13 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.selectOption('#side', 'sell');
     await quietFailed;
     await page.waitForFunction(() => !document.getElementById('go').disabled);
-    const before = trades.length;
+    const beforeSale = trades.length;
     const ownCheck = page.waitForRequest(isPreview, { timeout: 5000 });
     await page.click('#go');
     await ownCheck; // the click's own check of the 100% sale, on its way
     await page.locator('#presets button', { hasText: 'Sell 50%' }).click();
     await page.waitForTimeout(4000);
-    const fractions = trades.slice(before).map(r => r.postDataJSON()?.sell_fraction);
+    const fractions = trades.slice(beforeSale).map(r => r.postDataJSON()?.sell_fraction);
     assert.ok(!fractions.includes(1), `the waiting 100% sale isn't sent after "Sell 50%" (sent: ${JSON.stringify(fractions)})`);
     // And a check of the earlier fraction, landing after a preset, isn't shown as this sale's: "Sell 100%" while a 50%
     // sale is being checked checks the 100% sale itself, rather than showing the 50% check for a click to trade on.
