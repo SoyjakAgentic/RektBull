@@ -1,5 +1,10 @@
 # SEO: audit and plan
 
+> **Out of date (26 December 2026).** RektBull is being repositioned around trading ("Alpha to Execution Layer"),
+> and the free wallet checkup, approval cleanup, the wallet monitor, the pre-sign extension and Snap, the contract audit,
+> Group Guard and the MCP server this plan leans on were removed. It's rewritten with the new positioning in its own
+> change; until then, don't take its hooks, targets or keyword pages as current.
+
 *4 November 2026, before launch. Follows [POSITIONING.md](POSITIONING.md):
 crypto safety for people and their AI agents. No SEO tool is connected (Ahrefs
 or Semrush would add volumes and difficulty scores), so demand and difficulty
@@ -111,7 +116,6 @@ Demand and difficulty are judged from the search results (no tool data).
 | how to revoke token approvals | Hard (wallet help centres, Revoke.cash) | Medium | Informational | Guide covering Permit2 and NFTs too |
 | revoke permit2 approval, permit2 explained | Easy to moderate | **High** | Informational | Guide (RektBull checks Permit2; many tools don't) |
 | setapprovalforall drainer, nft approval scam | Easy | Medium | Informational | Guide |
-| wallet drainer extension, transaction simulation extension | Hard | Medium | Commercial | `/extension` once it's in the Chrome store |
 | honeypot checker, is this token a scam | Hard (crowded) | Medium | Transactional | `/safety`; guide on what a check can and can't tell you |
 | how to check if a crypto site is phishing | Moderate | Medium | Informational | Guide (the pre-sign check uses GoPlus's phishing list) |
 | crypto hacks 2026, biggest crypto hacks | Moderate | **High** | Informational | Server-built hack tracker pages by year and technique |
@@ -124,11 +128,9 @@ Demand and difficulty are judged from the search results (no tool data).
 | crypto safety weekly newsletter | Easy | Medium | Navigational | `/research#newsletter` |
 | crypto portfolio tracker | Very hard (Zerion, DeBank, Zapper) | Low | Commercial | **Don't target**; the portfolio is a feature, not a destination |
 | crypto ai agent, ai crypto agent, crypto ai agents | Hard (agent tokens, trading bots, launchpads) | **High** | Mixed | `/agents` and the agent pages: "AI agents that can't make facts up". Never "AI trading bot that earns" |
-| crypto wallet monitoring bot, wallet alert bot, approval alerts | Moderate | **High** | Commercial | `/agents/wallet-guardian` (live) |
 | airdrop checker bot, unclaimed rewards alert | Hard, and full of scam sites | Medium | Transactional | `/agents/claim-assistant` (live): "never connect a wallet to a DM link" |
 | token rug alert, honeypot alert, rug pull detector bot, bundle checker | Moderate | **High** | Commercial | `/agents/token-watch` and `/agents/launch-safety` (live) |
 | crypto trading agent with limits, ai trading agent safe | Hard | Medium | Commercial | `/agents/trading-agent` (live): sold on onchain limits, never on returns |
-| smart contract audit tool, free smart contract scanner, slither online | Moderate (audit firms, scanners) | **High** | Commercial | `/agents/contract-audit` and the Safety page's audit (live): "first pass, flags to confirm", never "audited" |
 | ai agent tokens, is \<agent token\> safe | Moderate | Medium | Informational | The AI-agent protocols on `/agents`, linked to protocol records |
 
 ## Content to build, in order

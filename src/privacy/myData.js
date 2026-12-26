@@ -1,11 +1,11 @@
 /**
  * A signed-in user's own data: download all of it, or delete what can be
- * deleted. Only a normal sign-in can do either (an extension token can't).
+ * deleted. Only a normal sign-in can do either (a Telegram Mini App token can't).
  *
  * Deleting removes: the email address, alert channels (Telegram, email,
  * push) and their delivery records, risk monitor wallets and alerts, AI
  * agent settings (switches, schedules, watched tokens, last runs),
- * extension links, trading safety settings, free-use counters and pending
+ * trading safety settings, free-use counters and pending
  * codes. It keeps what other records depend on, tied to the wallet address:
  * credits, top-ups, deposits, passes, paid runs, claims, and trades made through
  * RektBull (a payment or trade record has to say who it was for). Anything
@@ -31,14 +31,11 @@ const TABLES = {
   trade_intents: 'SELECT * FROM trade_intents WHERE account_id = $1 ORDER BY created_at',
   solana_orders: 'SELECT o.*, (SELECT json_agg(f ORDER BY f.created_at) FROM solana_order_fills f WHERE f.order_id = o.id) AS fills FROM solana_orders o WHERE account_id = $1 ORDER BY created_at',
   evm_orders: 'SELECT o.*, (SELECT json_agg(f ORDER BY f.created_at) FROM meme_order_fills f WHERE f.order_id = o.id) AS fills FROM meme_orders o WHERE account_id = $1 ORDER BY created_at',
-  monitored_wallets: 'SELECT wallet, label, created_at, last_checked_at FROM monitored_wallets WHERE account_id = $1',
   followed_wallets: 'SELECT address, family, label, created_at FROM followed_wallets WHERE account_id = $1 ORDER BY created_at',
   monitor_alerts: 'SELECT wallet, kind, severity, title, detail, created_at, read_at FROM monitor_alerts WHERE account_id = $1 ORDER BY created_at',
   alert_channels: 'SELECT kind, label, target, min_severity, verified_at, disabled_at FROM alert_channels WHERE account_id = $1',
   telegram_trading: 'SELECT enabled, updated_at FROM telegram_trading WHERE account_id = $1',
-  contract_audits: 'SELECT run_id, chain, address, created_at FROM audit_reports WHERE account_id = $1 ORDER BY created_at',
   ai_agents: 'SELECT agent, enabled, every_hours, settings, last_run_at, last_result, last_error, updated_at FROM agent_settings WHERE account_id = $1 ORDER BY agent',
-  extension_links: 'SELECT label, created_at, expires_at, last_used_at, revoked_at FROM extension_tokens WHERE account_id = $1',
   hosted_checkouts: 'SELECT gateway, amount_cents, product, status, pay_currency, created_at, paid_at FROM hosted_invoices WHERE account_id = $1 ORDER BY created_at',
   aster_auto_grants: 'SELECT g.wallet, g.agent_address, g.valid_until, g.max_trade_usd, g.max_day_usd, g.max_leverage, g.markets, g.opt_ins, g.terms, g.status, g.created_at, g.ended_at FROM aster_auto_grants g WHERE g.account_id = $1 ORDER BY g.created_at',
   aster_agent_keys: 'SELECT address, status, created_at, ready_at, granted_at, ended_at, disabled_at FROM aster_agent_keys WHERE account_id = $1 ORDER BY created_at',
@@ -94,7 +91,6 @@ async function deleteMine(account, { confirm } = {}) {
     await run('telegram_trading', 'DELETE FROM telegram_trading WHERE account_id = $1');
     await run('telegram_pending', 'DELETE FROM telegram_pending WHERE account_id = $1');
     await run('monitor_alerts', 'DELETE FROM monitor_alerts WHERE account_id = $1');
-    await run('monitored_wallets', 'DELETE FROM monitored_wallets WHERE account_id = $1');
     await run('followed_wallets', 'DELETE FROM followed_wallets WHERE account_id = $1');
     // Polymarket traders followed: stopped and their names removed; the copies made (trades) stay, like other trades.
     await run('polymarket_copy_follows', `UPDATE polymarket_copy_follows SET status = 'stopped', label = NULL, automatic = false, alerts = false, thin_books = false, thin_books_by = NULL,
@@ -105,9 +101,6 @@ async function deleteMine(account, { confirm } = {}) {
     // Ended automatic GMX approvals stay (their keys are retired from them), without where the user was last seen.
     await run('gmx_auto_grant_locations', `UPDATE gmx_auto_grants SET country = NULL, seen_at = NULL WHERE account_id = $1 AND status = 'ended' AND (country IS NOT NULL OR seen_at IS NOT NULL)`);
     await run('ai_agents', 'DELETE FROM agent_settings WHERE account_id = $1');
-    const { rows: links } = await c.query('DELETE FROM extension_tokens WHERE account_id = $1 RETURNING jti', [account.id]);
-    removed.extension_links = links.length;
-    require('../auth/extensionTokens').forget(links.map(l => l.jti)); // stop them working at once
     await run('trade_settings', 'DELETE FROM trade_settings WHERE account_id = $1');
     await run('solana_orders', 'DELETE FROM solana_orders WHERE account_id = $1'); // with their fills
     await run('evm_orders', 'DELETE FROM meme_orders WHERE account_id = $1'); // with their fills

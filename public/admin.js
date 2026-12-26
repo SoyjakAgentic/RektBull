@@ -280,7 +280,7 @@
     const days = el('input', { type: 'number', min: '1', max: '365', step: '1', size: '5', placeholder: 'days' });
     $('acct').replaceChildren(
       el('p', {}, el('strong', {}, acc.wallet), ` · account ${acc.id} · since ${when(acc.created_at)} · credits ${money(acc.credits_cents)}`, acc.blocked ? el('span', { class: 'tag bad' }, 'BLOCKED') : ''),
-      el('p', { class: 'small muted' }, `Watches ${a.watched_wallets} wallet(s); agents on: ${a.agents.filter(x => x.enabled).map(x => x.agent).join(', ') || 'none'}; alert channels: ${a.alert_channels.map(c => `${c.kind}${c.disabled ? ' (off)' : c.verified ? '' : ' (unverified)'}`).join(', ') || 'none'}.`),
+      el('p', { class: 'small muted' }, `Agents on: ${a.agents.filter(x => x.enabled).map(x => x.agent).join(', ') || 'none'}; alert channels: ${a.alert_channels.map(c => `${c.kind}${c.disabled ? ' (off)' : c.verified ? '' : ' (unverified)'}`).join(', ') || 'none'}.`),
       el('div', { class: 'row' },
         el('label', { class: 'inline' }, 'Add credits ', cents), el('button', { class: 'btn', type: 'button', onclick: () => act(`add ${money(Math.round(Number(cents.value) * 100))} credits`, 'POST', '/credits', { cents: Math.round(Number(cents.value) * 100) }) }, 'Add'),
         el('label', { class: 'inline' }, 'Safety Pro ', days), el('button', { class: 'btn', type: 'button', onclick: () => act(`add ${days.value} days of Safety Pro`, 'POST', '/pass', { days: Number(days.value) }) }, 'Extend'),

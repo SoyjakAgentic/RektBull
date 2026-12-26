@@ -24,26 +24,21 @@ test('stablecoin amounts convert to whole cents, rounding down', () => {
 
 test('catalog: runs try Safety Pro, points, credits, then x402; reports take no points; passes are credits only', () => {
   assert.deepEqual(catalog.rails(catalog.product('token_quick_check')), ['pass', 'points', 'credits', 'x402']);
-  assert.deepEqual(catalog.rails(catalog.product('approval_cleanup')), ['pass', 'points', 'credits', 'x402']);
   // The report is free (the owner, 22 November 2026): signed in, capped a day. At a price an admin sets, no points (each costs real AI money).
   assert.deepEqual(catalog.rails(catalog.product('token_report')), ['free']);
   assert.deepEqual(catalog.rails({ ...catalog.product('token_report'), price_cents: 300 }), ['pass', 'credits', 'x402'], 'each report costs real AI money: no points');
   assert.deepEqual(catalog.rails(catalog.product('pro_30d')), ['credits']);
-  for (const id of ['token_quick_check', 'approval_cleanup']) assert.ok(catalog.product(id).price_cents <= catalog.X402_DEFAULT_CLIENT_CAP_CENTS, `${id} must work with default x402 clients`);
+  for (const id of ['token_quick_check', 'launch_check']) assert.ok(catalog.product(id).price_cents <= catalog.X402_DEFAULT_CLIENT_CAP_CENTS, `${id} must work with default x402 clients`);
   const pro = catalog.product('pro_30d');
-  assert.deepEqual([...pro.covers].sort(), ['airdrop_claim', 'approval_cleanup', 'launch_check', 'presign_check', 'risk_monitor', 'token_quick_check', 'token_report'], 'airdrop_claim: the 3% claim fee; launch_check');
+  assert.deepEqual([...pro.covers].sort(), ['airdrop_claim', 'launch_check', 'risk_monitor', 'token_quick_check', 'token_report'], 'airdrop_claim: the claim fee; launch_check; risk_monitor: the key the Pro agents check');
   assert.deepEqual(catalog.rails(catalog.product('launch_check')), ['pass', 'points', 'credits', 'x402']);
-  assert.deepEqual(catalog.rails(catalog.product('presign_check')), ['pass', 'points', 'credits', 'x402']);
-  assert.deepEqual(pro.monitor, { wallets: 3, every_hours: 24 });
   assert.deepEqual(pro.ai_allowance, { cents_per_30_days: 200, uses: ['token_report'] }, '$2 of AI every 30 days, at real cost');
   assert.equal(catalog.publicCatalog().find(p => p.id === 'token_report').in_pro_ai_allowance, true);
   assert.equal(catalog.product('token_quick_check').points, 1);
-  assert.equal(catalog.product('approval_cleanup').points, 5);
   assert.equal(catalog.FREE_POINTS.per_month, 30);
   const report = catalog.publicCatalog().find(p => p.id === 'token_report');
   assert.equal(report.price_cents, 0);
   assert.equal(report.x402_note, undefined, 'free: no x402');
-  assert.match(catalog.publicCatalog().find(p => p.id === 'contract_audit').x402_note, /\$1 default/);
   assert.equal(catalog.fill('{{price:token_report}}'), 'free');
 });
 
@@ -174,19 +169,6 @@ test('explorer logs: paged by block range, without duplicates, and incomplete wh
   }
 });
 
-test('approval cleanup: input checks, and known contracts rate low even when unlimited', () => {
-  const approvals = require('../src/services/approvals');
-  assert.match(approvals.parseOwner({ wallet: '0x123' }).error, /wallet address/);
-  assert.equal(approvals.parseOwner({ wallet: '0x' + 'AB'.repeat(20) }).owner, '0x' + 'ab'.repeat(20));
-  const p2 = approvals.PERMIT2;
-  const r = approvals.rate({ kind: 'erc20', unlimited: true }, { address: p2, wallet: false, risk: { source: 'GoPlus', known: true, open_source: true, trusted: true } });
-  assert.equal(r.severity, 'low');
-  assert.ok(r.reasons.some(x => x.source === 'RektBull\'s list of known contracts'));
-  const unknown = approvals.rate({ kind: 'erc20', unlimited: true }, { address: '0x' + '12'.repeat(20), wallet: false, risk: { not_checked: 'GoPlus: timeout' } });
-  assert.equal(unknown.severity, 'medium', 'when we couldn\'t check who it is, it is never rated low');
-  assert.ok(unknown.reasons.some(x => /Couldn't check who it is: GoPlus: timeout/.test(x.text)));
-});
-
 test('free points: a wallet with no transactions anywhere checked is new; a failed check never punishes the user', async () => {
   const points = require('../src/payments/points');
   const rpc = require('../src/providers/rpc');
@@ -213,39 +195,6 @@ test('AI cost estimate: list prices per million tokens; unknown models are recor
   const claude = require('../src/ai/claude');
   assert.equal(claude.estimateUsd('claude-opus-5-5', { input_tokens: 5000, output_tokens: 2500 }), 0.07, '5K in + 2.5K out on Opus 5.5 is 7 cents');
   assert.equal(claude.estimateUsd('some-future-model', { input_tokens: 1, output_tokens: 1 }), null);
-});
-
-test('risk monitor: what changed since the last check becomes an alert, and nothing twice', () => {
-  const { compare } = require('../src/services/monitor');
-  const appr = (chain, id, severity, extra = {}) => ({ chain, id, kind: 'erc20', severity, token: { address: '0xt', symbol: 'USDC' }, spender: { address: extra.spender || '0xs', label: null, is_wallet: extra.wallet ?? false }, allowance: {}, value_at_risk_usd: 10, reasons: [{ text: 'r', source: 'GoPlus' }] });
-  const open = list => Object.fromEntries(list.map(a => [`${a.chain}:${a.id}`, a]));
-
-  // First check: one summary, no per-approval alerts.
-  const first = compare(null, { read: ['base', 'ethereum'], unread: [], open: open([appr('base', 'a', 'high', { spender: '0xa' })]), impls: { 'base:0xa': '0xi1' }, stables: [] });
-  assert.deepEqual(first.alerts.map(a => [a.kind, a.severity]), [['watching_started', 'high']]);
-  assert.match(first.alerts[0].title, /1 risky approval is open now/);
-
-  // Next check: a new risky approval, a rating that rose, an upgraded spender, a depeg; a low one alerts nothing.
-  const now = {
-    read: ['base', 'ethereum'], unread: [],
-    open: open([appr('base', 'a', 'critical', { spender: '0xa' }), appr('base', 'b', 'medium', { spender: '0xb' }), appr('ethereum', 'c', 'low', { spender: '0xc' })]),
-    impls: { 'base:0xa': '0xi2' },
-    stables: [{ chain: 'base', symbol: 'USDC', address: '0xusdc', amount: 500, price: 0.95 }, { chain: 'ethereum', symbol: 'USDT', address: '0xusdt', amount: 9, price: 0.999 }],
-  };
-  const second = compare(first.snapshot, now, '2026-11-02');
-  const kinds = second.alerts.map(a => `${a.kind}:${a.severity}`).sort();
-  assert.deepEqual(kinds, ['depeg:high', 'new_approval:medium', 'spender_flagged:critical', 'spender_upgraded:high']);
-  const up = second.alerts.find(a => a.kind === 'spender_upgraded');
-  assert.equal(up.detail.implementation_was, '0xi1');
-  assert.ok(up.detail.reasons[0].source.includes('EIP-1967'));
-  assert.equal(second.alerts.find(a => a.kind === 'depeg').dedupe, 'depeg:base:0xusdc:2026-11-02', 'a depeg alerts once a day');
-  assert.deepEqual(second.snapshot.summary, { open: 3, risky: 2, value_at_risk_usd: 20, chains_not_read: [] });
-
-  // A chain that couldn't be read keeps what it had, so its approvals don't look new when it's back.
-  const blind = compare(second.snapshot, { read: ['ethereum'], unread: [{ chain: 'base', reason: 'down' }], open: open([appr('ethereum', 'c', 'low', { spender: '0xc' })]), impls: {}, stables: [] });
-  assert.deepEqual(blind.alerts, []);
-  const back = compare(blind.snapshot, now, '2026-11-02');
-  assert.deepEqual(back.alerts.map(a => a.kind).filter(k => k !== 'depeg'), [], 'nothing new on Base after it comes back');
 });
 
 test('alert transports: a blocked bot or a missing chat switches the channel off; our own bad message does not', async () => {

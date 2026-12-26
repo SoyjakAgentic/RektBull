@@ -27,7 +27,7 @@ test('every page says it in its footer, and links the full statement', async () 
 test('the About page states it in full, covering every desk', async () => {
   const html = await get('/about');
   const section = html.slice(html.indexOf('id="not-advice"'), html.indexOf('</section>', html.indexOf('id="not-advice"')));
-  for (const s of ['Nothing on RektBull is financial, investment, legal or tax advice', 'the trade desk', 'contract audits', 'the AI agents', 'qualified, licensed professional']) assert.ok(section.includes(s), s);
+  for (const s of ['Nothing on RektBull is financial, investment, legal or tax advice', 'the trade desk', 'launch checks', 'the AI agents', 'qualified, licensed professional']) assert.ok(section.includes(s), s);
 });
 
 test('the money pages carry a notice; the results say it too', async () => {

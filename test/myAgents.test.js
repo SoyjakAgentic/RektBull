@@ -1,10 +1,9 @@
 /**
  * AI agents against a real Postgres, with the desks' checks as stand-ins:
  * the catalog, switches and schedules (and what's refused), the scheduled
- * agents run by the worker (wallet checkup, claim assistant, token watch),
- * each alert raised once and sent to the linked channel with its sources,
- * a failed run kept for retry, the jobs that already ran elsewhere obeying
- * their switch (wallet guardian, trading exits).
+ * agents run by the worker (token watch, launch safety), each alert raised
+ * once and sent to the linked channel with its sources, a failed run kept
+ * for retry, and the trading agent's exits obeying its switch.
  * Runs only when TEST_DATABASE_URL is set.
  */
 const test = require('node:test');
@@ -28,19 +27,6 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
   const myAgents = require('../src/services/myAgents');
 
   // The desks' checks, as stand-ins.
-  const home = require('../src/services/home');
-  let checkup = { approvals: ['bad', '2 approvals worth revoking, of 9 open'] };
-  home.checkup = async wallet => ({
-    wallet, checked_at: new Date().toISOString(),
-    parts: [
-      ...Object.entries(checkup).map(([id, [status, headline]]) => ({ id, title: id === 'approvals' ? 'What apps can still take' : 'Unclaimed airdrops and rewards', ok: true, status, headline, source: `${id} source`, href: `/${id}` })),
-      // Until the claims check answers, it's a part that couldn't run.
-      ...(checkup.claims ? [] : [{ id: 'claims', title: 'Unclaimed airdrops and rewards', ok: false, status: 'unknown', headline: 'Couldn\'t be checked just now', reason: 'Merkl didn\'t answer' }]),
-    ],
-  });
-  const claims = require('../src/services/claims');
-  let claimItems = [{ id: 'merkl:8453:0xabc', name: 'MORPHO rewards from 2 Merkl campaigns', chain: 'base', status: 'claimable', claimable_raw: '1000', claimable_usd: 12.5, source_label: 'Merkl rewards' }];
-  claims.check = async () => ({ items: claimItems, not_checked: [] });
   const tokenRisk = require('../src/services/tokenRisk');
   let flags = [{ id: 'tax', severity: 'medium', title: 'It taxes trades: 6% to buy, 6% to sell', evidence: 'The higher of 0x\'s and GoPlus\'s figures.', source: '0x quote / GoPlus' }];
   tokenRisk.scanToken = async ({ chain, token_address }) => ({ chain, token: token_address, verdict: 'medium', flags });
@@ -60,76 +46,29 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
 
   /* ── the catalog, and an account's agents ── */
   const cat = (await (await fetch(base + '/v1/my-agents/catalog')).json()).agents;
-  assert.deepEqual(cat.map(a => a.id), ['wallet_checkup', 'wallet_guardian', 'claim_assistant', 'token_watch', 'launch_safety', 'meme_watch', 'graduation_watch', 'new_graduations', 'wallet_tracker', 'perps_guard', 'trading_agent']);
+  assert.deepEqual(cat.map(a => a.id), ['token_watch', 'launch_safety', 'meme_watch', 'graduation_watch', 'new_graduations', 'wallet_tracker', 'perps_guard', 'trading_agent']);
   assert.ok(cat.every(a => a.does && a.alerts && a.desk.href.startsWith('/')), 'each says what it does, what it alerts and where its desk is');
   assert.equal((await fetch(base + '/v1/my-agents')).status, 401, 'an account\'s agents need sign-in');
 
   let mine = (await call('GET', '/v1/my-agents')).body;
   const one = id => mine.agents.find(a => a.id === id);
-  assert.equal(one('wallet_checkup').enabled, false, 'new agents start off');
-  assert.equal(one('wallet_guardian').enabled, true, 'the risk monitor that ran before stays on');
-  assert.equal(one('wallet_guardian').status.state, 'needs_pro');
+  assert.equal(one('meme_watch').enabled, false, 'new agents start off');
+  assert.equal(one('wallet_tracker').enabled, true, 'the wallet tracker starts on');
+  assert.equal(one('token_watch').status.state, 'needs_pro');
   assert.equal(one('trading_agent').status.state, 'needs_setup');
   assert.deepEqual(mine.alert_channels, ['telegram']);
 
   /* ── settings, and what's refused ── */
   assert.equal((await call('PATCH', '/v1/my-agents/token_watch', { enabled: true })).status, 402, 'Token Watch is Safety Pro');
-  assert.match((await call('PATCH', '/v1/my-agents/wallet_checkup', { every_hours: 12 })).body.message, /one of: 24, 168/);
+  assert.match((await call('PATCH', '/v1/my-agents/meme_watch', { every_hours: 12 })).body.message, /one of: 1, 6/);
   assert.match((await call('PATCH', '/v1/my-agents/perps_guard', { every_hours: 24 })).body.message, /fixed: every 5 minutes/);
-  assert.match((await call('PATCH', '/v1/my-agents/wallet_checkup', { enabled: 'yes' })).body.message, /true or false/);
+  assert.match((await call('PATCH', '/v1/my-agents/meme_watch', { enabled: 'yes' })).body.message, /true or false/);
   assert.equal((await call('PATCH', '/v1/my-agents/nope', { enabled: true })).status, 404);
-  assert.match((await call('PATCH', '/v1/my-agents/claim_assistant', { tokens: [] })).body.message, /Only Token Watch/);
-  const on = await call('PATCH', '/v1/my-agents/wallet_checkup', { enabled: true });
+  assert.match((await call('PATCH', '/v1/my-agents/perps_guard', { tokens: [] })).body.message, /Only Token Watch/);
+  const on = await call('PATCH', '/v1/my-agents/meme_watch', { every_hours: 6 });
   assert.equal(on.status, 200);
-  assert.equal(on.body.enabled, true);
-  assert.equal(on.body.schedule, 'Every week');
-
-  /* ── the wallet checkup: a weekly summary, with sources, sent to Telegram ── */
-  assert.equal(await myAgents.tick(), 1);
-  let alerts = (await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'checkup'`)).rows;
-  assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].severity, 'high', 'a part that\'s bad makes the summary high');
-  assert.equal(alerts[0].title, 'Your wallet checkup: 2 approvals worth revoking, of 9 open');
-  assert.ok(alerts[0].detail.reasons.some(r => r.source === 'approvals source'), 'each part with its source');
-  assert.ok(alerts[0].detail.reasons.some(r => /Unclaimed airdrops and rewards: couldn't be checked \(Merkl didn't answer\)/.test(r.text)), 'a part that couldn\'t run says why');
-  await dispatch.tick();
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].url, `https://rektbull.test/?wallet=${acct.wallet}#results`);
-  assert.equal(sent[0].action, 'See your checkup');
-  mine = (await call('GET', '/v1/my-agents')).body;
-  assert.match(one('wallet_checkup').last_result.text, /What apps can still take: 2 approvals worth revoking/);
-  assert.deepEqual(one('wallet_checkup').last_result.not_checked, ['Unclaimed airdrops and rewards']);
-  assert.equal(one('wallet_checkup').last_result.alerts, 1);
-  const next = (await db.query(`SELECT next_run_at - last_run_at AS gap FROM agent_settings WHERE agent = 'wallet_checkup'`)).rows[0].gap;
-  assert.equal(next.days, 7, 'next run a week later');
-
-  // Daily: only when something changed.
-  await call('PATCH', '/v1/my-agents/wallet_checkup', { every_hours: 24 });
-  await db.query(`UPDATE agent_settings SET last_run_at = now() - interval '1 day'`); // a different hour for the dedupe key
-  await due();
-  await myAgents.tick();
-  assert.equal((await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE kind = 'checkup'`)).rows[0].n, 1, 'daily and unchanged: no alert');
-  checkup = { approvals: ['ok', '9 open approvals, none flagged'], claims: ['good', '1 unclaimed reward worth $12.50'] };
-  await db.query(`DELETE FROM monitor_alerts WHERE kind = 'checkup'`); // the hour-based dedupe key would match within this test
-  await due();
-  await myAgents.tick();
-  alerts = (await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'checkup'`)).rows;
-  assert.equal(alerts.length, 1, 'changed: an alert');
-  assert.equal(alerts[0].severity, 'medium');
-  assert.equal(alerts[0].title, 'Your wallet checkup: 1 unclaimed reward worth $12.50');
-
-  /* ── the claim assistant: each new claim once, again when its amount grows ── */
-  await call('PATCH', '/v1/my-agents/claim_assistant', { enabled: true });
-  await myAgents.tick();
-  const claimAlerts = async () => (await db.query(`SELECT * FROM monitor_alerts WHERE kind = 'claimable' ORDER BY id`)).rows;
-  assert.equal((await claimAlerts()).length, 1);
-  assert.equal((await claimAlerts())[0].title, 'You can claim MORPHO rewards from 2 Merkl campaigns worth $12.50');
-  assert.equal((await claimAlerts())[0].detail.reasons[0].source, 'Merkl rewards');
-  await due(); await myAgents.tick();
-  assert.equal((await claimAlerts()).length, 1, 'the same claim isn\'t alerted twice');
-  claimItems = [{ ...claimItems[0], claimable_raw: '2500', claimable_usd: 31.25 }];
-  await due(); await myAgents.tick();
-  assert.equal((await claimAlerts()).length, 2, 'more to claim: alerted again');
+  assert.equal(on.body.enabled, false, 'a schedule alone doesn\'t switch it on');
+  assert.equal(on.body.schedule, 'Every 6 hours');
 
   /* ── Safety Pro agents: token watch ── */
   await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
@@ -193,33 +132,18 @@ test('AI agents: switches, schedules, scheduled runs and their alerts', { skip: 
 
   /* ── a run that fails is kept for retry, with the reason ── */
   tokenRisk.scanToken = async () => { throw new Error('GoPlus timed out'); };
-  claims.check = async () => { throw new Error('Merkl is down'); };
   await due(); await myAgents.tick();
   mine = (await call('GET', '/v1/my-agents')).body;
   assert.match(one('token_watch').last_result.not_checked[0], /PEPE2: GoPlus timed out/, 'a token that couldn\'t be scanned says so');
-  assert.match(one('claim_assistant').last_result.not_checked[0], /Merkl is down/);
-  home.checkup = async () => { throw new Error('boom'); };
-  await due(); await myAgents.tick();
-  const failed = (await db.query(`SELECT last_error, next_run_at > now() + interval '50 minutes' AS later FROM agent_settings WHERE agent = 'wallet_checkup'`)).rows[0];
+  require('../src/hyperliquid/protect').review = async () => { throw new Error('boom'); };
+  assert.equal((await call('PATCH', '/v1/my-agents/perps_guard', { enabled: true })).status, 200);
+  await due(); await myAgents.tick({ fast: true });
+  const failed = (await db.query(`SELECT last_error, next_run_at BETWEEN now() + interval '4 minutes' AND now() + interval '6 minutes' AS soon FROM agent_settings WHERE agent = 'perps_guard'`)).rows[0];
   assert.equal(failed.last_error, 'boom');
-  assert.equal(failed.later, true, 'retried in an hour');
+  assert.equal(failed.soon, true, 'a five-minute agent is retried in five minutes');
+  await call('PATCH', '/v1/my-agents/perps_guard', { enabled: false });
 
-  /* ── the jobs that ran elsewhere obey their switch ── */
-  const monitor = require('../src/services/monitor');
-  monitor.look = async () => ({ scan: { chains: [] }, read: ['base'], open: {}, impls: {}, stables: [], unread: [] });
-  const { rows: [w] } = await db.query(`INSERT INTO monitored_wallets (account_id, wallet) VALUES ($1, $2) RETURNING id`, [acct.id, acct.wallet]);
-  await call('PATCH', '/v1/my-agents/wallet_guardian', { enabled: false });
-  await monitor.tick();
-  assert.match((await db.query('SELECT last_error FROM monitored_wallets WHERE id = $1', [w.id])).rows[0].last_error, /switched off on the AI agents page/);
-  await call('PATCH', '/v1/my-agents/wallet_guardian', { enabled: true, every_hours: 12 });
-  assert.equal((await db.query('SELECT next_check_at <= now() AS due FROM monitored_wallets WHERE id = $1', [w.id])).rows[0].due, true, 'switched back on: checked at once');
-  await monitor.tick();
-  const checked = (await db.query(`SELECT last_error, round(extract(epoch FROM next_check_at - last_checked_at) / 3600) AS hours FROM monitored_wallets WHERE id = $1`, [w.id])).rows[0];
-  assert.equal(checked.last_error, null);
-  assert.equal(Number(checked.hours), 12, 'on the schedule chosen here');
-  assert.equal((await monitor.list(acct.id)).every_hours, 12);
-
-
+  /* ── the trading agent's exits obey its switch ── */
   const exits = require('../src/trade/exits');
   const p = { account_id: String(acct.id), wallet: acct.wallet, token: '0x' + '77'.repeat(20) };
   assert.equal(await exits.alertExit(p, { name: 'base' }, { id: 'intent-1' }, 'Stop-loss: down 21.0%, past your 20% limit.'), 1);

@@ -1,7 +1,7 @@
 /**
  * Alert channels end to end against a real Postgres: linking Telegram (with
  * Telegram's webhook played here), confirming an email, a browser push
- * subscription, then risk monitor alerts going out to each channel that wants
+ * subscription, then alerts going out to each channel that wants
  * them, with retries, channels switched off when they can't work, and
  * unsubscribing. The three providers are stand-ins (no network); the Web Push
  * request itself is built for real by the web-push library.
@@ -58,6 +58,11 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
     assert.match(start.body.link, /^https:\/\/t\.me\/RektBullTestBot\?start=/);
     assert.equal((await hook(`/start ${code}`, undefined, 'wrong')).status, 403, 'a forged webhook is refused');
     assert.equal((await hook(`/start ${code}`, { id: 9, type: 'group' })).body.linked, undefined, 'groups are ignored');
+    const quiet = sent.telegram.length;
+    const added = await call('POST', '/v1/telegram/webhook', { my_chat_member: { chat: { id: -100, type: 'supergroup' }, new_chat_member: { status: 'member' } } }, { 'x-telegram-bot-api-secret-token': 'hook-secret' });
+    assert.deepEqual([added.status, added.body.ok], [200, true], 'added to a group: nothing to do, and no retry from Telegram');
+    assert.equal((await hook(`0x${'ab'.repeat(20)} https://example.com`, { id: -100, type: 'supergroup' })).body.ok, true);
+    assert.equal(sent.telegram.length, quiet, 'the bot says nothing in groups');
     assert.equal((await hook(`/start ${code}`)).body.linked, true);
     assert.equal((await hook(`/start ${code}`, { id: 888, type: 'private' })).body.linked, undefined, 'a code works once');
     assert.match(sent.telegram.at(-1).text, /expired or was already used/);
@@ -70,8 +75,8 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
     const r = await call('POST', '/v1/alerts/channels/email', { email: 'Alice@Example.com' });
     assert.equal(r.body.to, 'alice@example.com');
     const url = sent.email.at(-1).text.match(/https:\/\/rektbull\.test(\S+)/)[1];
-    assert.equal((await call('GET', url)).location, '/safety?email=confirmed#monitor-card');
-    assert.equal((await call('GET', url)).location, '/safety?email=expired#monitor-card', 'a confirmation link works once');
+    assert.equal((await call('GET', url)).location, '/safety?email=confirmed#alerts-card');
+    assert.equal((await call('GET', url)).location, '/safety?email=expired#alerts-card', 'a confirmation link works once');
     for (let i = 0; i < 2; i++) await call('POST', '/v1/alerts/channels/email', { email: `x${i}@example.com` });
     assert.equal((await call('POST', '/v1/alerts/channels/email', { email: 'y@example.com' })).status, 429, 'three confirmation emails a day');
   });
@@ -90,7 +95,7 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
 
   const alert = async (severity, title = `A ${severity} alert`, extra = {}) => {
     const { rows } = await db.query(
-      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key) VALUES ($1, $2, 'new_approval', $3, $4, $5, $6) RETURNING id`,
+      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key) VALUES ($1, $2, 'wallet_linked', $3, $4, $5, $6) RETURNING id`,
       [acct.id, '0x' + 'cd'.repeat(20), severity, title, JSON.stringify({ reasons: [{ text: 'Flagged for phishing.', source: 'GoPlus (data from SlowMist)' }], ...extra }), crypto.randomUUID()]);
     await dispatch.enqueue([rows[0].id]);
     return rows[0].id;
@@ -99,14 +104,15 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
 
   await t.test('an alert goes to every channel that wants it, with its reasons, sources and a link', async () => {
     const before = { ...Object.fromEntries(Object.entries(sent).map(([k, v]) => [k, v.length])) };
-    const id = await alert('critical', 'New critical-risk approval: <script>x</script>');
+    const id = await alert('critical', 'A new wallet was linked: <script>x</script>');
     assert.equal(await dispatch.tick(), 3);
     assert.deepEqual((await deliveries(id)).map(d => [d.kind, d.status]), [['email', 'sent'], ['push', 'sent'], ['telegram', 'sent']]);
     const tg = sent.telegram.at(-1);
     assert.equal(tg.chatId, '777');
-    assert.match(tg.text, /^CRITICAL: New critical-risk approval/);
+    assert.match(tg.text, /^CRITICAL: A new wallet was linked/);
     assert.match(tg.text, /Flagged for phishing\. \(GoPlus \(data from SlowMist\)\)/);
-    assert.equal(tg.url, `https://rektbull.test/safety?wallet=0x${'cd'.repeat(20)}#approvals-card`);
+    assert.equal(tg.url, 'https://rektbull.test/safety#alerts-card');
+    assert.equal(tg.action, 'Open RektBull');
     const em = sent.email.at(-1);
     assert.equal(em.to, 'alice@example.com');
     assert.ok(!em.html.includes('<script>'), 'nothing in an alert becomes markup');
@@ -155,7 +161,7 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
     assert.equal((await hook('/stop')).body.stopped, true);
     const em = sent.email.at(-1);
     const u = new URL(em.unsubscribeUrl);
-    assert.equal((await call('GET', `${u.pathname}?c=${u.searchParams.get('c')}&t=forged`)).location, '/safety?email=bad-link#monitor-card');
+    assert.equal((await call('GET', `${u.pathname}?c=${u.searchParams.get('c')}&t=forged`)).location, '/safety?email=bad-link#alerts-card');
     assert.equal((await call('POST', u.pathname + u.search)).body.ok, true, 'one-click (RFC 8058)');
     const ch = (await call('GET', '/v1/alerts/channels')).body.channels;
     assert.ok(ch.every(c => !c.active), 'all three off');

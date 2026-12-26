@@ -31,11 +31,6 @@
       for (const [btn, id] of [['quick', 'token_quick_check'], ['report', 'token_report'], ['launch', 'launch_check']]) {
         if (catalog[id]?.paused) { $(btn).disabled = true; $(btn).title = 'Paused by RektBull for now'; }
       }
-      if ($('audit-card')) {
-      $('audit-price').textContent = window.RB.priceLabel(catalog.contract_audit);
-      $('audit-chain').replaceChildren(...chains.filter(c => c !== 'solana').map(c => el('option', { value: c }, CHAIN_NAMES[c] || c)));
-      if (/^0x[0-9a-fA-F]{40}$/.test(link.get('audit') || '')) { $('audit-address').value = link.get('audit'); if (chains.includes(link.get('chain'))) $('audit-chain').value = link.get('chain'); }
-      }
       renderPasses();
     } catch (err) { say('check-msg', 'Could not load the page\'s settings: ' + err.message, 'bad'); }
   })();
@@ -137,90 +132,6 @@
     parts.push(el('p', { class: 'paid' }, `Checked ${new Date(r.checked_at).toLocaleString()}`, window.RB.paidLabel(r.run || {}), ` · Sources: ${r.sources.join('; ')}`));
     $('result').replaceChildren(...parts);
     $('result').hidden = false;
-  }
-
-  /* ── contract audit ── */
-  $('audit')?.addEventListener('click', async () => {
-    const body = { chain: $('audit-chain').value, address: $('audit-address').value.trim() };
-    if (!body.address) return say('audit-msg', 'Paste the contract\'s address first.', 'bad');
-    $('audit').disabled = true;
-    $('audit-result').hidden = true;
-    say('audit-msg', 'Starting the audit…');
-    try {
-      const started = await api('POST', '/v1/contracts/audit', body);
-      // It runs on RektBull's worker and takes a few minutes: the page checks back, and picks it up again after a
-      // reload (the run's id is kept in this browser until it's done).
-      if (started.run?.poll) await followAudit(started.run.id);
-      else { showAudit(started); say('audit-msg', ''); }
-    } catch (err) {
-      say('audit-msg', err.final ? err.message : explain(err, 'contract_audit'), 'bad');
-      if (err.status === 402) $('account-card').scrollIntoView({ behavior: 'smooth' });
-    } finally {
-      $('audit').disabled = false;
-      if (window.RB.signedIn()) loadAccount();
-    }
-  });
-  const AUDIT_KEY = 'rb:audit-run';
-  const keep = id => { try { if (id) localStorage.setItem(AUDIT_KEY, id); else localStorage.removeItem(AUDIT_KEY); } catch { /* private mode: no resuming */ } };
-  async function followAudit(id) {
-    keep(id);
-    $('audit').disabled = true;
-    say('audit-msg', 'Reading the verified source, compiling it and running Slither, then writing the summary. This takes a few minutes; you can leave this page and come back.');
-    for (let i = 0; i < 240; i++) {
-      let r;
-      try { r = await api('GET', '/v1/runs/' + id); } catch (err) {
-        if (err.status === 404) { keep(null); throw err; }
-        await window.RB.sleep(5000); continue; // a blip: try again
-      }
-      if (r.status === 'succeeded') { keep(null); showAudit(r); say('audit-msg', ''); return; }
-      if (r.status === 'failed') { keep(null); throw Object.assign(new Error(`${r.error?.message || 'The audit failed.'} ${r.run?.paid_with === 'credits' ? 'Your credits were given back.' : 'You weren\'t charged.'}`), { final: true }); }
-      await window.RB.sleep(5000);
-    }
-    throw Object.assign(new Error('It\'s taking longer than usual. Reload this page in a few minutes: it picks the audit up again.'), { final: true });
-  }
-  // An audit started before a reload: pick it up once signed in (or at once, for one paid without an account).
-  (() => {
-    let id = null;
-    try { id = localStorage.getItem(AUDIT_KEY); } catch { /* none */ }
-    if (!id || !$('audit-card')) return;
-    const resume = () => followAudit(id).catch(err => say('audit-msg', err.final ? err.message : explain(err, 'contract_audit'), 'bad')).finally(() => { $('audit').disabled = false; });
-    window.RB.onSignedIn(resume);
-  })();
-
-  const IMPACT = { High: 'high', Medium: 'medium', Low: 'low' };
-  function showAudit(r) {
-    const where = l => `${l.file || '?'}${l.lines?.length ? `:${l.lines[0]}${l.lines[1] !== l.lines[0] ? `-${l.lines[1]}` : ''}` : ''}`;
-    const parts = [
-      el('h3', {}, r.contract.name || 'Contract', ' ', el('span', { class: 'mono small' }, r.address), ' on ', CHAIN_NAMES[r.chain] || r.chain),
-      el('p', { class: 'small muted' }, r.units.map(u => `${u.role === 'implementation' ? 'Implementation' : r.contract.proxy ? 'Proxy' : 'Contract'} ${u.contract_name || ''}: ${u.verified ? `verified, ${u.own_files} of its own file${u.own_files === 1 ? '' : 's'} (${u.files} with libraries), ${u.compiler}` : 'not verified'}`).join(' · ')),
-    ];
-    if (r.summary?.markdown) parts.push(el('div', { class: 'report' }, markdown(r.summary.markdown)), el('p', { class: 'small muted' }, `Written by ${r.summary.written_by} from the findings below only; it doesn't add or confirm any.`));
-    else if (r.summary?.not_written) parts.push(el('p', { class: 'small muted' }, r.summary.not_written));
-    for (const s of r.slither) {
-      parts.push(el('h3', {}, `Slither${r.slither.length > 1 ? ` (${s.role})` : ''}`));
-      if (s.not_run) { parts.push(el('p', { class: 'small risk' }, s.not_run)); continue; }
-      parts.push(el('p', { class: 'small muted' }, `${s.detectors} detectors, Slither ${s.slither}, solc ${s.solc}, ${s.seconds}s. ${Object.values(s.informational_counts || {}).reduce((a, b) => a + b, 0)} informational notes not listed${s.library_findings_hidden ? `; ${s.library_findings_hidden} in libraries not listed` : ''}.`));
-      parts.push(s.findings.length ? el('ul', { class: 'flags' }, s.findings.map(f => el('li', { class: IMPACT[f.impact] || 'low' },
-        el('div', {}, el('span', { class: 'sev' }, `${f.impact} · ${f.confidence} confidence`), el('strong', {}, f.check)),
-        el('div', { class: 'small' }, f.description),
-        el('div', { class: 'source' }, 'Where: ', f.locations.slice(0, 3).map(where).join(', ') || 'not given', ' · Source: Slither')))) : el('p', {}, 'Slither listed no high, medium or low findings in the contract\'s own code.'));
-    }
-    const leads = r.leads.filter(l => l.severity !== 'info');
-    const powers = r.leads.filter(l => l.severity === 'info');
-    if (leads.length) {
-      parts.push(el('h3', {}, 'Checklist patterns'), el('ul', { class: 'flags' }, leads.map(l => el('li', { class: l.severity },
-        el('div', {}, el('span', { class: 'sev' }, l.severity), el('strong', {}, l.title)),
-        el('div', { class: 'small mono' }, l.snippet), el('div', { class: 'source' }, `Where: ${l.file}:${l.line} · Source: pattern check (${l.rule})`)))));
-    }
-    if (powers.length) parts.push(el('h3', {}, 'Who holds power over it'), el('ul', { class: 'small' }, powers.map(l => el('li', {}, `${l.title} (${l.file}:${l.line})`))));
-    const bugs = r.compiler.flatMap(c => (c.known_bugs || []).filter(b => b.applies !== false).map(b => ({ ...b, role: c.role })));
-    if (bugs.length) parts.push(el('h3', {}, 'Known compiler bugs that may apply'), el('ul', { class: 'small' }, bugs.slice(0, 10).map(b => el('li', {}, el('strong', {}, b.name), ` (${b.severity}${b.applies === 'unknown' ? `, ${b.why}` : ''}): ${b.summary}`))), el('p', { class: 'source' }, 'Source: the Solidity team\'s bug list. A bug matters only where the code uses what it breaks.'));
-    if (r.not_checked?.length) parts.push(el('h3', {}, 'What we couldn\'t check'), el('ul', { class: 'small' }, r.not_checked.map(n => el('li', {}, el('strong', {}, n.check), ': ', n.reason))));
-    parts.push(el('p', { class: 'muted small' }, r.note));
-    if (r.report_pdf) parts.push(el('p', {}, el('a', { class: 'btn primary', href: r.report_pdf, download: '' }, 'Download the PDF report'), el('span', { class: 'small muted' }, ' Keep the link: it is the key to your report.')));
-    parts.push(el('p', { class: 'paid' }, `Checked ${new Date(r.checked_at).toLocaleString()}`, window.RB.paidLabel(r.run || {}), ` · Sources: ${r.sources.join('; ')}`));
-    $('audit-result').replaceChildren(...parts);
-    $('audit-result').hidden = false;
   }
 
   function marketFacts(m) {

@@ -80,8 +80,8 @@ test('New Graduations: checked graduations, told once, to the accounts that swit
   assert.equal(sol.detail.link, '/token?chain=solana&token=So1anaMint1111111111111111111111111111111111', 'a Solana coin links its token page');
   const { rows: [rug] } = await db.query(`SELECT passed, reason FROM graduation_feed WHERE token = $1`, [RUG]);
   assert.deepEqual([rug.passed, rug.reason], [false, verdicts[RUG]], 'the reason kept; EVM tokens stored lowercase');
-  // In the inbox: the coin and the buy, not the approval cleanup.
-  const inbox = await require('../src/services/monitor').alerts(a);
+  // In the inbox: the coin and the buy.
+  const inbox = await require('../src/alerts/inbox').alerts(a);
   assert.deepEqual(inbox.find(x => x.title === good[0].title).links,
     [{ label: 'See the coin', path: `/token?chain=base&token=${GOOD}` }, { label: 'Review a buy', path: `/trade?chain=base&token=${GOOD}&side=buy#trade-card` }]);
 

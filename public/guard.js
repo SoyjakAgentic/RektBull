@@ -35,7 +35,7 @@
   const ZERO32 = '0x' + '0'.repeat(64);
   // GMX's Keys.SUBACCOUNT_ORDER_ACTION: keccak256(abi.encode("SUBACCOUNT_ORDER_ACTION")) (src/gmx/subaccount.js).
   const ORDER_ACTION = '0x2a0791687fd34f2095c484a9fa4e25057d3ef79a97fcd8c61436047a7bdf4cbe';
-  const UNLIMITED = 2n ** 159n; // as src/services/presign.js: anything this large is treated as "everything"
+  const UNLIMITED = 2n ** 159n; // anything this large is treated as "everything"
   const lower = a => (typeof a === 'string' ? a.toLowerCase() : a);
   const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
   const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : String(a));

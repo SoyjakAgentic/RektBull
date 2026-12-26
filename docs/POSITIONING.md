@@ -1,5 +1,10 @@
 # Positioning
 
+> **Out of date (26 December 2026).** RektBull is being repositioned around trading ("Alpha to Execution Layer"),
+> and the free wallet checkup, approval cleanup, the wallet monitor, the pre-sign extension and Snap, the contract audit,
+> Group Guard and the MCP server this plan leans on were removed. It's rewritten with the new positioning in its own
+> change; until then, don't take its hooks, targets or keyword pages as current.
+
 *Decided 4 November 2026. The site's copy, the SEO plan ([SEO.md](SEO.md)) and
 the launch campaign ([LAUNCH_CAMPAIGN.md](LAUNCH_CAMPAIGN.md)) follow this. If
 it changes, change those with it.*

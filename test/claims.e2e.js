@@ -117,7 +117,7 @@ test('find money, end to end', { skip: (!DB && 'set TEST_DATABASE_URL') || (!bui
   require('../src/providers/prices').usdPrices = async ids => Object.fromEntries(ids.filter(id => id.endsWith(RWD)).map(id => [id, 1]));
   require('../src/providers/prices').usdPrice = async () => 3000;
   // eth_simulateV1, played by the node: each call sent from the wallet, then all rolled back.
-  require('../src/services/presign').simulate = async (_chain, from, calls) => {
+  require('../src/services/simulation').simulate = async (_chain, from, calls) => {
     const snap = await provider.send('evm_snapshot', []);
     try {
       await provider.send('hardhat_impersonateAccount', [from]);

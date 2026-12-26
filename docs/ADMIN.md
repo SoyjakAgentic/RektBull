@@ -23,7 +23,7 @@ For RektBull's owners. Open `/admin` and sign in with a wallet listed in
 
 | What | Can change | Limits |
 |---|---|---|
-| Paid runs (quick check, report, launch check, contract audit, pre-sign check, approval cleanup) | Price, and points where a run takes points | Free ($0: signed in, capped a day) to $1,000; 1 to 100 points |
+| Paid runs (quick check, report, launch check) | Price, and points where a run takes points | Free ($0: signed in, capped a day) to $1,000; 1 to 100 points |
 | Safety Pro, 30 and 365 days | Price | $1 to $1,000 |
 | Claim fee | Standard and Safety Pro rate | 0% to 10%; Safety Pro no higher than standard |
 | Free points | A month, a new wallet's, per IP a day | 0 to 1,000; a new wallet no more than everyone |
@@ -37,8 +37,8 @@ puts a product back to the price in `src/payments/catalog.js`.
 
 ## AI agents
 
-Each agent (the eight on the AI agents tab, Group Guard, Channel Poster and
-Contract Audit) is in one of three states:
+Each agent (the eight on the AI agents tab, and Channel Poster) is in one of
+three states:
 
 - **Active:** listed and working.
 - **Hidden:** keeps working for anyone already using it and by its direct
@@ -46,7 +46,7 @@ Contract Audit) is in one of three states:
   `llms.txt`; its page is `noindex`.
 - **Off:** paused. New runs are refused with a plain message (a paid run before
   any charge), schedules stop, and its users get one alert: accounts that had it
-  on, each Group Guard group, and each Channel Poster owner. Settings are kept,
+  on, and each Channel Poster owner. Settings are kept,
   so switching it back on carries on where it was.
 
 ## Services
@@ -80,9 +80,8 @@ Each service is in one of three states:
 - **The rule:** pausing stops new work only. Selling, closing, cancelling,
   withdrawing, redeeming and revoking always stay open, as with region blocks.
 - **Paid checks:** a paused check is refused before any charge, and before its
-  input is even read. The quick check, the token report, the launch check, the
-  pre-sign check, the proposal summary and approval cleanup each have a
-  switch.
+  input is even read. The quick check, the token report and the launch check
+  each have a switch.
 - **Desks:**
 
   | Desk | Pausing stops | Still open |
@@ -91,7 +90,6 @@ Each service is in one of three states:
   | Perps (Hyperliquid) | Opening or adding to positions, leverage and margin changes, new agent approvals | Closing, cancelling, revoking |
   | Predictions (Polymarket) | Buys, approvals, wallet set-up, funding, new automatic trading | Selling, redeeming, withdrawing, stopping automatic trading, sending what was prepared |
   | Airdrop and unclaimed-funds finder | New checks and claims | Confirming a claim already sent |
-  | Free wallet checkup | New checkups | — |
 
 - **Users see:** a plain message ("… is paused by RektBull for now. Nothing
   was charged. Still open: …"). The Safety page turns a paused check's button
@@ -216,8 +214,7 @@ Enterprise feature). So a small Cloudflare Worker,
   code for the visitor, for the Perps and Predictions region blocks.
 
 **Long runs.** Cloudflare ends a request that gets no answer in about two
-minutes. The only run that takes longer, the contract audit, runs on the worker
-and the page checks back (`src/payments/backgroundRuns.js`).
+minutes; no run takes that long.
 
 **Setting it up**
 

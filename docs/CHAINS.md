@@ -61,7 +61,7 @@ the 0x sale test alone. It's worth adding once one of them does.
 
 An RPC node (Chainstack) answers about the chain now and one block or transaction at a time; it keeps no index of a
 wallet's history or a token's transfers, and verified source isn't onchain at all. Those come from an explorer's
-indexer, which the token check, the bundle check, approvals, portfolio and Contract Audit read (`providers/explorer.js`).
+indexer, which the token check, the bundle check and portfolio read (`providers/explorer.js`).
 
 - **Etherscan Lite** ($49 a month, $41.65 billed yearly; 5 calls a second, 100,000 a day): the cheapest plan that
   covers all twelve chains. Etherscan's free plan serves verified source everywhere, but history (transfers,

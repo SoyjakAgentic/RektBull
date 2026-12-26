@@ -212,7 +212,7 @@ RektBull's systems, on the backend and the frontend, and harden them. Starting p
   service accounts, database roles and secrets; KMS behind VPC Service Controls; alerts on key use from the wrong
   service; the payout float; CI and its secrets (pinned Actions, required reviews); dependencies (Socket, OSV-Scanner).
 - **Frontend:** the browser signing guard (item 5); the site's files served apart from the API; the Content Security
-  Policy (`src/app.js`); third-party scripts; the browser extension and Telegram app.
+  Policy (`src/app.js`); third-party scripts; the Telegram app.
 - **Accounts:** hardware 2FA for the owner's Google and GitHub accounts; no service-account key files.
 
 The result is a written threat review with each attack path, what stops it today, and the fix, turned into PRs and

@@ -5,7 +5,7 @@
  * `not_read`, never assumed to be zero.
  */
 const { ethers } = require('ethers');
-const { multicall } = require('../services/approvals');
+const { multicall } = require('../providers/multicall');
 const rpc = require('../providers/rpc');
 const venues = require('./venues');
 const { cached } = require('../lib/cache');

@@ -13,8 +13,8 @@
     <div class="wrap">
       <span class="eyebrow">Safety desk</span>
       <h1>Check it before it <em>costs you</em></h1>
-      <p>Check a token before you buy it, clean up what apps can still take from your wallet, and get alerts when something changes. Every finding names its source.</p>
-      <nav class="jump" aria-label="On this page"><a href="#check-card">Token check</a><a href="#approvals-card">Approvals</a><a href="#monitor-card">Risk monitor</a><a href="#account-card">Account and Safety Pro</a></nav>
+      <p>Check a token before you buy it, and get alerts when something changes. Every finding names its source.</p>
+      <nav class="jump" aria-label="On this page"><a href="#check-card">Token check</a><a href="#alerts-card">Alerts</a><a href="#account-card">Account and Safety Pro</a></nav>
     </div>
   </section>
   <main class="tool">
@@ -37,50 +37,11 @@
       <div id="result" hidden></div>
     </section>
 
-    <!--agent:contract_audit-->
-    <section class="card" id="audit-card">
-      <h2>Audit a contract <span class="tag">First pass</span></h2>
-      <p class="muted">A first-pass security review of a verified contract, and a proxy's implementation with it: Slither's detectors on the contract compiled as it was verified, checks from an audit checklist, the compiler's known bugs, and who holds power over it, explained in plain English, with a downloadable PDF report. These are flags for a person to confirm, not a full audit, and nothing in it is financial advice.</p>
-      <div class="grid">
-        <label>Chain<select id="audit-chain"></select></label>
-        <label class="wide">Contract address
-          <input id="audit-address" placeholder="0x…" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row"><button id="audit" class="primary">Run the audit<span class="price" id="audit-price"></span></button></div>
-      <p id="audit-msg" class="msg"></p>
-      <div id="audit-result" hidden></div>
-    </section><!--/agent:contract_audit-->
-
-    <!--svc:approval_cleanup--><section class="card" id="approvals-card">
-      <h2>Clean up your approvals</h2>
-      <p class="muted">Every app you've traded with may still be allowed to take your tokens. Most approval scams use exactly that. See what's open on Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain, which approvals are risky and why, and revoke them from your wallet.</p>
-      <div class="grid">
-        <label class="wide">Wallet address
-          <input id="a-wallet" placeholder="0x…" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="row">
-        <button id="a-preview">Free preview</button>
-        <button id="a-cleanup" class="primary">Full cleanup<span class="price" id="a-price"></span></button>
-      </div>
-      <p id="a-msg" class="msg"></p>
-      <div id="a-summary" hidden></div>
-      <div id="a-result" hidden></div>
-    </section><!--/svc:approval_cleanup-->
-
-    <section class="card" id="monitor-card">
-      <h2>Risk monitor <span id="m-unread" class="tag" hidden></span></h2>
-      <p class="muted">RektBull checks your wallets every day and tells you when something changes: a new risky approval, a spender that gets flagged, a contract you approved that has its code replaced, or a stablecoin you hold losing its peg. Every alert says why, and where the facts come from.</p>
-      <div id="m-off" class="small" hidden></div>
-      <div id="m-on" hidden>
-        <div id="m-wallets"></div>
-        <div class="grid">
-          <label class="wide">Watch a wallet<input id="m-wallet" placeholder="0x…" autocomplete="off" spellcheck="false"></label>
-          <label>Name (optional)<input id="m-label" maxlength="60" placeholder="e.g. main"></label>
-        </div>
-        <button id="m-add">Watch this wallet</button>
-        <p id="m-msg" class="msg"></p>
+    <section class="card" id="alerts-card">
+      <h2>Your alerts <span id="al-unread" class="tag" hidden></span></h2>
+      <p class="muted">What your agents and RektBull raise for your account: a coin you hold at risk, a followed wallet's trade, a position near liquidation, a wallet linked to your account. Every alert says why, and where the facts come from.</p>
+      <p id="al-off" class="small">Sign in to see your alerts and choose where they go.</p>
+      <div id="al-on" hidden>
         <h3>Where should alerts go?</h3>
         <p class="muted small">Get alerts without coming back here. Critical and high-risk alerts are sent straight away.</p>
         <div id="ch-list"></div>
@@ -94,14 +55,15 @@
         <div class="row"><button id="ch-email-add">Send confirmation email</button><button id="ch-test" class="link">Send a test alert</button></div>
         <p id="ch-msg" class="msg"></p>
         <h3>Alerts</h3>
-        <div class="row"><button id="m-read" class="link">Mark all as read</button></div>
-        <div id="m-alerts" class="small muted">No alerts yet.</div>
+        <div class="row"><button id="al-read" class="link">Mark all as read</button></div>
+        <p id="al-msg" class="msg"></p>
+        <div id="al-list" class="small muted">No alerts yet.</div>
       </div>
     </section>
 
     <section class="card" id="account-card">
       <h2>Your account</h2>
-      <p class="muted">Sign in with your wallet for {{free_points}} free points a month: a quick check is 1 point, an approval cleanup 5. Signing in costs nothing and moves no funds.</p>
+      <p class="muted">Sign in with your wallet for {{free_points}} free points a month: a quick check is 1 point. Signing in costs nothing and moves no funds.</p>
       <div id="wallets" class="row"></div>
       <button id="signin" class="primary" disabled>Sign in with this wallet</button>
       <p id="connect-msg" class="msg"></p>
@@ -146,7 +108,7 @@
         <h3>Your data</h3>
         <p class="muted small">What RektBull keeps and why is on the <a href="/privacy">privacy page</a>.</p>
         <div class="row"><button id="d-export">Download my data</button></div>
-        <label class="small">To delete your personal data (email, alert channels, watched wallets and alerts, extension links, trading settings), type DELETE<input id="d-confirm" autocomplete="off" spellcheck="false"></label>
+        <label class="small">To delete your personal data (email, alert channels and alerts, trading settings), type DELETE<input id="d-confirm" autocomplete="off" spellcheck="false"></label>
         <div class="row"><button id="d-delete" class="danger">Delete my data</button></div>
         <p id="d-msg" class="msg"></p>
       </div>
@@ -161,7 +123,7 @@
 
     <section class="card">
       <h2>For bots and AI agents</h2>
-      <p class="muted small">No account needed: pay per call with <a href="https://www.x402.org/">x402</a> (USDC on Base). <code>POST /v1/tokens/quick-check</code><!--svc-inline:token_report--> and <code>POST /v1/tokens/report</code><!--/svc-inline:token_report--> with <code>{"chain", "token_address"}</code>; <code>POST /v1/approvals/cleanup</code> with <code>{"wallet"}</code>; <code>POST /v1/governance/summary</code> with <code>{"proposal_id"}</code> (a Snapshot proposal); <code>POST /v1/presign/check</code> with a wallet request (<code>{"chain_id", "from", "origin", "method", "params"}</code>); prices and payment options at <a href="/v1/catalog"><code>/v1/catalog</code></a>.</p>
+      <p class="muted small">No account needed: pay per call with <a href="https://www.x402.org/">x402</a> (USDC on Base). <code>POST /v1/tokens/quick-check</code><!--svc-inline:token_report--> and <code>POST /v1/tokens/report</code><!--/svc-inline:token_report--> with <code>{"chain", "token_address"}</code>; prices and payment options at <a href="/v1/catalog"><code>/v1/catalog</code></a>.</p>
     </section>
   </main>
 
@@ -171,8 +133,7 @@
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
   <script src="/safety.js"></script>
-  <script src="/approvals.js"></script>
-  <script src="/monitor.js"></script>
+  <script src="/alerts.js"></script>
   <script src="/mydata.js"></script>
 </body>
 </html>

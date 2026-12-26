@@ -137,7 +137,7 @@ async function checkedLinks(list) {
 /** What an address holds of the token now, as a share of the supply, read from the chain (30 s). */
 function holdsNow(chain, token, who) {
   return cached(`token:holds:${chain}:${token}:${who}`, 30, async () => {
-    const { multicall } = require('./approvals');
+    const { multicall } = require('../providers/multicall');
     const [bal, supply] = await multicall(chain, [
       { target: token, iface: ERC20, fn: 'balanceOf', args: [who] },
       { target: token, iface: ERC20, fn: 'totalSupply', args: [] },

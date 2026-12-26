@@ -8,19 +8,15 @@ const env = require('../config/env');
 const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 const SEVERITY = { critical: 'CRITICAL', high: 'HIGH', medium: 'MEDIUM', low: 'LOW', info: 'INFO' };
 
-function reviewUrl(alert) {
-  return `${env.publicUrl}/safety?wallet=${encodeURIComponent(alert.wallet)}#approvals-card`;
-}
+/** Where an alert with no page of its own opens: the inbox. */
+const INBOX = '/safety#alerts-card';
 
 function reasons(alert) {
-  const list = alert.detail?.reasons || (alert.detail?.risky || []).flatMap(r => r.reasons || []).slice(0, 4);
-  return list.slice(0, 4).map(r => `• ${r.text} (${r.source})`);
+  return (alert.detail?.reasons || []).slice(0, 4).map(r => `• ${r.text} (${r.source})`);
 }
 
 /** Where the AI agents' own alerts link (src/services/myAgents.js). */
 const AGENT_LINKS = {
-  checkup: { action: 'See your checkup', path: a => `/?wallet=${encodeURIComponent(a.wallet)}#results` },
-  claimable: { action: 'Review and claim', path: a => `/find?wallet=${encodeURIComponent(a.wallet)}` },
   token_watch: { action: 'See the token check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
   launch_safety: { action: 'See the launch check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
   trade_exit: { action: 'See the trade', path: () => '/trade' },
@@ -63,12 +59,11 @@ function message(alert) {
       ...(more.length ? { more } : {}),
     };
   }
-  const url = alert.kind === 'depeg' ? `${env.publicUrl}/safety#monitor-card` : reviewUrl(alert);
   return {
     subject: `RektBull ${alert.severity === 'info' ? '' : `${SEVERITY[alert.severity]} `}alert: ${alert.title}`.slice(0, 150),
     text: lines.join('\n'),
-    url,
-    action: alert.kind === 'depeg' ? 'Open RektBull' : 'Review and revoke',
+    url: `${env.publicUrl}${INBOX}`,
+    action: 'Open RektBull',
   };
 }
 
@@ -85,7 +80,7 @@ function emailHtml(m, unsubscribeUrl) {
 
 /**
  * What an agent's alert offers in the inbox, [{ label, path }]: the alert's own links if it has them, else its agent's
- * action. Null for the risk monitor's own alerts (the inbox offers their approval cleanup).
+ * action. Null for an alert with no page of its own (it's read in the inbox).
  */
 function links(alert) {
   if (Array.isArray(alert.detail?.links) && alert.detail.links.length) return alert.detail.links.filter(l => typeof l.path === 'string' && l.path.startsWith('/'));
@@ -94,4 +89,4 @@ function links(alert) {
   return [{ label: typeof agent.action === 'function' ? agent.action(alert) : agent.action, path: agent.path(alert) }];
 }
 
-module.exports = { message, emailHtml, escapeHtml, reviewUrl, links };
+module.exports = { message, emailHtml, escapeHtml, links };

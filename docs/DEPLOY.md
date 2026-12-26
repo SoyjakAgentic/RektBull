@@ -21,8 +21,8 @@ Migrations run on start.
 Everything runs in **one Google Cloud region**: the five services, the image registry, the site's bucket, the KMS key
 rings and the reserved outbound address. It's one setting, `REGION`:
 
-- on the build trigger as the substitution `_REGION` (`cloudbuild.yaml` and `analyzer/cloudbuild.yaml` have no default,
-  and stop at their first step until it's given);
+- on the build trigger as the substitution `_REGION` (`cloudbuild.yaml` has no default, and stops at its first step
+  until it's given);
 - in the shell for this guide's commands, set once: `export REGION=…`.
 
 **No region is chosen yet.** Choose one before the first KMS command. A KMS key ring can never be moved or deleted. A
@@ -140,25 +140,22 @@ have the page reviewed by a lawyer for the places you serve.
 
 ## Alerts: Telegram, email, browser push
 
-The risk monitor sends alerts to whatever each user links. Each channel is
+Agents send alerts to whatever each user links. Each channel is
 optional; one that isn't set up shows as "not available yet" on the page.
 Set `PUBLIC_URL=https://rektbull.com` so links in alerts point to the site.
 
 **Telegram** (free):
 1. In Telegram, message @BotFather: `/newbot`, name it **RektBull** (it sends
-   alerts and is the Group Guard bot, so the name is what group members see)
-   and get its token. `/setprivacy` → Enable, and `/setjoingroups` → Enable.
-   Group Guard is made an admin in each group, and admins receive every
-   message even with privacy on; members' joins come as `chat_member`
-   updates, which Telegram sends only when listed in `allowed_updates` below.
-   Give it the bull's calm face as its picture (`public/brand/`).
+   alerts, and Channel Poster posts with it in project channels, so the name is
+   what their readers see) and get its token. `/setprivacy` → Enable. Give it
+   the bull's calm face as its picture (`public/brand/`).
 2. Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` (without @), and
    `TELEGRAM_WEBHOOK_SECRET` (a long random string: `openssl rand -hex 32`).
 3. Point Telegram at the web service, with the same secret:
    ```bash
    curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
      -d url=https://rektbull.com/v1/telegram/webhook \
-     -d secret_token=$TELEGRAM_WEBHOOK_SECRET -d 'allowed_updates=["message","edited_message","my_chat_member","chat_member","callback_query"]'
+     -d secret_token=$TELEGRAM_WEBHOOK_SECRET -d 'allowed_updates=["message","my_chat_member","callback_query"]'
    ```
    Requests without that secret are refused.
 
@@ -185,43 +182,10 @@ The worker sends due alerts every 20 seconds, retrying a failed send after
 (bot blocked, browser unsubscribed, address rejected) is switched off and the
 user sees why.
 
-## The contract analyzer (Contract Audit)
-
-Slither runs in its own small service, `analyzer/` (ported from Soyjak): its
-own image and Cloud Run service, so the API's image stays Node-only and a
-large analysis gets its own memory. It compiles each contract with the solc
-version it was verified with (installed on first use and checked against its
-published hash) and runs Slither's detectors; nothing in a contract is run.
-
-1. Build and deploy it (once, and again only when Slither is upgraded):
-   ```bash
-   gcloud builds submit analyzer --config analyzer/cloudbuild.yaml --substitutions=_REGION=$REGION
-   ```
-   It deploys `rektbull-analyzer`: private (`--no-allow-unauthenticated`),
-   2 CPU and 4 GiB, one analysis per instance, scaled to zero between audits
-   (the first audit after a quiet spell waits a few seconds to start).
-2. Let the worker call it, and only the worker (it runs the audits):
-   ```bash
-   gcloud run services add-iam-policy-binding rektbull-analyzer --region=<region> \
-     --member=serviceAccount:rektbull-worker@<project>.iam.gserviceaccount.com --role=roles/run.invoker
-   ```
-   On Cloud Run each call carries an ID token for that account
-   (`src/services/contractAudit.js`).
-3. Set `ANALYZER_URL` on `rektbull-worker` to the service's `run.app` address.
-   Unset, or if it's down, each audit fails and is given back: nobody is charged.
-
-An audit can take a few minutes, longer than a proxy in front of the site
-(Cloudflare) lets one request run, so it runs on the worker
-(`src/payments/backgroundRuns.js`): the API charges and queues it and answers
-at once with its id, and the page reads it back from `GET /v1/runs/:id`. A
-failed audit is given back; an x402 payment is settled only after it succeeds. CI builds the image, checks
-it finds the bugs planted in `analyzer/test/vulnerable.json`, and runs
-`test/contractAudit.test.js` against it.
-
 ## Domain: rektbull.com
 
 - `rektbull.com` is Cloudflare's Worker in front of the load balancer below ("Hosting"): the pages from the bucket,
-  the API under `/v1` from `rektbull-api`; the extension and the Snap call `https://rektbull.com`. Redirect
+  the API under `/v1` from `rektbull-api`. Redirect
   `www.rektbull.com` to it.
 - Register `rektbull.app` and redirect it to `rektbull.com`.
 - **Email authentication before any alert email goes out:** SPF, DKIM and

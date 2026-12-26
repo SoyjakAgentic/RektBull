@@ -36,7 +36,6 @@ charged.
 | Run | Points | Price | Safety Pro |
 |---|---|---|---|
 | Token quick check | 1 | $0.25 | Included (fair use 200 a day) |
-| Approval cleanup | 5 | $1 | Included (fair use 20 a day) |
 | Token report (AI) | — | **Free** (signed in, 10 a day); paused and hidden for now | — |
 
 **Free runs.** An admin can set any run's price to $0. The owner made the token
@@ -71,9 +70,7 @@ use points: 3 a day signed out, 10 signed in.
 
 **The $1 question:** x402 client libraries default to refusing more than
 about $1 a call unless the payer raises the limit. The $0.25 quick check
-works with default clients. The $99 contract audit accepts x402 too, but
-most callers will need to raise their limit or use credits; the catalog says
-so in `x402_note`.
+works with default clients.
 
 **Setup:** `X402_PAY_TO` (an address you control, ideally a hardware wallet
 or Safe), `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` from the Coinbase Developer

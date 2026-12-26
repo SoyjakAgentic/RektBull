@@ -1,7 +1,7 @@
 /**
  * One image, several roles:
  *   web    - the HTTP API
- *   worker - the deposit watcher, the risk monitor and housekeeping
+ *   worker - the deposit watcher, the agents and housekeeping
  *   trade  - the trade service: confirms trades, runs exits, and sends
  *            automatic trades; the only role allowed to sign with RektBull's KMS key
  *   checks - the checks service: checks and signs DEX budget trades with its own key (src/checks/)
@@ -66,8 +66,6 @@ async function main() {
     job('research', 60 * 60 * 1000, () => require('./services/research').tick());
     // Safety Pro renewal reminders, hourly.
     job('pass_reminders', 60 * 60 * 1000, () => require('./payments/reminders').tick());
-    // The risk monitor: a few due wallets every 5 minutes (each is checked once a day).
-    job('monitor', 5 * 60 * 1000, () => require('./services/monitor').tick());
     // AI agents that run on a schedule (wallet checkup, claim assistant, token watch): the due ones, every 5 minutes.
     job('agents', 5 * 60 * 1000, () => require('./services/myAgents').tick());
     job('agents_fast', 60 * 1000, () => require('./services/myAgents').tick({ fast: true })); // Perps Guard: every 5 minutes per account, 20 accounts a minute
@@ -92,8 +90,7 @@ async function main() {
     // read above is the backstop, every GMX_COPY_BACKSTOP_MS.
     require('./gmx/copyStream').start();
     job('gmx_copy', 5 * 1000, () => require('./gmx/copy').tick());
-    job('background_runs', 5 * 1000, () => require('./payments/backgroundRuns').tick()); // paid runs that take minutes (the contract audit)
-    logger.info('worker started: deposit watcher and risk monitor', { chains: env.paymentChains });
+    logger.info('worker started', { chains: env.paymentChains });
   }
   if ((role === 'trade' || role === 'all') && env.databaseUrl) {
     setInterval(() => jobs.run('trade', async () => {

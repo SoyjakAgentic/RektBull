@@ -7,7 +7,7 @@
  * balances read onchain now (Multicall3): a transfer record says what came in
  * once; the chain says what's there now. Prices are DefiLlama's; a token it
  * doesn't price is listed as not priced, never guessed. DeFi positions on
- * Aave, Compound and Spark come from the yield desk's onchain read.
+ * Aave, Compound and Spark are read onchain (defi/positions.js).
  *
  * Facts on holdings: a token named like a major one (USDC, USDT, WETH) that
  * isn't its real contract, a name that carries a link, a stablecoin off its
@@ -19,7 +19,7 @@ const { EVM } = require('../providers/chains');
 const rpc = require('../providers/rpc');
 const explorer = require('../providers/explorer');
 const prices = require('../providers/prices');
-const approvals = require('./approvals');
+const mc = require('../providers/multicall');
 const { cached } = require('../lib/cache');
 
 const CHAINS = require('../providers/chains').WALLET_EVM;
@@ -45,7 +45,7 @@ const DUST_USD = 0.01;
 
 const r2 = v => Math.round(v * 100) / 100;
 const PART_MS = 25000;
-const within = (p, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} took too long; open its desk to see it`)), module.exports.PART_MS).unref())]);
+const within = (p, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} took too long; try again in a minute`)), module.exports.PART_MS).unref())]);
 
 /* ── per chain: the tokens it has seen, what's there now ── */
 
@@ -69,7 +69,7 @@ async function chainHoldings(chain, wallet) {
     notRead.push({ chain, what: 'tokens beyond the major ones', reason: `the explorer didn't answer (${err.message})` });
   }
   const list = [...seen.entries()];
-  const reads = await approvals.multicall(chain, list.map(([a]) => ({ target: a, iface: ERC20, fn: 'balanceOf', args: [wallet] })));
+  const reads = await mc.multicall(chain, list.map(([a]) => ({ target: a, iface: ERC20, fn: 'balanceOf', args: [wallet] })));
   const tokens = [];
   list.forEach(([address, meta], i) => {
     if (!reads[i]?.ok) return;
@@ -106,10 +106,9 @@ function tokenSignals(h) {
 async function portfolio(walletIn) {
   const wallet = String(walletIn).toLowerCase();
   return cached(`portfolio:${wallet}`, 300, async () => {
-    const [chainsR, positionsR, approvalsR] = await Promise.all([
+    const [chainsR, positionsR] = await Promise.all([
       Promise.allSettled(CHAINS.map(c => chainHoldings(c, wallet))),
       within(require('../defi/positions').read(wallet), 'Reading DeFi positions').then(v => ({ ok: true, v }), err => ({ ok: false, err })),
-      within(approvals.preview(wallet), 'The approval check').then(v => ({ ok: true, v }), err => ({ ok: false, err })),
     ]);
     const notRead = [];
     const held = [];
@@ -125,7 +124,7 @@ async function portfolio(walletIn) {
       const DEC = new ethers.Interface(['function decimals() view returns (uint8)']);
       for (const chain of new Set(needDecimals.map(h => h.chain))) {
         const these = needDecimals.filter(h => h.chain === chain);
-        const r = await approvals.multicall(chain, these.map(h => ({ target: h.address, iface: DEC, fn: 'decimals', args: [] }))).catch(() => []);
+        const r = await mc.multicall(chain, these.map(h => ({ target: h.address, iface: DEC, fn: 'decimals', args: [] }))).catch(() => []);
         these.forEach((h, i) => { h.decimals = r[i]?.ok ? Number(r[i].value[0]) : null; });
       }
     }
@@ -145,7 +144,7 @@ async function portfolio(walletIn) {
     });
     const priced = items.filter(i => i.usd !== null && i.usd >= DUST_USD && !i.signals.some(s => s.level === 'bad' && /real .* contract/.test(s.text))).sort((a, b) => b.usd - a.usd);
     const unpriced = items.filter(i => !priced.includes(i) && !(i.usd !== null && i.usd < DUST_USD));
-    const positions = positionsR.ok ? positionsR.v.positions.map(p => ({ kind: 'position', chain: p.chain, chain_name: CHAIN_NAMES[p.chain], protocol: p.name, symbol: p.asset, amount: Number(p.amount), usd: p.usd, signals: p.status === 'open' ? [] : [{ level: 'warn', text: `${p.name} is ${p.status} on RektBull's yield desk`, source: 'RektBull yield desk' }] })) : [];
+    const positions = positionsR.ok ? positionsR.v.positions.map(p => ({ kind: 'position', chain: p.chain, chain_name: CHAIN_NAMES[p.chain], protocol: p.name, symbol: p.asset, amount: Number(p.amount), usd: p.usd, signals: [] })) : [];
     if (!positionsR.ok) notRead.push({ chain: null, what: 'DeFi positions (Aave, Compound, Spark)', reason: positionsR.err.message });
     else notRead.push(...positionsR.v.not_read.filter(n => n.what !== 'ETH for gas').map(n => ({ chain: n.chain, what: n.what, reason: n.reason })));
     const tokensUsd = priced.reduce((t, i) => t + i.usd, 0);
@@ -154,15 +153,13 @@ async function portfolio(walletIn) {
     const stableUsd = priced.filter(i => STABLE.has(String(i.symbol).toUpperCase())).reduce((t, i) => t + i.usd, 0) + positions.filter(p => STABLE.has(String(p.symbol).toUpperCase())).reduce((t, p) => t + (p.usd || 0), 0);
     const byChain = CHAINS.map(c => ({ chain: c, chain_name: CHAIN_NAMES[c], usd: r2(priced.filter(i => i.chain === c).reduce((t, i) => t + i.usd, 0) + positions.filter(p => p.chain === c).reduce((t, p) => t + (p.usd || 0), 0)) })).filter(c => c.usd > 0).sort((a, b) => b.usd - a.usd);
     for (const i of priced) i.share_pct = total > 0 ? r2(i.usd / total * 100) : null;
-    const risk = approvalsR.ok ? { to_revoke: approvalsR.v.summary.to_revoke, open: approvalsR.v.summary.open, value_at_risk_usd: approvalsR.v.summary.value_at_risk_usd, href: `/safety?wallet=${wallet}#approvals-card` } : null;
-    if (!approvalsR.ok) notRead.push({ chain: null, what: 'approvals', reason: approvalsR.err.message });
     const flagged = [...priced, ...unpriced].filter(i => i.signals.some(s => s.level === 'bad')).length;
     return {
       wallet, read_at: new Date().toISOString(),
       total_usd: r2(total), tokens_usd: r2(tokensUsd), defi_usd: r2(defiUsd), stable_pct: total > 0 ? r2(stableUsd / total * 100) : null,
-      by_chain: byChain, holdings: priced, positions, unpriced, risk, flagged,
+      by_chain: byChain, holdings: priced, positions, unpriced, flagged,
       not_read: notRead,
-      sources: ['Token transfers from the chain explorers (which tokens the wallet has had); balances read onchain now (Multicall3)', 'Prices from DefiLlama', 'DeFi positions read onchain (Aave v3, Compound v3, Spark)', 'Approvals: RektBull\'s approval check'],
+      sources: ['Token transfers from the chain explorers (which tokens the wallet has had); balances read onchain now (Multicall3)', 'Prices from DefiLlama', 'DeFi positions read onchain (Aave v3, Compound v3, Spark)'],
       note: 'Values are at DefiLlama\'s current prices; a token it doesn\'t price is listed as not priced, never valued by guess. Tokens you didn\'t buy are often scam airdrops: don\'t approve, swap or visit links in their names.',
     };
   });
