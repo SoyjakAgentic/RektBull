@@ -253,10 +253,17 @@ with Hyperliquid's, and `key_signatures` as `gmx:…`).
 there; the trade service gets only its hash, never the signed transaction, so nothing it holds can be sent later. It
 can ask for one to be sent again (`/internal/signer/gmx/rebroadcast`), and the signing service sends only what it
 signed: an open only within 10 minutes of signing, under the terms it was signed for, while they're in force (a close,
-a stop-loss, a cancel or a sweep at any time). When the user's newer terms arrive, an open signed under older ones and
-still not mined is replaced at its nonce by a transfer of nothing to the account's own wallet, at a higher fee, so it
-can never land under terms the user has since changed. A sweep may also take the nonce of a transaction stuck unmined
-(the key's last mined nonce), replacing it.
+a stop-loss, a cancel or a sweep at any time). Each order, stop-loss and cancel names the trade service's intent it's
+for, and the signing service signs one transaction per intent: asked again for one (its answer lost on the way back,
+or the trade service stopped before it recorded it), it answers with the transaction it signed, never a second one at
+the key's next nonce, and the trade service reads it back as sent (`/internal/signer/gmx/intent`). When the user's
+newer terms arrive, an open signed under older ones and still not mined is replaced at its nonce by a transfer of
+nothing to the account's own wallet, at a higher fee. That is best effort, not a guarantee: when the key's ETH can't
+pay for the replacement, or the open's fee is already at the service's cap, it's logged for the owner and the open may
+still land, as it was signed, under the terms the user had signed when it was sent; it is never sent again from here.
+A sweep may also take the nonce of a transaction stuck unmined (the key's last mined nonce), replacing it; when the
+key's ETH can't pay for that at the fee cap, the key is kept (its ETH is the user's) and tried again each pass, until
+what's stuck lands or drops.
 
 **The most a user can lose** is the margin in their GMX positions
 plus the USDC and WETH they approved to GMX's Router.

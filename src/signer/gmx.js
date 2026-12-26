@@ -41,6 +41,7 @@ const ledger = require('./ledger');
 
 const ADDR = /^0x[0-9a-f]{40}$/;
 const KEY32 = /^0x[0-9a-f]{64}$/;
+const INTENT = /^[A-Za-z0-9:_-]{1,100}$/; // the trade service's id for what's asked (gmx:<intent id>)
 const ZERO = ethers.ZeroAddress;
 const ZERO32 = ethers.ZeroHash;
 const BPS = 10000n;
@@ -160,6 +161,14 @@ async function sign(req, { now = Date.now() } = {}) {
   const kind = req.kind;
   if (!['open', 'close', 'stop', 'cancel', 'sweep'].includes(kind)) no(`Automatic GMX trading signs opens, closes, stop-losses, cancels and sweeps only, never "${kind}".`, 'action_not_signed');
   const g = gas(req);
+  // One transaction per intent: asked again for one it signed (its answer lost on the way back), it answers with that
+  // transaction, sent again only as rebroadcast would, never a second one at the next nonce.
+  const intent = kind === 'sweep' ? null : String(req.intent ?? '');
+  if (kind !== 'sweep' && !INTENT.test(intent)) no('An order, stop-loss or cancel names the trade service\'s intent it\'s for (intent).', 'bad_request', 400);
+  if (intent) {
+    const had = await signedFor(subaccount, intent);
+    if (had) return again(had, { account, kind, now });
+  }
 
   // The terms bind the key to the account: signed by that account's own wallet, naming this key. Every kind needs them
   // stored (a sweep goes only to the account they name); only opens need them in force.
@@ -262,7 +271,7 @@ async function sign(req, { now = Date.now() } = {}) {
   const digest = unsigned.unsignedHash;
   const row = await keystore.live(req.key_id, subaccount, 'gmx').catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
   const signNow = async c => {
-    const id = await ledger.logGmxSignature(c, { subaccount, account, txHash: digest, kind, tx, checks, termsIssuedAt: v.terms.issuedAt });
+    const id = await ledger.logGmxSignature(c, { subaccount, account, txHash: digest, kind, tx, checks, termsIssuedAt: v.terms.issuedAt, intent });
     await require('../trade/signers').logSignature(subaccount, digest, `gmx:${String(req.purpose || kind).slice(0, 80)}:${kind}`);
     const wallet = await keystore.open(row, c).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
     const signed = await wallet.signTransaction(tx);
@@ -270,8 +279,24 @@ async function sign(req, { now = Date.now() } = {}) {
     return signed;
   };
   let raw;
+  try {
+    raw = await signOnce(open, signNow, { account, subaccount, v, g, digest });
+  } catch (err) {
+    // The same intent signed at the same moment by another request: its transaction is the answer.
+    if (err.code !== '23505' || !intent) throw err;
+    const had = await signedFor(subaccount, intent);
+    if (!had) throw err;
+    return again(had, { account, kind, now });
+  }
+  // Sent from here, once it's recorded: never handed back to be sent later.
+  const sent = await broadcast(raw);
+  return { tx_hash: ethers.keccak256(raw), sent, checks };
+}
+
+/** Signs, in one transaction with its log row (an open also under the account's lock, within its 24-hour limit). */
+async function signOnce(open, signNow, { account, subaccount, v, g, digest }) {
   if (open) {
-    raw = await ledger.withAccount(`gmx:${account}`, async c => {
+    return ledger.withAccount(`gmx:${account}`, async c => {
       if (!await ledger.gmxTermsStill(c, subaccount, v.terms.issuedAt)) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409);
       const used = await ledger.gmxUsedToday(c, account);
       if (used + open.size > v.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.size)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit');
@@ -279,12 +304,37 @@ async function sign(req, { now = Date.now() } = {}) {
         [digest, account, subaccount, open.market, Math.round(open.size * 100) / 100, g.nonce]);
       return signNow(c);
     });
-  } else {
-    raw = await ledger.tx(signNow);
   }
-  // Sent from here, once it's recorded: never handed back to be sent later.
-  const sent = await broadcast(raw);
-  return { tx_hash: ethers.keccak256(raw), sent, checks };
+  return ledger.tx(signNow);
+}
+
+/** What this service signed for an intent of this key, or null. */
+async function signedFor(subaccount, intent) {
+  const { rows: [r] } = await ledger.query('SELECT * FROM signer.gmx_signatures WHERE subaccount = $1 AND intent = $2 AND raw IS NOT NULL', [subaccount, intent]);
+  return r || null;
+}
+
+/** The answer for an intent signed already: its transaction (sent again only as rebroadcast would), never a new one. */
+async function again(r, { account, kind, now }) {
+  if (r.account !== account || r.kind !== kind) no('This intent was signed for another order.', 'intent_reused', 409);
+  const sent = r.kind !== 'open' || await openStillPushed(r, now) ? await broadcast(r.raw) : false;
+  return { tx_hash: r.sent_hash, sent, checks: [...(r.checks || []), { check: 'intent', ok: true, source: 'the signing service\'s record of what it signed', signed_before: true }] };
+}
+
+/** An open is sent again only within OPEN_PUSH_MS of signing, under the terms it was signed for, while they're in force. */
+async function openStillPushed(r, now) {
+  const t = await ledger.gmxTerms(r.subaccount);
+  return now - new Date(r.signed_at).getTime() <= OPEN_PUSH_MS && Boolean(t) && Number(t.issued_at) === Number(r.terms_issued_at) && Number(t.terms.validUntil) > now;
+}
+
+/** What this service signed for an intent of this key: { tx_hash, kind }, or 404 when it signed nothing for it. */
+async function signedIntent(req) {
+  const subaccount = String(req?.subaccount || '').toLowerCase();
+  const intent = String(req?.intent ?? '');
+  if (!ADDR.test(subaccount) || !INTENT.test(intent)) no('subaccount and intent are needed.', 'bad_request', 400);
+  const r = await signedFor(subaccount, intent);
+  if (!r) no('This service signed nothing for that intent.', 'unknown_intent', 404);
+  return { tx_hash: r.sent_hash, kind: r.kind };
 }
 
 /** Sends a signed transaction; true when the chain took it (or already has it, or its nonce is already used). */
@@ -309,12 +359,8 @@ async function rebroadcast(req, { now = Date.now() } = {}) {
   if (!ADDR.test(subaccount) || !KEY32.test(hash)) no('subaccount and tx_hash are needed.', 'bad_request', 400);
   const { rows: [r] } = await ledger.query('SELECT * FROM signer.gmx_signatures WHERE subaccount = $1 AND sent_hash = $2 ORDER BY id LIMIT 1', [subaccount, hash]);
   if (!r?.raw) no('This service signed no such transaction for this key.', 'unknown_tx', 404);
-  if (r.kind === 'open') {
-    const t = await ledger.gmxTerms(subaccount);
-    const fresh = now - new Date(r.signed_at).getTime() <= OPEN_PUSH_MS;
-    if (!fresh || !t || Number(t.issued_at) !== Number(r.terms_issued_at) || !(Number(t.terms.validUntil) > now)) {
-      no('An open is sent again only for a few minutes after it\'s signed, under the terms it was signed for: this one is left to land or be replaced.', 'stale_open', 409);
-    }
+  if (r.kind === 'open' && !await openStillPushed(r, now)) {
+    no('An open is sent again only for a few minutes after it\'s signed, under the terms it was signed for: this one is left to land or be replaced.', 'stale_open', 409);
   }
   return { sent: await broadcast(r.raw) };
 }
@@ -379,7 +425,7 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   if (!key) no('These terms name a key the signing service doesn\'t hold for GMX.', 'unknown_key', 422);
   const r = await ledger.storeGmxTerms({ subaccount, account, terms: v.terms, chainId: v.chainId, signature: v.signature });
   if (!r.stored && Number(r.current?.issued_at) !== v.terms.issuedAt) no('Newer terms are already in place for this key, or it is another account\'s.', 'older_terms', 409);
-  // An open signed under the terms these replace, still not mined, never lands now (SG2-6).
+  // An open signed under the terms these replace, still not mined, is replaced at its nonce where the key's ETH can pay (SG2-6).
   const replaced = await replaceStale(subaccount, account, v.terms.issuedAt).catch(err => {
     logger.error('signer gmx: unmined opens under older terms couldn\'t be read', { subaccount, error: err.message });
     return [{ error: err.message }];
@@ -387,4 +433,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: gmxTerms.present(v.terms), ...(replaced.length ? { replaced } : {}) };
 }
 
-module.exports = { sign, rebroadcast, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS };
+module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS };

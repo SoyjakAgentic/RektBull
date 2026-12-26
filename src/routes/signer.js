@@ -57,6 +57,7 @@ function router() {
   r.post('/internal/signer/gmx/sign', caller(signers), answer(b => gmx.sign(b)));
   // Sent again, as signed, by this service only (it keeps what it signs; SG2-6).
   r.post('/internal/signer/gmx/rebroadcast', caller(signers), answer(b => gmx.rebroadcast(b)));
+  r.post('/internal/signer/gmx/intent', caller(signers), answer(b => gmx.signedIntent(b)));
   r.post('/internal/signer/gmx/terms', caller(termsSenders), answer(b => gmx.receiveTerms(b)));
   r.post('/internal/signer/gmx/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'gmx' })));
   r.post('/internal/signer/gmx/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'gmx' })));

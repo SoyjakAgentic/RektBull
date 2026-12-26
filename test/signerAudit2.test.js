@@ -310,7 +310,8 @@ async function gmxSetup(t) {
     const r = await s.gmx.receiveTerms({ terms, chain_id: 42161, signature: await user.signTypedData(d.domain, d.types, d.message) });
     s.termsAt = r.terms.issued_at;
   };
-  s.base = (kind, body, gas = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, nonce: s.nonce, ...gas }, purpose: 'audit', [kind]: body });
+  let intents = 0;
+  s.base = (kind, body, gas = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, nonce: s.nonce, ...gas }, purpose: 'audit', intent: `audit:${++intents}`, [kind]: body });
   return s;
 }
 

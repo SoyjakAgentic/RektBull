@@ -486,6 +486,22 @@ test('the daily check against KMS\'s audit log', { skip: !DB && 'set TEST_DATABA
   assert.deepEqual(out.map(r => r.day), [4, 3, 2, 1, 0, -1, -2].map(n => day(n).toISOString().slice(0, 10)).slice(1));
   assert.ok((await runs()).every(r => !r.error));
 
+  // The check fails and so does recording it (the audit's own database down after it listed the days): the owners are
+  // still told (#255 review).
+  await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
+  const { Pool } = require('pg');
+  const poolQuery = Pool.prototype.query;
+  Pool.prototype.query = function (text, ...rest) {
+    if (typeof text === 'string' && text.includes('INSERT INTO kms_audit.runs (day, kms_count, logged_count, error)')) return Promise.reject(new Error('connection terminated'));
+    return poolQuery.call(this, text, ...rest);
+  };
+  fail = 'no metadata server';
+  try { out = await audit.tick({ now }); } finally { Pool.prototype.query = poolQuery; fail = null; }
+  assert.deepEqual(out.map(r => r.error), ['no metadata server']);
+  assert.match((await alerts())[0]?.title || '', /couldn't be checked/, 'the owners told, though the failure couldn\'t be recorded');
+  out = await audit.tick({ now });
+  assert.ok((await runs()).every(r => !r.error));
+
   // A request logged but never signed (its run stopped first) is no credit for a signature KMS makes days later.
   await s.db.query('DELETE FROM kms_audit.runs'); await s.db.query('DELETE FROM monitor_alerts');
   await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, key_version, signed_at) VALUES ($1, $1, '0x04', 'order', '{}', $3, $2)`, [agent, new Date(day(3).getTime() + 7200000), k.key_version]);

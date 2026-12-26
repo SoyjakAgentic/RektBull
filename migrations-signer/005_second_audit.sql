@@ -24,9 +24,13 @@ CREATE TABLE signer.hl_key_ends (
 -- GMX (SG2-6): this service sends every transaction it signs itself, at once, and keeps it here; the trade service gets
 -- only its hash. It's sent again only from here: an open only under the terms it was signed for, while they're in
 -- force, for a few minutes. When newer terms arrive, an open still not mined is replaced at its nonce by a transfer of
--- nothing to the account, so it can never land under terms the user has since changed.
+-- nothing to the account (best effort: one whose replacement the key's ETH can't pay is logged for the owner).
 ALTER TABLE signer.gmx_signatures ADD COLUMN raw TEXT, ADD COLUMN sent_hash TEXT, ADD COLUMN nonce BIGINT, ADD COLUMN terms_issued_at BIGINT;
 CREATE INDEX gmx_signatures_sent_hash ON signer.gmx_signatures (subaccount, sent_hash); -- the same transaction signed twice is the same hash
+-- Each order, stop-loss and cancel names the trade service's intent it's for, and is signed once for it: asked again (its
+-- answer lost on the way back), this service answers with what it signed, never a second transaction at the next nonce.
+ALTER TABLE signer.gmx_signatures ADD COLUMN intent TEXT;
+CREATE UNIQUE INDEX gmx_signatures_intent ON signer.gmx_signatures (subaccount, intent) WHERE intent IS NOT NULL;
 
 -- The daily KMS check (hyperliquid/agentKeyAudit.js; SG2-4) counts the signatures in this service's own records, which
 -- no other service's database role can write, through a read-only role of its own (rektbull_kms_audit, docs/DEPLOY.md),

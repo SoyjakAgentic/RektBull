@@ -184,12 +184,12 @@ async function gmxUsedToday(c, account) {
 }
 
 /** Logs a GMX signature before it's made; returns its row's id (the signed transaction is added to it, keptGmxSigned). */
-async function logGmxSignature(c, { subaccount, account, txHash, kind, tx, checks, termsIssuedAt = null }) {
+async function logGmxSignature(c, { subaccount, account, txHash, kind, tx, checks, termsIssuedAt = null, intent = null }) {
   const { rows: [r] } = await (c || { query }).query(
-    `INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, checks, nonce, terms_issued_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, checks, nonce, terms_issued_at, intent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
      RETURNING id`,
     [subaccount, account, txHash, kind, JSON.stringify(tx, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)), checks ? JSON.stringify(checks) : null,
-      Number(tx.nonce), termsIssuedAt]);
+      Number(tx.nonce), termsIssuedAt, intent]);
   return r.id;
 }
 

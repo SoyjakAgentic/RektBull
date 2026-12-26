@@ -34,7 +34,7 @@ chainState.accounts[L] = leaderHolds();
 const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, callTags: [] };
 const reads = rpc.evmRpc;
 rpc.evmRpc = async (chain, method, params) => {
-  if (method === 'eth_getTransactionCount') return ethers.toQuantity(node.nonce);
+  if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'latest' && node.minedNonce !== undefined ? node.minedNonce : node.nonce);
   if (method === 'eth_estimateGas') { if (node.estimateFails) throw new Error(node.estimateFails); return ethers.toQuantity(node.estimate); }
   if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
   if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
@@ -56,17 +56,27 @@ gmxApi.setSquidTransport(async (_url, body) => {
 
 /* The signing service: makes the key, keeps the terms, signs what it's asked (its own policy is test/gmxSignerPolicy). */
 const signerClient = require('../src/signer/client');
-const signer = { terms: [], signed: [], shredded: [], refuse: null, kept: new Map(), rebroadcasts: [] };
+const signer = { terms: [], signed: [], shredded: [], refuse: null, kept: new Map(), rebroadcasts: [], intents: new Map(), loseAnswer: 0 };
 signerClient.gmxMakeKey = async ({ key_id: keyId }) => { assert.match(keyId, /^gmx-sub-[0-9a-f]{32}$/); return { address: ethers.getAddress(SUB) }; };
 signerClient.gmxSendTerms = async body => { signer.terms.push(body); return { ok: true }; };
 signerClient.gmxSign = async req => {
   if (signer.refuse) { const e = new Error(signer.refuse); e.refused = true; e.code = 'refused'; e.status = 422; throw e; }
+  // One transaction per intent, as the signing service keeps it (asked again, it answers with what it signed).
+  if (req.intent && signer.intents.has(req.intent)) return { tx_hash: signer.intents.get(req.intent), sent: true };
   signer.signed.push(req);
   // The signing service sends what it signs itself and keeps it; the trade service gets only its hash (SG2-6).
   const raw = ethers.hexlify(ethers.toUtf8Bytes(`signed ${signer.signed.length}`));
   signer.kept.set(ethers.keccak256(raw), raw);
+  if (req.intent) signer.intents.set(req.intent, ethers.keccak256(raw));
   node.sent.push(raw);
+  // Signed and sent, but its answer lost on the way back.
+  if (signer.loseAnswer > 0) { signer.loseAnswer -= 1; throw new Error('the signing service didn\'t answer: socket hang up'); }
   return { tx_hash: ethers.keccak256(raw), sent: true };
+};
+signerClient.gmxIntent = async ({ subaccount, intent }) => {
+  assert.equal(subaccount, SUB);
+  if (!signer.intents.has(intent)) { const e = new Error('This service signed nothing for that intent.'); e.refused = true; e.code = 'unknown_intent'; e.status = 404; throw e; }
+  return { tx_hash: signer.intents.get(intent) };
 };
 signerClient.gmxRebroadcast = async ({ subaccount, tx_hash: hash }) => {
   assert.equal(subaccount, SUB);
@@ -681,6 +691,85 @@ test('#219 review, again: newer terms kept, the trader read live, a cut counted 
   assert.ok(g.shredded_at, 'shredded');
   assert.ok(g.retire_tried_at);
   assert.equal(signer.shredded.length, shred0 + 1);
+});
+
+test('#255 review: a signature whose answer was lost is read back, never signed twice; an ended key that can\'t pay to replace what\'s stuck is kept', { skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run' }, async () => {
+  const db = require('../src/config/db');
+  const { rows: [acct] } = await db.query('SELECT * FROM accounts WHERE wallet = $1', [U]);
+  await db.query(`UPDATE gmx_copy_signals SET seen_at = now() - interval '2 hours'`);
+  await db.query(`UPDATE gmx_auto_intents SET status = 'failed' WHERE status IN ('queued', 'sending', 'sent')`);
+  const intent = async id => (await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [id])).rows[0];
+  const ready = () => db.query(`UPDATE gmx_auto_intents SET tried_at = NULL`);
+  const prep = await auto.prepare(acct, { max_trade_usd: 2000, max_day_usd: 5000, max_leverage: 5, days: 7, max_orders: 100, float_eth: 0.003, top_up_eth: 0.0005 });
+  const td = prep.typed_data;
+  await auto.signTerms(acct, { grant_id: prep.grant.id, issued_at: td.message.issuedAt, signature: await user.signTypedData(td.domain, td.types, td.message) });
+  sub = { listed: true, expires_at: Math.floor(prep.terms.validUntil / 1000), max_count: 100, count: 0, top_up: 0n, disabled: false };
+  assert.equal((await auto.activate(acct, { grant_id: prep.grant.id })).grant.status, 'active');
+  chainState.allowance = 10n ** 9n;
+  chainState.eth = 10n ** 16n;
+  chainState.accounts[L] = leaderHolds();
+  const queueOpen = async () => {
+    const at = Math.floor(Date.now() / 1000) + 2000 + Math.floor(Math.random() * 1e6);
+    await db.query(
+      `INSERT INTO gmx_copy_signals (leader, kind, market, symbol, name, collateral_token, is_long, size_usd, entry_price, leverage, opened_at, seen_at)
+       VALUES ($1, 'open', $2, 'ETH', 'ETH/USD [WETH-USDC]', $3, true, 10000, 2000, 10, $4, now())`, [L, ETH_MARKET, C.ADDRESSES.weth, at]);
+    return (await auto.queueRecent([L])).find(r => r.kind === 'open');
+  };
+
+  /* Signed and sent by the signing service, its answer lost: the next pass reads back what it signed, one transaction. */
+  const open = await queueOpen();
+  assert.ok(open, 'an open queued');
+  signer.loseAnswer = 1;
+  const signed0 = signer.signed.length;
+  const sent0 = node.sent.length;
+  await auto.tick();
+  let r = await intent(open.id);
+  assert.equal(r.status, 'queued', `asked again later (${r.error})`);
+  assert.notEqual(r.nonce, null);
+  node.nonce += 1; // the first one is on its way: the key's next nonce moved on
+  await ready();
+  await auto.tick();
+  r = await intent(open.id);
+  assert.equal(r.status, 'sent', `read back as sent (${r.error})`);
+  assert.equal(r.tx_hash, signer.intents.get(`gmx:${open.id}`), 'the transaction the signing service signed for it');
+  assert.equal(signer.signed.length, signed0 + 1, 'signed once');
+  assert.equal(node.sent.length, sent0 + 1, 'one open on its way, never a second at the next nonce');
+  assert.equal(signer.signed.at(-1).intent, `gmx:${open.id}`, 'the signing service told which intent it signs for');
+
+  /* Left 'sending' (the trade service stopped before it recorded the answer): read back as sent, not failed. */
+  const open2 = await queueOpen();
+  signer.loseAnswer = 1;
+  await auto.tick();
+  await db.query(`UPDATE gmx_auto_intents SET status = 'sending', tried_at = now() - interval '6 minutes' WHERE id = $1`, [open2.id]);
+  await auto.tick();
+  r = await intent(open2.id);
+  assert.equal(r.status, 'sent', `read back as sent (${r.error})`);
+  assert.equal(r.tx_hash, signer.intents.get(`gmx:${open2.id}`));
+  // One the signing service signed nothing for is failed, as before: nothing of it can be on its way.
+  const lost = crypto.randomUUID();
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, status, nonce, tried_at)
+     VALUES ($1, $2, $3, $4, true, 'cancel', 1, 'copy', 'sending', 7, now() - interval '6 minutes')`, [lost, acct.id, prep.grant.id, ETH_MARKET]);
+  await auto.tick();
+  assert.match((await intent(lost)).error, /stopped while it was being signed/);
+
+  /* Ended, with a transaction stuck unmined and too little ETH to replace it at the fee cap: kept, never shredded. */
+  await db.query(`UPDATE gmx_auto_intents SET status = 'failed' WHERE status IN ('queued', 'sending', 'sent')`);
+  await auto.stop(acct);
+  node.minedNonce = node.nonce - 1;
+  node.estimate = 30000n;
+  chainState.eth = 30000n * 13n / 10n * BigInt(require('../src/config/env').gmxAutoMaxGasPriceWei) / 2n; // pays today's fee, not the cap's
+  const shred0 = signer.shredded.length;
+  const sweeps0 = signer.signed.filter(x => x.kind === 'sweep').length;
+  await auto.tick();
+  const { rows: [g] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [prep.grant.id]);
+  assert.equal(g.shredded_at, null, 'the key, and the user\'s ETH on it, kept');
+  assert.equal(signer.shredded.length, shred0);
+  assert.equal(signer.signed.filter(x => x.kind === 'sweep').length, sweeps0, 'no sweep it can\'t pay for');
+  // Once what was stuck lands, the sweep needs only today's fee: swept.
+  node.minedNonce = undefined;
+  await auto.tick();
+  assert.equal(signer.signed.filter(x => x.kind === 'sweep').length, sweeps0 + 1, 'swept once nothing is stuck');
 });
 
 test('an order\'s key is read only from GMX\'s own EventEmitter, for this account', () => {

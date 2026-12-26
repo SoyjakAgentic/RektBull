@@ -287,9 +287,11 @@ async function tick({ now = new Date() } = {}) {
       else logger.info('kms audit: every agent key signature matched', { day: d.day, kms: r.kms_count, logged: r.logged_count });
       out.push(r);
     } catch (err) {
+      // Recorded where it can be; the log and the owner's alert never wait on it (the audit's own database may be what failed).
       await adb().query(
         `INSERT INTO kms_audit.runs (day, kms_count, logged_count, error) VALUES ($1, 0, 0, $2)
-         ON CONFLICT (day) DO UPDATE SET checked_at = now(), error = EXCLUDED.error`, [d.day, err.message]);
+         ON CONFLICT (day) DO UPDATE SET checked_at = now(), error = EXCLUDED.error`, [d.day, err.message])
+        .catch(e => logger.error('kms audit: the failed check couldn\'t be recorded', { day: d.day, error: e.message }));
       logger.error('kms audit: the agent keys couldn\'t be checked against KMS\'s audit log', { day: d.day, error: err.message });
       await alert('kms_audit_failed', 'The Hyperliquid agent keys couldn\'t be checked against KMS\'s audit log',
         `The check of ${d.day} didn't run: ${err.message}. It is tried again every hour, and the days after it wait for it. Check that Data Access audit logs are on for Cloud KMS and that the worker can read them.`);

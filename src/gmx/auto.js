@@ -476,7 +476,7 @@ async function request(row, g) {
   if (!m || m.min_price === null) throw new AutoRefused(`GMX's price for this market couldn't be read just now.`, 503, 'no_price');
   const s = await chain.settings({ market: m.market, uiFeeReceiver: env.gmxAutoUiFeeReceiver });
   const band = BigInt(Math.floor(env.gmxAutoPriceBandBps / 2));
-  const base = { account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: (row.source === 'hl_copy' ? `hl_copy:${row.hl_follow_id}` : `copy:${row.follow_id || ''}`).slice(0, 60) };
+  const base = { account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), intent: intentId(row), purpose: (row.source === 'hl_copy' ? `hl_copy:${row.hl_follow_id}` : `copy:${row.follow_id || ''}`).slice(0, 60) };
   const ex = kind => orders.executionFee(s, kind).fee;
   const fee = ex(row.kind === 'open' ? 'increase' : 'decrease');
   if (fee > env.gmxAutoMaxExecutionFeeWei) throw new AutoRefused('GMX\'s execution fee is over this server\'s cap just now.', 503, 'fee_high');
@@ -567,9 +567,36 @@ async function hlOpenChecks(row) {
   return {};
 }
 
+/** The signing service's name for a row: it signs one transaction per intent, so asking again never signs a second. */
+const intentId = row => `gmx:${row.id}`;
+
+/**
+ * For a row the signing service may have signed already (claimed before, its answer lost): the transaction it signed,
+ * recorded as sent. true when it did, false when it signed nothing for it; an error when it couldn't be asked.
+ */
+async function recover(row, g) {
+  try {
+    const had = await signer().gmxIntent({ subaccount: g.subaccount, intent: intentId(row) });
+    await db.query(`UPDATE gmx_auto_intents SET status = 'sent', tx_hash = $2, sent_at = now(), error = NULL WHERE id = $1 AND status IN ('queued', 'sending')`, [row.id, had.tx_hash]);
+    return true;
+  } catch (err) {
+    if (err.refused && err.code === 'unknown_intent') return false;
+    throw err;
+  }
+}
+
 /** Sends one queued row: checks what only the trade service decides, then asks the signing service (which sends it). */
 async function execute(row) {
   const { rows: [g] } = await db.query('SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g JOIN accounts a ON a.id = g.account_id WHERE g.id = $1', [row.grant_id]);
+  // Claimed before (a nonce read for it) and back in the queue: what the signing service signed for it, if anything, is
+  // read first, before any check that could fail a row that's already on its way to the chain.
+  if (row.nonce !== null && row.nonce !== undefined && g.subaccount) {
+    try {
+      if (await recover(row, g)) return { id: row.id, status: 'sent' };
+    } catch (err) {
+      return later(row, `Waiting: ${err.message}`);
+    }
+  }
   const age = Date.now() - new Date(row.created_at).getTime();
   if (lower(g.account_wallet) !== g.wallet) {
     await end(g, 'the account\'s linked wallet changed');
@@ -867,8 +894,15 @@ async function cleanup() {
         // Anything of the key's still unmined (a stuck open) is replaced by the sweep, at its nonce and the fee cap: the
         // grant's end never waits behind it, and it can't land after.
         const mined = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, 'latest'])));
-        if (mined < gas.nonce) Object.assign(gas, { nonce: mined, max_fee_per_gas: env.gmxAutoMaxGasPriceWei.toString(), max_priority_fee_per_gas: '1' });
+        const stuck = mined < gas.nonce;
+        if (stuck) Object.assign(gas, { nonce: mined, max_fee_per_gas: env.gmxAutoMaxGasPriceWei.toString(), max_priority_fee_per_gas: '1' });
         const cost = BigInt(gas.gas_limit) * BigInt(gas.max_fee_per_gas);
+        if (stuck && balance <= cost + DUST_WEI) {
+          // Too little ETH to replace what's stuck at the fee cap: the key is kept (it still holds the user's ETH), and
+          // tried again each pass, until what's stuck lands or drops and the sweep needs only today's fee.
+          logger.warn('gmx auto: an ended key can\'t pay to replace its stuck transaction yet; kept, tried again next pass', { grant: g.id, nonce: mined });
+          continue;
+        }
         if (balance > cost + DUST_WEI) {
           const signed = await signer().gmxSign({ kind: 'sweep', account: g.wallet, subaccount: g.subaccount, key_id: g.key_id, terms_issued_at: Number(g.terms_issued_at), purpose: 'sweep', gas, sweep: { value: (balance - cost).toString() } });
           // Sent by the signing service; its hash kept here, so it's asked to send it again (as signed) until it's mined.
@@ -902,10 +936,21 @@ async function tick() {
       const { rows: sent } = await db.query(
         `UPDATE gmx_auto_intents SET read_at = now() WHERE id IN (SELECT id FROM gmx_auto_intents WHERE status = 'sent' ORDER BY read_at NULLS FIRST, sent_at LIMIT 50) RETURNING *`);
       for (const r of sent) out.push(await readBack(r).catch(err => ({ id: r.id, error: err.message })));
-      // A row left 'sending' (the service stopped between claiming it and recording what was signed) has nothing to send
-      // again: whether a signature was made is in the signing service's log, so it's failed, never signed afresh.
-      await db.query(`UPDATE gmx_auto_intents SET status = 'failed', error = 'Not sent: the trade service stopped while it was being signed.', finished_at = now()
-                      WHERE status = 'sending' AND tried_at < now() - interval '5 minutes'`);
+      // A row left 'sending' (the service stopped between claiming it and recording what was signed): the signing service
+      // is asked what it signed for it (signed and sent already, it's read back as sent); when it signed nothing, it's
+      // failed, never signed afresh.
+      const { rows: stuck } = await db.query(
+        `SELECT i.*, g.subaccount FROM gmx_auto_intents i JOIN gmx_auto_grants g ON g.id = i.grant_id
+          WHERE i.status = 'sending' AND i.tried_at < now() - interval '5 minutes' LIMIT 20`);
+      for (const r of stuck) {
+        try {
+          if (r.subaccount && await recover(r, r)) continue;
+          await db.query(`UPDATE gmx_auto_intents SET status = 'failed', error = 'Not sent: the trade service stopped while it was being signed.', finished_at = now()
+                          WHERE id = $1 AND status = 'sending'`, [r.id]);
+        } catch (err) {
+          logger.warn('gmx auto: what was signed for a row left sending couldn\'t be read; asked again next pass', { id: r.id, error: err.message });
+        }
+      }
       if (!whyOff()) {
         const { rows: queued } = await db.query(
           `SELECT * FROM gmx_auto_intents WHERE status = 'queued' AND (tried_at IS NULL OR tried_at < now() - interval '15 seconds') ORDER BY tried_at NULLS FIRST, created_at LIMIT 20`);

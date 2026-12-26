@@ -99,3 +99,15 @@ test('the KMS check: the signing service\'s two views and its own results, nothi
   await refused(roles, 'kms_audit', 'SELECT * FROM public.accounts', 'read the accounts');
   await refused(roles, 'kms_audit', 'SELECT * FROM public.key_signatures', 'read the signature log');
 });
+
+test('the image carries what the migration job reads: both migration sets and the grants file (#255 review)', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const copied = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8').split('\n')
+    .map(l => /^COPY\s+(\S+)\s+(\S+)/.exec(l)).filter(Boolean).map(m => path.posix.normalize(m[2].replace(/^\.\//, '')));
+  const { GRANTS } = require('../src/config/migrate');
+  for (const need of ['migrations', 'migrations-signer', path.relative(root, GRANTS)]) {
+    assert.ok(copied.includes(need), `the Dockerfile copies ${need} (it copies ${copied.join(', ')})`);
+  }
+});

@@ -95,7 +95,8 @@ async function sendTerms(s, o) {
   return r;
 }
 
-const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', [kind]: body });
+let intents = 0;
+const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, [kind]: body });
 const openReq = (s, o = {}) => base(s, 'open', {
   market: o.market || ETH, is_long: o.is_long ?? true, size_usd: String(o.size ?? 400), collateral_usdc: String(USDC(o.collateral ?? 100)),
   acceptable_price: String(o.acceptable ?? (PX * 10030n) / 10000n), execution_fee: String(o.fee ?? FEE),
@@ -305,6 +306,36 @@ test('it sends what it signs itself; sent again only as signed, and an open only
   assert.equal(rows.length, 1);
 });
 
+test('#255 review: one transaction per intent: asked again (its answer lost), the same one, never a second at the next nonce', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  await assert.rejects(gmx.sign({ ...openReq(s), intent: undefined }), refused('bad_request'), 'an order names its intent');
+  const ask = openReq(s, { intent: 'gmx:intent-1' });
+  const first = await gmx.sign(ask);
+  const sent = s.sent.length;
+  const { rows: [{ n: rows0 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_signatures');
+  // Asked again, at the key's next nonce (the first is on its way): the first transaction, sent again as signed.
+  const again = await gmx.sign({ ...ask, gas: { ...ask.gas, nonce: ask.gas.nonce + 1 } });
+  assert.equal(again.tx_hash, first.tx_hash, 'the transaction signed for it');
+  assert.equal(again.sent, true);
+  assert.ok(again.checks.some(c => c.check === 'intent' && c.signed_before));
+  assert.equal(ethers.keccak256(s.sent.at(-1)), first.tx_hash, 'sent again exactly as signed');
+  assert.equal(s.sent.length, sent + 1);
+  const { rows: [{ n: rows1 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_signatures');
+  assert.equal(rows1, rows0, 'nothing new signed');
+  // An open asked again after OPEN_PUSH_MS: its hash, not pushed again.
+  const late = await gmx.sign(ask, { now: Date.now() + gmx.OPEN_PUSH_MS + 1000 });
+  assert.deepEqual([late.tx_hash, late.sent], [first.tx_hash, false]);
+  // The same intent for another kind of order, or another account: refused.
+  await assert.rejects(gmx.sign({ ...base(s, 'cancel', { order_key: '0x' + 'ab'.repeat(32) }), intent: 'gmx:intent-1' }), refused('intent_reused'));
+  // What it signed for an intent, for the trade service to read back; nothing for one it never signed.
+  assert.deepEqual(await gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:intent-1' }), { tx_hash: first.tx_hash, kind: 'open' });
+  await assert.rejects(gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:intent-2' }), refused('unknown_intent'));
+  await assert.rejects(gmx.signedIntent({ subaccount: ethers.Wallet.createRandom().address.toLowerCase(), intent: 'gmx:intent-1' }), refused('unknown_intent'), 'only for its own key');
+  // The database holds one per intent, whatever asks at the same moment.
+  await assert.rejects(s.ledger.query(`INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, intent) VALUES ($1, $2, '0x00', 'open', '{}', 'gmx:intent-1')`, [s.sub, s.account]), /duplicate key/);
+});
+
 test('property: whatever is asked, only GMX orders paying the account, or a sweep to it, with that account\'s own key', { skip: !DB && 'set TEST_DATABASE_URL to run', timeout: 600000 }, async t => {
   const { gen } = require('./helpers/fuzz');
   const s = await setup(t);
@@ -336,7 +367,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
     const mix = g.bool(0.15);
     const req = {
       kind, account: mix && g.bool() ? other.account : own.account, subaccount: mix && g.bool() ? other.sub : own.sub, key_id: mix && g.bool() ? other.keyId : own.keyId,
-      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', [kind]: body,
+      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), [kind]: body,
       gas: { ...GAS, nonce: g.odd(() => 0, [1, 5, -1]), gas_limit: kind === 'sweep' ? 21000 : g.odd(() => GAS.gas_limit, [50_000_000]), max_fee_per_gas: g.odd(() => GAS.max_fee_per_gas, ['1000000000000']) },
     };
     const where = `seed ${seed}, case ${i}: ${JSON.stringify(req).slice(0, 300)}`;
