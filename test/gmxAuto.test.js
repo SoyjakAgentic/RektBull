@@ -690,6 +690,13 @@ test('the page\'s approvals to GMX\'s Router: exact amounts of USDC and WETH, ne
     [[C.ADDRESSES.usdc, ethers.getAddress(C.ADDRESSES.router), '250500000'], [C.ADDRESSES.weth, ethers.getAddress(C.ADDRESSES.router), '10000000000000000']]);
   assert.deepEqual(auto.allowances({ wallet: U }, { usdc: 0 }).calls.map(c => ERC20.decodeFunctionData('approve', c.data)[1]), [0n], '0 takes it away');
   assert.throws(() => auto.allowances({ wallet: U }, {}), /Say how much/);
+  // Cut to 6 decimals, never rounded up past what was asked (#259 review): 0.0050009 WETH is approved as 0.005.
+  const cut = auto.allowances({ wallet: U }, { usdc: 1.0000009, weth: 0.0050009 }).calls.map(c => ERC20.decodeFunctionData('approve', c.data)[1]);
+  assert.deepEqual(cut, [1_000_000n, 5_000_000_000_000_000n]);
+  // Not rounded first either: 0.0050009999999 has 13 decimals, and toFixed(12) would have made it 0.005001.
+  const edge = auto.allowances({ wallet: U }, { usdc: 0.9999999999999, weth: 0.0050009999999 }).calls.map(c => ERC20.decodeFunctionData('approve', c.data)[1]);
+  assert.deepEqual(edge, [999_999n, 5_000_000_000_000_000n]);
+  assert.deepEqual(auto.allowances({ wallet: U }, { usdc: 1e-7, weth: 2e-7 }).calls.map(c => ERC20.decodeFunctionData('approve', c.data)[1]), [0n, 0n], 'tiny amounts in exponent form cut to 0');
   assert.throws(() => auto.allowances({ wallet: U }, { usdc: 1e12 }), /usdc must be 0 to 10,000,000/);
   assert.throws(() => auto.allowances({ wallet: U }, { weth: 2 }), /weth must be 0 to 1/);
   assert.throws(() => auto.allowances({ wallet: U }, { usdc: -1 }), /usdc must be/);

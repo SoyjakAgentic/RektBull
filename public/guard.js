@@ -1,32 +1,41 @@
 /* RektBull's signing guard (docs/SIGNING_GUARD.md).
  *
  * Every request a RektBull page sends to the user's wallet to sign goes through here first (public/common.js:
- * RB.request for EVM wallets, RB.solSend for Solana). It decodes what the request would do and refuses it, before
+ * RB.request for EVM wallets, RB.solSend and RB.solSign for Solana). It decodes what the request would do and refuses it, before
  * the wallet ever shows it, unless everything it names is on the pinned list (window.RB_PINS, /guard-pins.js) or is
  * the user's own wallet. It's there for the day RektBull's API is taken over: the API prepares transactions and
  * messages, and a compromised API could ask the wallet to approve, send or sign something else. The pages and this
  * file come from a bucket only CI writes (docs/SIGNING_GUARD.md, "Hosting"), so the API can't change these rules.
  *
  * The rules, for every chain:
- *   approvals     only to pinned spenders (an approval of 0, a revoke, is always fine); an unlimited one only to a
- *                 spender pinned for it; setApprovalForAll only to a pinned operator; Permit and Permit2, as a
- *                 transaction or a signature, only to a pinned spender.
+ *   approvals     only to pinned spenders (an approval of 0, a revoke, of a pinned spender, or of any on the approvals
+ *                 page); an unlimited one only to a spender pinned for it; to GMX's Router and CoW's vault relayer at
+ *                 most what the page registered; setApprovalForAll only to a pinned operator; no permits and no
+ *                 Permit2 allowances, as a transaction or a signature (RektBull's pages never give one).
+ *   gas           a transaction's gas limit × most fee per gas at most the chain's pinned cap.
  *   transfers     only to the user's own wallet, RektBull's pinned fee wallets and treasuries, or the user's deposit
  *                 address (checked against the pinned xpub).
  *   contracts     a call to a pinned contract must be one of the functions its kind allows, with the arguments that
  *                 matter checked (recipients are the user, executors and checkers are RektBull's pinned keys); a call
  *                 to any other contract only in a few shapes that can't move the user's money (votes, a claim for
  *                 the user, a mint to the user); native value only to pinned contracts, payees or the user.
- *   typed data    only the kinds RektBull's pages ask for, each checked (CoW, Meme Router and Polymarket orders,
- *                 Hyperliquid and Aster approvals, the automatic-trading terms and delegation, Snapshot votes,
- *                 Permit and Permit2); anything else is refused.
- *   messages      only RektBull's own sign-in for this site, and (on the admin page) the fee wallet's Relay claim.
+ *   typed data    only the kinds RektBull's pages ask for, each checked (CoW and Polymarket orders held to the order
+ *                 the page registered, Meme Router orders, Hyperliquid and Aster approvals, the automatic-trading
+ *                 terms and delegation held to the limits the page registered, Snapshot votes); anything else, and
+ *                 every permit, is refused.
+ *   messages      only RektBull's own sign-in for this site, and (on the admin page) the fee wallet's Relay claim, a
+ *                 32-byte hash.
  *   Solana        only pinned programs; no token approval but to the order program's delegate; SOL and token
- *                 transfers only to the user, their own token accounts and RektBull's fee wallets; RektBull's order
- *                 program only with its pinned executor and checker.
+ *                 transfers only to the user, their own token accounts and RektBull's fee wallets (the Trade desk's
+ *                 fee at most its rate of the swap); one Jupiter swap, paying out to the user's own token account;
+ *                 RektBull's order program only with its pinned executor and checker, budgets within the limits
+ *                 the page registered.
  *
- * A page may tell the guard about a value it made itself (a trading key it generated, a Safe address the user typed,
- * a deposit address it verifies against the xpub): RBGuard.expect(). Never a value the API sent.
+ * A page tells the guard what the user chose (RBGuard.expect()): a trading key it generated, a Safe address the user
+ * typed, a deposit address it verifies against the xpub, the order and the limits the user chose, what they approve to
+ * GMX's Router. The one kind of value from the API: an automatic-trading key the signing service made, which only the
+ * API can name ('given': Aster's and GMX's), held to RektBull's own terms for it (docs/SIGNING_GUARD.md, "Values the
+ * page registers").
  */
 (function (root) {
   'use strict';
@@ -88,6 +97,8 @@
     zeroex: ['function exec(address operator, address token, uint256 amount, address target, bytes data)'],
     settler: ['function execute((address recipient, address buyToken, uint256 minAmountOut) slippage, bytes[] actions, bytes32 zid)'],
     cow: ['function invalidateOrder(bytes orderUid)'],
+    // Relay's Depository: a deposit for the user's own order (src/trade/crosschain.js checkRelay).
+    relay: ['function depositNative(address depositor, bytes32 id) payable', 'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)'],
     merkl: ['function claim(address[] users, address[] tokens, uint256[] amounts, bytes32[][] proofs)'],
     gmx: [
       GMX_CREATE_ORDER,
@@ -148,6 +159,78 @@
     pm_redeem: ['function redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)', 'function redeemPositions(address collateralToken, bytes32 parentCollectionId, bytes32 conditionId, uint256[] indexSets)'],
   };
 
+  /* ── LI.FI: one reader for the server (src/trade/crosschain.js checkLifi) and the guard (audit GD-1, GD-2) ── */
+  const LIFI_FEES = ['function forwardERC20Fees(address _token, (address recipient, uint256 amount)[] _distributions)', 'function forwardNativeFees((address recipient, uint256 amount)[] _distributions)'];
+  const bytes32Address = v => (/^0x0{24}[0-9a-fA-F]{40}$/.test(String(v)) ? '0x' + String(v).slice(26).toLowerCase() : null);
+  /**
+   * Reads a call to LI.FI's Diamond the way the Diamond will: only a pinned bridge function (`L.functions`, by selector,
+   * from src/trade/lifiFacets.js), decoded with its own ABI and re-encoded to the same bytes (so no field is read from a
+   * decoy). Its only source swap may be LI.FI's fee step (FeeForwarder), paying only `opts.feeWallet` (RektBull's fee,
+   * at most `opts.feeBps` of what's sent, 2% over for rounding) and LI.FI's own wallet (at most `L.maxLifiFeeBps`), and
+   * what's bridged must be the rest. Throws an Error saying what's wrong; returns
+   * { fn, bd, extra, refund, fromAmount, fees: { ours, lifi, total } }.
+   */
+  function readLifi(E, L, data, opts) {
+    const fail = why => { throw new Error(why); };
+    const hex = String(data || '').toLowerCase();
+    const fn = L && L.functions && Object.prototype.hasOwnProperty.call(L.functions, hex.slice(0, 10)) ? L.functions[hex.slice(0, 10)] : null;
+    // The selector is named only as hex: the data is the API's, and the message reaches the page.
+    const sel = /^0x[0-9a-f]{8}/.test(hex) ? hex.slice(0, 10) : 'an unreadable selector';
+    if (!fn) fail(`calls LI.FI with selector ${sel}, which isn't one of the reviewed bridges' functions (only those are read)`);
+    const coder = E.AbiCoder.defaultAbiCoder();
+    let args;
+    try { args = coder.decode(fn.types, '0x' + hex.slice(10)); } catch { args = null; }
+    if (!args) fail(`can't be read as LI.FI's ${fn.name}`);
+    if (hex.slice(10) !== coder.encode(fn.types, args).slice(2).toLowerCase()) fail(`carries bytes LI.FI's ${fn.name} doesn't read`);
+    const bd = args[0];
+    const extra = fn.types.length > (fn.swaps ? 2 : 1) ? args[args.length - 1] : null;
+    if (bd.hasSourceSwaps !== fn.swaps) fail('says it has source swaps where its function has none, or the other way round');
+    if (!fn.bridges.includes(bd.bridge)) fail(`names the bridge ${bd.bridge}, which LI.FI's ${fn.name} doesn't carry`);
+    if (!opts.isUser(bd.receiver)) fail(`bridges to ${bd.receiver}, not your wallet`);
+    if (bd.hasDestinationCall) fail('hands what arrives to a contract call instead of your wallet');
+    if (bd.integrator !== opts.integrator) fail('names another integrator than RektBull');
+    let refund = null;
+    if (fn.refund) {
+      const v = extra[fn.refund];
+      refund = typeof v === 'string' && v.length === 66 ? bytes32Address(v) : lower(v);
+      if (!refund || !opts.isUser(refund)) fail(`refunds to ${v}, not your wallet`);
+    }
+    const native = lower(bd.sendingAssetId) === ZERO;
+    const fees = { ours: 0n, lifi: 0n, total: 0n };
+    let fromAmount = bd.minAmount;
+    if (fn.swaps) {
+      const steps = args[1];
+      if (steps.length !== 1) fail('makes swaps besides LI.FI\'s fee step');
+      const st = steps[0];
+      if (lower(st.callTo) !== L.feeForwarder || lower(st.approveTo) !== L.feeForwarder) fail(`makes a swap through ${st.callTo}, not LI.FI's fee step`);
+      if (lower(st.sendingAssetId) !== lower(bd.sendingAssetId) || lower(st.receivingAssetId) !== lower(bd.sendingAssetId)) fail('its fee step changes the token');
+      if (!st.requiresDeposit) fail('its fee step takes no deposit');
+      const fwd = new E.Interface(LIFI_FEES);
+      let call;
+      try { call = fwd.parseTransaction({ data: st.callData }); } catch { call = null; }
+      if (!call || call.name !== (native ? 'forwardNativeFees' : 'forwardERC20Fees')) fail('its fee step isn\'t LI.FI\'s fee forwarding for this token');
+      if (lower(st.callData) !== lower(fwd.encodeFunctionData(call.fragment, call.args))) fail('its fee step carries bytes LI.FI\'s FeeForwarder doesn\'t read');
+      if (!native && lower(call.args[0]) !== lower(bd.sendingAssetId)) fail('its fee step forwards another token');
+      const seen = new Set();
+      for (const d of call.args[native ? 0 : 1]) {
+        const r = lower(d.recipient);
+        if (seen.has(r)) fail('its fee step pays the same wallet twice');
+        seen.add(r);
+        if (r === lower(opts.feeWallet)) fees.ours += d.amount;
+        else if (r === L.lifiFeeWallet) fees.lifi += d.amount;
+        else fail(`its fee step pays ${d.recipient}, neither RektBull's fee wallet nor LI.FI's`);
+      }
+      fees.total = fees.ours + fees.lifi;
+      fromAmount = st.fromAmount;
+      if (fees.total > fromAmount) fail('its fees are more than what\'s sent');
+      if (bd.minAmount < fromAmount - fees.total) fail('bridges less than what\'s left after the fees');
+    }
+    const oursMax = (fromAmount * BigInt(opts.feeBps) * 102n) / 1000000n + 1n;
+    if (fees.ours > oursMax) fail('takes more than RektBull\'s fee');
+    if (fees.lifi * 10000n > fromAmount * BigInt(L.maxLifiFeeBps)) fail(`pays LI.FI more than ${L.maxLifiFeeBps / 100}% of what's sent`);
+    return { fn, bd, extra, refund, native, fromAmount, fees };
+  }
+
   /* ── Solana: base58, the wire format, and program addresses ── */
   const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   function b58encode(bytes) {
@@ -186,7 +269,33 @@
   }
 
   function createGuard({ pins, location, ethers: given = null, loadEthers = null, readDeadlineMs = 10000 }) {
-    const registered = { agents: new Set(), wallets: new Set(), deposits: new Set() };
+    // agents: keys the page made, or was given (given: the account's own RektBull key for automatic trading, which only
+    // the API can name: audit GD-6, docs/SIGNING_GUARD.md). A given key's approval is held to RektBull's own terms for
+    // it: Aster's IP lock and at most 30 days (audit GD-7).
+    // allowance: what the page asked you to let GMX's Router take (audit GD-9), for 10 minutes.
+    const registered = { agents: new Set(), given: new Set(), wallets: new Set(), deposits: new Set(), order: null, limits: null, allowance: null };
+    // The order the user chose (audit GD-5), from the page's own inputs and the plan it showed: one CoW or Polymarket
+    // order is signed against it, then it's gone. A page that registered none gets no order signed.
+    // One at a time: a later order replaces an earlier one, so an order you changed your mind about can't be signed.
+    // RBGuard.typed checks an order before an approval it needs, and leaves it for its own signature (#259 review).
+    const ORDER_MS = 10 * 60 * 1000;
+    let peeking = false;
+    const takeOrder = venue => {
+      const o = registered.order;
+      if (!peeking) registered.order = null;
+      if (!o || o.venue !== venue || Date.now() - o.at > ORDER_MS) no('the page didn\'t say which order you chose, so it can\'t tell this one is yours');
+      return o;
+    };
+    // The limits the user typed for an automatic-trading grant (audit GD-8): a budget's or GMX's, from the page's own
+    // form. The budget, the terms and the approval are each held to them. Kept half an hour, until the next.
+    const takeLimits = venue => {
+      const l = registered.limits;
+      if (!l || l.venue !== venue || Date.now() - l.at > 30 * 60 * 1000) no('the page didn\'t say which limits you chose, so it can\'t tell these are yours');
+      return l;
+    };
+    const num = (l, k) => { const v = Number(l[k]); if (l[k] === null || l[k] === undefined || l[k] === '' || !Number.isFinite(v) || v < 0) no(`the ${k.replace(/_/g, ' ')} you chose can't be read`); return v; };
+    const uint = (v, what) => { const s = String(v ?? ''); if (!/^[0-9]{1,78}$/.test(s)) no(`its ${what} can't be read`); return BigInt(s); };
+    const micro = (v, what) => { const s = String(v ?? '').trim(); const m = /^([0-9]{1,15})(?:\.([0-9]{0,6})[0-9]*)?$/.exec(s); if (!m) no(`the ${what} you chose can't be read`); return BigInt(m[1]) * 1000000n + BigInt((m[2] || '').padEnd(6, '0') || '0'); };
     let E = given;
     async function eth() {
       if (E) return E;
@@ -214,26 +323,44 @@
     const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
 
     /* ── approvals and transfers, on any contract ── */
-    function approval(ctx, spender, amount, what) {
-      if (amount === 0n) return;
+    function approval(ctx, spender, amount, what, token) {
       const s = spenderOf(ctx.chainId, spender);
+      // A revoke (0): to a pinned spender, or on the Safety page, whose approval cleanup revokes anyone's. Elsewhere it may be
+      // an NFT's approve(to, tokenId), which shares the selector and approves token #0 (audit GD-13).
+      if (amount === 0n) {
+        if (!s && !(location && String(location.pathname || '').startsWith('/safety'))) no(`${what} names ${short(spender)}, and on an NFT it would let it take one of yours`);
+        return;
+      }
       if (!s) no(`${what} lets ${short(spender)} take your tokens, and that isn't one of the contracts RektBull's pages use on this chain`);
       if (amount >= UNLIMITED && !s.unlimited) no(`${what} lets ${s.name} take all of a token, and RektBull's pages only ever approve it for an exact amount`);
+      // CoW's vault relayer: never more than the order you chose sells (audit GD-5).
+      if (s.cow && (registered.order?.venue !== 'cow' || amount > BigInt(registered.order.sellAmount))) no(`${what} lets CoW take more than the order you chose sells`);
+      // GMX's Router: an automatic-trading key takes collateral and gas through it, so never more than what you chose
+      // (an order's collateral, or the amounts you typed for automatic trading) (audit GD-9).
+      if (s.gmx) {
+        const al = registered.allowance, t = Object.entries(pins.gmx.tokens).find(([, x]) => x.address === lower(token));
+        if (!al || Date.now() - al.at > ORDER_MS || !t || al[t[0]] == null) no(`${what} lets GMX's Router take ${t ? t[0].toUpperCase() : 'a token'} the page didn't say you chose`);
+        if (amount > E.parseUnits(Number(al[t[0]]).toFixed(Math.min(t[1].decimals, 12)), t[1].decimals)) no(`${what} lets GMX's Router take more ${t[0].toUpperCase()} than you chose`);
+      }
     }
     function generic(ctx, p, target) {
       const a = p.args;
       switch (p.signature) {
-        case 'approve(address,uint256)': return approval(ctx, a[0], a[1], 'this approval');
+        case 'approve(address,uint256)': return approval(ctx, a[0], a[1], 'this approval', target);
         case 'increaseAllowance(address,uint256)': case 'increaseApproval(address,uint256)':
-          return approval(ctx, a[0], a[1] === 0n ? 1n : a[1], 'this approval');
+          return approval(ctx, a[0], a[1] === 0n ? 1n : a[1], 'this approval', target);
         case 'setApprovalForAll(address,bool)':
           if (a[1] && !spenderOf(ctx.chainId, a[0])?.operator) no(`this lets ${short(a[0])} move every token of this kind you hold, and RektBull's pages never ask for that`);
           return;
-        case 'approve(address,address,uint160,uint48)': return approval(ctx, a[1], a[2], 'this Permit2 approval');
+        case 'approve(address,address,uint160,uint48)':
+          if (a[2] !== 0n) no('this gives an allowance through Permit2, and RektBull\'s pages never ask your wallet to');
+          return;
         case 'lockdown((address,address)[])': return;
         case 'transferFrom(address,address,uint160,address)': case 'transferFrom((address,address,uint160,address)[])':
           return no('this moves tokens through Permit2, and RektBull\'s pages never ask your wallet to');
-        case 'permit(address,address,uint256,uint256,uint8,bytes32,bytes32)': return approval(ctx, a[1], a[2], 'this permit');
+        case 'permit(address,address,uint256,uint256,uint8,bytes32,bytes32)':
+          if (a[2] !== 0n) no('this submits a permit, and RektBull\'s pages never ask your wallet to');
+          return;
         case 'transfer(address,uint256)':
           if (!mayReceive(ctx, a[0])) no(`this sends tokens to ${short(a[0])}, which is neither your wallet nor one of RektBull's pinned fee wallets`);
           return;
@@ -278,29 +405,63 @@
         if (minOut === 0n) no('the 0x swap accepts getting nothing back');
         return true;
       },
-      relay: () => true,
-      lifi: () => true,
+      relay(ctx, p) {
+        if (!ctx.isUser(p.args[0])) no(`the Relay deposit is made for ${short(p.args[0])}, not your wallet`);
+        if (p.name === 'depositErc20' && p.value > 0n) no('the Relay token deposit sends coins with it');
+        return true;
+      },
+      // LI.FI's Diamond: only a reviewed bridge's function, read as the Diamond reads it (readLifi; audit GD-1, GD-2).
+      lifi(ctx, p, data) {
+        const L = pins.lifi;
+        if (!L || !L.feeWallet) no('the LI.FI call can\'t be checked: RektBull\'s fee wallet for it isn\'t pinned');
+        let r;
+        try { r = readLifi(E, L, data, { isUser: ctx.isUser, feeWallet: L.feeWallet, feeBps: L.feeBps, integrator: L.integrator }); } catch (e) { no(`the LI.FI call ${e.message}`); }
+        if (p.value !== (r.native ? r.fromAmount : 0n)) no(r.native ? 'the LI.FI call sends a different amount of coin than it bridges' : 'the LI.FI call sends coins with a token bridge');
+        return true;
+      },
       cow: (ctx, p) => p.name === 'invalidateOrder',
       merkl(ctx, p) {
         if (p.name !== 'claim') return false;
         for (const u of p.args[0]) if (!ctx.isUser(u)) no(`this claims Merkl rewards for ${short(u)}, not your wallet`);
         return true;
       },
+      // GMX's ExchangeRouter: a cancel, or one multicall of orders, each its execution fee sent to the order vault, then
+      // (for an order that takes them) its collateral, then the order (audit GD-3): tokens or ETH left in the vault or
+      // the router are taken by anyone's next order, so nothing may be sent that its own order doesn't take.
       gmx(ctx, p) {
-        const check = q => {
-          const a = q.args;
-          if (q.name === 'multicall') { for (const d of a[0]) { const r = parse('gmx', d); if (!r || r.name === 'multicall') no('the GMX order holds a call RektBull\'s pages don\'t make'); check(r); } return; }
-          if (q.name === 'sendWnt' && lower(a[0]) !== pins.gmx.orderVault) no(`the GMX order sends your ETH to ${short(a[0])}, not GMX's order vault`);
-          if (q.name === 'sendTokens' && lower(a[1]) !== pins.gmx.orderVault) no(`the GMX order sends your tokens to ${short(a[1])}, not GMX's order vault`);
-          if (q.name === 'createOrder') {
-            const [receiver, cancellationReceiver, callbackContract, uiFeeReceiver] = a[0][0];
-            if (!ctx.isUser(receiver)) no(`the GMX order pays ${short(receiver)}, not your wallet`);
-            if (lower(cancellationReceiver) !== ZERO && !ctx.isUser(cancellationReceiver)) no(`a cancelled GMX order would pay ${short(cancellationReceiver)}, not your wallet`);
-            if (lower(callbackContract) !== ZERO) no('the GMX order calls another contract when it executes');
-            if (lower(uiFeeReceiver) !== (pins.gmx.uiFeeReceiver || ZERO)) no(`the GMX order's fee goes to ${short(uiFeeReceiver)}, not RektBull's pinned receiver`);
+        if (p.name === 'cancelOrder') { if (p.value !== 0n) no('the GMX cancel sends coins with it'); return true; }
+        if (p.name !== 'multicall') no(`the GMX call is a bare ${p.name}, which RektBull's pages only send inside an order`);
+        const calls = p.args[0].map(d => { const r = parse('gmx', d); if (!r || r.name === 'multicall' || r.name === 'cancelOrder') no('the GMX order holds a call RektBull\'s pages don\'t make'); return r; });
+        if (!calls.length) no('the GMX multicall holds no order');
+        const TAKES_TOKENS = new Set([0, 1, 2, 3, 8]); // MarketSwap, LimitSwap, MarketIncrease, LimitIncrease, StopIncrease
+        let fees = 0n;
+        for (let i = 0; i < calls.length;) {
+          const wnt = calls[i];
+          if (wnt.name !== 'sendWnt') no('each GMX order must start with its execution fee sent to GMX\'s order vault');
+          if (lower(wnt.args[0]) !== pins.gmx.orderVault) no(`the GMX order sends your ETH to ${short(wnt.args[0])}, not GMX's order vault`);
+          let tokens = null;
+          if (calls[i + 1] && calls[i + 1].name === 'sendTokens') {
+            tokens = calls[i + 1];
+            if (lower(tokens.args[1]) !== pins.gmx.orderVault) no(`the GMX order sends your tokens to ${short(tokens.args[1])}, not GMX's order vault`);
           }
-        };
-        check(p);
+          const order = calls[i + (tokens ? 2 : 1)];
+          if (!order || order.name !== 'createOrder') no('the GMX multicall sends ETH or tokens that no order of its own takes, where anyone\'s next order could');
+          const params = order.args[0];
+          const [receiver, cancellationReceiver, callbackContract, uiFeeReceiver, , collateralToken] = params[0];
+          const orderType = Number(params[2]);
+          if (!ctx.isUser(receiver)) no(`the GMX order pays ${short(receiver)}, not your wallet`);
+          if (lower(cancellationReceiver) !== ZERO && !ctx.isUser(cancellationReceiver)) no(`a cancelled GMX order would pay ${short(cancellationReceiver)}, not your wallet`);
+          if (lower(callbackContract) !== ZERO) no('the GMX order calls another contract when it executes');
+          if (lower(uiFeeReceiver) !== (pins.gmx.uiFeeReceiver || ZERO)) no(`the GMX order's fee goes to ${short(uiFeeReceiver)}, not RektBull's pinned receiver`);
+          if (params[1][4] !== wnt.args[1]) no('the GMX order sends more ETH to the order vault than its execution fee, where anyone\'s next order could take it');
+          if (tokens) {
+            if (!TAKES_TOKENS.has(orderType)) no('the GMX multicall sends tokens ahead of an order that doesn\'t take them, where anyone\'s next order could');
+            if (lower(tokens.args[0]) !== lower(collateralToken)) no('the GMX multicall sends one token ahead of an order whose collateral is another, where anyone\'s next order could take it');
+          }
+          fees += wnt.args[1];
+          i += tokens ? 3 : 2;
+        }
+        if (p.value !== fees) no('the GMX multicall sends more ETH than its orders\' execution fees, where anyone could take the rest');
         return true;
       },
       gmx_subaccount(ctx, p) {
@@ -324,6 +485,13 @@
           if (q.name === 'setSubaccountExpiresAt' && !(Number(q.args[2]) <= Date.now() / 1000 + Number(caps.maxSeconds || 0) + 3600)) no(`the GMX approval lasts past ${Math.round(Number(caps.maxSeconds || 0) / 86400)} days`);
           if (q.name === 'setMaxAllowedSubaccountActionCount' && !(q.args[2] <= BigInt(caps.maxCount || 0))) no('the GMX approval allows more orders than RektBull ever asks for');
           if (q.name === 'setSubaccountAutoTopUpAmount' && !(q.args[1] <= BigInt(caps.maxTopUpWei || 0))) no('the GMX approval tops the key up by more than RektBull ever asks for');
+        }
+        const L = takeLimits('gmx'); // what you typed (audit GD-8): no longer, no more orders, no more ETH
+        if (sent > ether(num(L, 'float_eth'))) no('the GMX approval sends the key more ETH than you chose');
+        for (const q of inner) {
+          if (q.name === 'setSubaccountExpiresAt' && !(Number(q.args[2]) <= Date.now() / 1000 + Math.round(num(L, 'days')) * 86400 + 3600)) no('the GMX approval lasts longer than you chose');
+          if (q.name === 'setMaxAllowedSubaccountActionCount' && q.args[2] > BigInt(Math.round(num(L, 'max_orders')))) no('the GMX approval allows more orders than you chose');
+          if (q.name === 'setSubaccountAutoTopUpAmount' && q.args[1] > ether(num(L, 'top_up_eth'))) no('the GMX approval tops the key up by more than you chose');
         }
         return true;
       },
@@ -358,13 +526,17 @@
         return true;
       },
       meme_budgets(ctx, p) {
-        if (p.name === 'openBudget' && (!pins.budgets.executor || lower(p.args[0][0]) !== pins.budgets.executor)) no(`the budget names ${short(p.args[0][0])} as its executor, not RektBull's pinned key`);
+        if (p.name === 'openBudget') {
+          if (!pins.budgets.executor || lower(p.args[0][0]) !== pins.budgets.executor) no(`the budget names ${short(p.args[0][0])} as its executor, not RektBull's pinned key`);
+          budgetLimits(takeLimits('meme_budget'), p.args[0], (pins.budgets.quotes[String(ctx.chainId)] || {}).meme);
+        }
         return true;
       },
       dex_budgets(ctx, p) {
         if (p.name === 'openBudget') {
           if (!pins.budgets.executor || lower(p.args[0][0]) !== pins.budgets.executor) no(`the budget names ${short(p.args[0][0])} as its executor, not RektBull's pinned key`);
           if (!pins.budgets.checker || lower(p.args[0][1]) !== pins.budgets.checker) no(`the budget names ${short(p.args[0][1])} as its checker, not RektBull's pinned checks key`);
+          budgetLimits(takeLimits('dex_budget'), p.args[0], (pins.budgets.quotes[String(ctx.chainId)] || {}).dex);
         }
         return true;
       },
@@ -411,7 +583,7 @@
         const p = parse(pinned.kind, data, value);
         if (p && KINDS[pinned.kind](ctx, p) !== false) return;
       } else if (pinned && KINDS[pinned.kind]) {
-        if (KINDS[pinned.kind](ctx, { name: null, args: [] }) !== false) return;
+        if (KINDS[pinned.kind](ctx, { name: null, args: [], value }, data) !== false) return;
       }
       const g = parse('generic', data, value);
       if (g) {
@@ -427,6 +599,87 @@
       try { return typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return no('its message can\'t be read'); }
     };
     const fieldAddr = (m, k) => lower(String(m?.[k] ?? ''));
+    const ether = v => E.parseEther(Number(v).toFixed(6));
+
+    /**
+     * A budget's limits against the ones you typed (audit GD-8): its quote asset the one you picked, each amount no more
+     * than yours (in the quote asset's own units, converted as the server converts them), no more buys a day, a day at
+     * least a day long, no longer, a loss floor no lower; a DEX budget's pools no shallower and its price impact no more.
+     * quotes: { address: { symbol, decimals } } for this chain and contract; null on Solana (SOL, in lamports).
+     */
+    function budgetLimits(L, b, quotes) {
+      let units;
+      if (quotes) {
+        const q = quotes[lower(b.quote)];
+        if (!q || q.symbol !== String(L.quote || '').toUpperCase()) no(`the budget is in ${short(b.quote)}, not the ${L.quote} you picked`);
+        units = v => E.parseUnits(Number(v).toFixed(Math.min(q.decimals, 12)), q.decimals);
+      } else units = v => BigInt(Math.round(Number(v) * 1e9));
+      const over = (got, key, what) => { if (BigInt(got) > units(num(L, key))) no(`the budget allows more ${what} than you chose`); };
+      over(b.perTradeMax, 'buy', 'a buy');
+      over(b.periodMax, 'day', 'a day');
+      over(b.totalMax, 'total', 'in all');
+      over(b.maxMcap ?? b.maxMcapLamports, 'ceiling', 'of a market cap');
+      if (Number(b.maxBuys) > Math.round(num(L, 'buys_per_day'))) no('the budget allows more buys a day than you chose');
+      if (Number(b.periodSecs) < 86400) no('the budget\'s day is shorter than a day');
+      if (!(Number(b.validUntil) <= Date.now() / 1000 + Math.round(num(L, 'days')) * 86400 + 3600)) no('the budget lasts longer than you chose');
+      if (Number(b.maxLossBps) > Math.round(num(L, 'max_loss_pct') * 100)) no('the budget\'s exits may sell at a bigger loss than you chose');
+      if (L.min_pool != null && b.minLiquidity !== undefined && BigInt(b.minLiquidity) < units(num(L, 'min_pool'))) no('the budget buys in shallower pools than you chose');
+      if (L.max_impact_pct != null && b.maxImpactBps !== undefined && Number(b.maxImpactBps) > Math.round(num(L, 'max_impact_pct') * 100)) no('the budget accepts more price impact than you chose');
+    }
+    const ROOT_AUTHORITY = '0x' + 'f'.repeat(64); // MetaMask's: a delegation straight from the wallet
+
+    /**
+     * A CoW order's terms (audit GD-5): the kind of order RektBull builds (a sell, filled whole or not at all, from and to
+     * your wallet's own balances, no fee in the order), open no longer than RektBull's orders are, its tokens the coin
+     * you typed and the base you picked, its amounts the plan the page showed you, and its appData RektBull's (its app
+     * code, a market order, and only RektBull's partner fee, at most its rate, to its fee wallet: no hooks).
+     */
+    function cowTerms(m, chainId) {
+      const C = pins.typed.cow;
+      const want = takeOrder('cow');
+      const now = Math.floor(Date.now() / 1000);
+      if (m.kind !== 'sell' || m.partiallyFillable !== false || m.sellTokenBalance !== 'erc20' || m.buyTokenBalance !== 'erc20' || uint(m.feeAmount, 'fee') !== 0n) no('the CoW order isn\'t the kind RektBull\'s pages make (a sale, filled whole, from your own balance)');
+      const validTo = Number(m.validTo);
+      if (!Number.isSafeInteger(validTo) || validTo <= now || validTo > now + C.maxValidSeconds) no(`the CoW order stays open until ${Number.isSafeInteger(validTo) ? new Date(validTo * 1000).toISOString() : 'a time it can\'t read'}, longer than RektBull's orders do`);
+      const base = C.bases[String(chainId)]?.[String(want.base || '').toUpperCase()];
+      if (Number(want.chainId) !== chainId || !base) no('the CoW order is on another chain, or for another base, than the one you picked');
+      const [sell, buy] = want.side === 'buy' ? [base, lower(want.token)] : want.side === 'sell' ? [lower(want.token), base] : [null, null];
+      if (!sell || fieldAddr(m, 'sellToken') !== sell || fieldAddr(m, 'buyToken') !== buy) no('the CoW order trades other tokens than the coin and base you picked');
+      if (uint(m.sellAmount, 'amount') !== BigInt(want.sellAmount)) no('the CoW order sells another amount than the plan you were shown');
+      const least = uint(m.buyAmount, 'amount');
+      if (least === 0n || least < BigInt(want.minBuy)) no('the CoW order accepts less back than the plan you were shown');
+      let doc;
+      try { doc = JSON.parse(want.appData); } catch { no('the CoW order\'s appData can\'t be read'); }
+      if (E.keccak256(E.toUtf8Bytes(want.appData)) !== lower(String(m.appData))) no('the CoW order\'s appData isn\'t the one the page read');
+      const md = doc?.metadata || {};
+      if (doc?.appCode !== C.appCode || md.orderClass?.orderClass !== 'market' || Object.keys(md).some(k => !['orderClass', 'quote', 'partnerFee'].includes(k))) no('the CoW order\'s appData asks for something RektBull\'s orders never do (hooks, another app)');
+      if (md.partnerFee) {
+        const f = md.partnerFee;
+        if (Array.isArray(f) || Object.keys(f).some(k => !['volumeBps', 'recipient'].includes(k)) || !C.feeWallet || lower(f.recipient) !== C.feeWallet || !(Number.isInteger(f.volumeBps) && f.volumeBps >= 0 && f.volumeBps <= C.maxFeeBps)) no('the CoW order carries another fee than RektBull\'s');
+      }
+    }
+
+    /**
+     * A Polymarket order's terms (audit GD-5): the outcome and side you chose, no more than you chose to spend or sell,
+     * and a price no worse than the one you set or were shown (amounts in millionths: pUSD and shares alike).
+     */
+    function polymarketTerms(o) {
+      const want = takeOrder('polymarket');
+      if (String(o.tokenId) !== String(want.tokenId)) no('the Polymarket order is for another outcome than the one you chose');
+      const side = Number(o.side);
+      if (side !== (want.side === 'BUY' ? 0 : want.side === 'SELL' ? 1 : -1)) no(`the Polymarket order ${side === 0 ? 'buys' : 'sells'}, and you chose to ${want.side === 'BUY' ? 'buy' : 'sell'}`);
+      const maker = uint(o.makerAmount, 'amount'), taker = uint(o.takerAmount, 'amount');
+      const price = micro(want.price, 'price');
+      if (maker === 0n || taker === 0n || price === 0n || price >= 1000000n) no('the Polymarket order\'s amounts can\'t be right');
+      if (side === 0) {
+        if (want.usd != null && maker > micro(want.usd, 'amount')) no('the Polymarket order spends more than you chose');
+        if (want.shares != null && taker > micro(want.shares, 'number of shares')) no('the Polymarket order buys more shares than you chose');
+        if (maker * 1000000n >= (price + 100n) * taker) no('the Polymarket order pays more a share than the price you were shown'); // its rounding: under a hundredth of a cent (src/polymarket/orders.js)
+      } else {
+        if (want.shares == null || maker > micro(want.shares, 'number of shares')) no('the Polymarket order sells more shares than you chose');
+        if (taker * 1000000n < maker * price - 1000000n) no('the Polymarket order sells for less a share than the price you were shown');
+      }
+    }
     function checkTyped(ctx, td) {
       if (!td || typeof td !== 'object' || !td.domain || !td.primaryType || !td.message) no('its message isn\'t typed data RektBull\'s pages ask for');
       const d = td.domain, m = td.message, T = pins.typed, type = String(td.primaryType), name = String(d.name || '');
@@ -437,6 +690,7 @@
         if (type === 'OrderCancellations') return;
         if (type !== 'Order') no(`CoW's ${type} isn't something RektBull's pages ask for`);
         if (fieldAddr(m, 'receiver') !== ZERO && !ctx.isUser(m.receiver)) no(`the CoW order pays ${short(m.receiver)}, not your wallet`);
+        cowTerms(m, chainId);
         return;
       }
       if (name === 'RektBull Meme Router') {
@@ -452,7 +706,9 @@
         if (type === 'Order' && !ctx.isUser(o.signer)) no('the Polymarket order is signed for another wallet');
         if (type === 'TypedDataSign' && lower(o.maker) !== lower(m.verifyingContract)) no('the Polymarket order is for another wallet than the one it\'s signed for');
         const b = lower(String(o.builder || ZERO32));
-        if (T.polymarket.builders.length && b !== ZERO32 && !T.polymarket.builders.includes(b)) no('the Polymarket order names another builder than RektBull\'s');
+        // With no builder code pinned, an order names none (audit GD-11).
+        if (b !== ZERO32 && !T.polymarket.builders.includes(b)) no('the Polymarket order names another builder than RektBull\'s');
+        polymarketTerms(o);
         return;
       }
       if (type === 'Batch' && Array.isArray(m.calls)) {
@@ -474,6 +730,12 @@
           const agent = fieldAddr(m, 'agentAddress');
           const auto = String(m.agentName || '').split(' ')[0] === T.hl.agentName;
           if (!registered.agents.has(agent) && !auto) no(`this lets ${short(agent)} trade your Hyperliquid account, and it isn't a key this page made`);
+          // RektBull's automatic key (its name is RektBull's; the key is the API's word): never without an end, and no
+          // more than 30 days (audit GD-7). Hyperliquid reads the end from the name; with none, the key never expires.
+          if (auto) {
+            const until = /^\S+ valid_until (\d{1,16})$/.exec(String(m.agentName));
+            if (!until || !(Number(until[1]) > Date.now() && Number(until[1]) <= Date.now() + T.hl.maxAutoDays * 86400000 + 3600000)) no(`this lets ${short(agent)} trade your Hyperliquid account with no end, or for more than ${T.hl.maxAutoDays} days`);
+          }
           return;
         }
         if (kind === 'ApproveBuilderFee') {
@@ -497,6 +759,13 @@
           // Perps only, whichever key: RektBull's pages never ask for spot trading or withdrawals (the account's own
           // automatic key is the API's word, so this is what holds it).
           if (m.CanWithdraw !== false || m.CanSpotTrade !== false) no(`this lets ${short(agent)} ${m.CanWithdraw !== false ? 'withdraw from' : 'trade spot in'} your Aster account`);
+          // The account's own RektBull key (the API's word): only from RektBull's own outbound address, pinned, and for
+          // at most 30 days; a key this page made has no IP lock (the browser's address changes) (audit GD-7).
+          const ip = String(m.IpWhitelist ?? '');
+          if (registered.given.has(agent)) {
+            if (!T.aster.ipWhitelist || ip !== T.aster.ipWhitelist) no(`this lets ${short(agent)} trade your Aster account from ${ip || 'anywhere'}, not only from RektBull's own address`);
+            if (!(Number(m.Expired) > Date.now() && Number(m.Expired) <= Date.now() + T.aster.maxAutoDays * 86400000 + 3600000)) no(`this lets ${short(agent)} trade your Aster account for more than ${T.aster.maxAutoDays} days`);
+          } else if (ip !== '') no(`this locks the key this page made to ${ip}, which RektBull's pages never do`);
           return;
         }
         if (type === 'ApproveBuilder' || type === 'UpdateBuilder') {
@@ -515,6 +784,15 @@
       if (name === 'RektBull GMX automatic trading') {
         if (type !== 'GmxAutoTradingTerms' || !ctx.isUser(m.account)) no('the GMX automatic-trading terms are for another wallet');
         if (!ctx.isAgent(m.subaccount)) no(`the GMX automatic-trading terms are for ${short(m.subaccount)}, not the key this page was given`);
+        // The terms you typed (audit GD-8), not the API's: no more a trade or a day, no higher leverage, only your
+        // markets, thin markets only if you chose them, and no longer than you chose.
+        const L = takeLimits('gmx');
+        if (Number(m.maxTradeUsd) > num(L, 'max_trade_usd') || Number(m.maxDayUsd) > num(L, 'max_day_usd') || Number(m.maxLeverage) > num(L, 'max_leverage')) no('the GMX terms allow more than you chose');
+        if (m.thinMarkets === true && L.thin_markets !== true) no('the GMX terms allow thin markets, and you didn\'t choose them');
+        const mine = Array.isArray(L.markets) ? new Set(L.markets.map(lower)) : null;
+        const theirs = String(m.markets || '').split(',').filter(Boolean).map(lower);
+        if (mine && (!theirs.length || theirs.some(x => !mine.has(x)))) no('the GMX terms allow other markets than the ones you chose');
+        if (!(Number(m.validUntil) <= Date.now() + Math.round(num(L, 'days')) * 86400000 + 3600000)) no('the GMX terms last longer than you chose');
         return;
       }
       if (name === 'RektBull automatic trading') {
@@ -530,17 +808,27 @@
         if (!dl || vc !== dl.manager) no('the delegation is for another contract than MetaMask\'s Delegation Manager');
         if (!T.sessionKey || fieldAddr(m, 'delegate') !== T.sessionKey) no(`the delegation is to ${short(m.delegate)}, not RektBull's session key`);
         if (!ctx.isUser(m.delegator)) no('the delegation is from another wallet');
-        const cav = (m.caveats || []).map(c => ({ enforcer: lower(c.enforcer), terms: lower(c.terms) }));
-        const has = (enforcer, terms) => cav.some(c => c.enforcer === enforcer && c.terms === terms);
-        if (!has(dl.redeemer, T.sessionKey)) no('the delegation doesn\'t limit who may use it to RektBull\'s session key');
-        if (!has(dl.targets, lower(dl.router))) no('the delegation doesn\'t limit it to RektBull\'s Trade Router');
-        if (!cav.some(c => c.enforcer === dl.methods)) no('the delegation doesn\'t limit which functions may be called');
+        if (lower(String(m.authority || '')) !== ROOT_AUTHORITY) no('the delegation passes on someone else\'s, and RektBull\'s pages only ask for a direct one');
+        // Exactly RektBull's five caveats, as src/trade/permissions.js checkDelegation reads them (audit GD-8): only
+        // RektBull's session key, only the Trade Router's swap, ending within 30 days, and the NonceEnforcer that
+        // "Stop all automatic trading" moves on. No caveat carries arguments.
+        const cav = Array.isArray(m.caveats) ? m.caveats.map(c => ({ enforcer: lower(c.enforcer), terms: lower(c.terms), args: lower(c.args || '0x') })) : [];
+        const one = (enforcer, what) => { const f = cav.filter(c => c.enforcer === enforcer); if (f.length !== 1 || f[0].args !== '0x') no(`the delegation doesn't carry RektBull's ${what} limit, once`); return f[0].terms; };
+        if (cav.length !== 5) no('the delegation doesn\'t carry exactly RektBull\'s five limits');
+        if (one(dl.redeemer, 'session key') !== T.sessionKey) no('the delegation doesn\'t limit who may use it to RektBull\'s session key');
+        if (one(dl.targets, 'Trade Router') !== lower(dl.router)) no('the delegation doesn\'t limit it to RektBull\'s Trade Router');
+        if (one(dl.methods, 'swap') !== lower(dl.swap)) no('the delegation lets more than the Trade Router\'s swap be called');
+        const time = one(dl.timestamp, 'end date');
+        const before = /^0x[0-9a-f]{64}$/.test(time) ? Number(BigInt('0x' + time.slice(34))) : 0;
+        const now = Date.now() / 1000;
+        if (!(before > now && before <= now + dl.maxDays * 86400 + 3600)) no(`the delegation doesn't end within ${dl.maxDays} days`);
+        if (!/^0x[0-9a-f]{64}$/.test(one(dl.nonce, 'stop'))) no('the delegation can\'t be ended by "Stop all automatic trading"');
         return;
       }
+      // Permits (EIP-2612, Permit2): RektBull's pages never sign one. A signed permit needs no transaction of yours,
+      // so anyone holding it could use it, for any amount and as long as it says (audit GD-9).
       if (['Permit', 'PermitSingle', 'PermitBatch', 'PermitTransferFrom', 'PermitBatchTransferFrom', 'PermitWitnessTransferFrom', 'PermitBatchWitnessTransferFrom'].includes(type)) {
-        const s = m.spender;
-        if (!isAddr(s) || !spenderOf(chainId || ctx.chainId, s)) no(`this permit lets ${short(s)} take your tokens, and it isn't one of the contracts RektBull's pages use`);
-        return;
+        return no(`this permit lets ${short(m.spender)} take your tokens without a transaction of yours, and RektBull's pages never ask for one`);
       }
       return no(`it asks your wallet to sign "${type}"${name ? ` for ${name}` : ''}, which RektBull's pages never ask for`);
     }
@@ -606,6 +894,16 @@
     }
 
     /** An EVM wallet request. ctx: { address, chainId: number | () => Promise<hex|number>, call?: (to, data) => Promise<hex> }. */
+    /** The network fee the page set (from the API): at most the chain's pinned cap, gas limit × most fee per gas (audit GD-12). */
+    function gasCap(chainId, tx) {
+      const n = (v, what) => { try { if (v === undefined || v === null) return null; const x = BigInt(v); if (x < 0n) throw new Error(); return x; } catch { return no(`its ${what} can't be read`); } };
+      const gas = n(tx.gas, 'gas limit'), maxFee = n(tx.maxFeePerGas ?? tx.gasPrice, 'fee per gas'), tip = n(tx.maxPriorityFeePerGas, 'priority fee');
+      if (gas !== null && gas > 10_000_000n) no(`it allows ${gas} gas, more than any of RektBull's transactions uses`);
+      if (tip !== null && (maxFee === null || tip > maxFee)) no('its priority fee is more than its most fee per gas');
+      const cap = BigInt(chainPins(chainId).gasCapWei || 0);
+      if (maxFee !== null && (gas ?? 1_000_000n) * maxFee > cap) no(`it may pay up to ${E.formatEther((gas ?? 1_000_000n) * maxFee)} in network fees, more than RektBull's cap of ${E.formatEther(cap)} on this chain`);
+    }
+
     async function evm(method, params = [], c = {}) {
       if (!SIGNING.has(method)) return;
       ready();
@@ -618,6 +916,7 @@
         const tx = params[0] || {};
         if (tx.from && !ctx.isUser(tx.from)) no('the transaction is from another wallet');
         if (tx.chainId !== undefined && Number(tx.chainId) !== chainId) no('the transaction is for another chain than your wallet is on');
+        gasCap(chainId, tx);
         checkCall(ctx, tx);
         return confirmSettlers(ctx);
       }
@@ -637,8 +936,12 @@
       if (method === 'personal_sign') {
         const [msg, signer] = params;
         const text = utf8(msg);
-        // The admin page: Relay's claim of RektBull's app fees, signed by the fee wallet itself (public/admin.js).
-        if (location && String(location.pathname || '').startsWith('/admin') && pins.feeWallets.swap && lower(signer) === pins.feeWallets.swap) return;
+        // The admin page: Relay's claim of RektBull's app fees, signed by the fee wallet itself (public/admin.js): only a
+        // 32-byte hash, never a message (another site's sign-in, say) (audit GD-15). Which claim it is, is the API's word.
+        if (location && String(location.pathname || '').startsWith('/admin') && pins.feeWallets.swap && lower(signer) === pins.feeWallets.swap) {
+          if (!/^0x[0-9a-fA-F]{64}$/.test(String(msg))) no('the fee wallet signs only Relay\'s claim (a 32-byte hash) on this page');
+          return;
+        }
         if (!ctx.isUser(signer)) no('the message is to be signed by another wallet');
         return checkMessage(text, signer, 'Ethereum');
       }
@@ -666,6 +969,7 @@
     const SYSTEM = '11111111111111111111111111111111';
     const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
     const TOKEN22 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+    const COMPUTE = 'ComputeBudget111111111111111111111111111111';
     const ATA = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
     const WSOL = 'So11111111111111111111111111111111111111112';
 
@@ -726,6 +1030,9 @@
         delegate: findPda([utf8bytes('delegate')], S.orderProgram),
       } : null;
       const keyBytes = (data, at) => b58encode(data.slice(at, at + 32));
+      const le = (d, from, n) => d.slice(from, from + n).reduce((t, b, i) => t + BigInt(b) * (1n << BigInt(8 * i)), 0n);
+      const budget = { limit: null, price: null };
+      let swapped = false, swap = null, fee = 0n;
       for (const ix of tx.instructions) {
         const program = key(ix.program);
         if (!program || !S.programs[program]) no(`the Solana transaction calls ${short(program || 'a program from a lookup table')}, which RektBull's pages don't use`);
@@ -743,7 +1050,12 @@
             tipped.add(route);
             continue;
           }
-          if (kind === 2) { const to = acc(1); if (!to || !solDest.has(to)) no(`it sends your SOL to ${short(to || 'an account in a lookup table')}, which is neither your wallet nor one of RektBull's fee wallets`); continue; }
+          if (kind === 2) {
+            const to = acc(1);
+            if (!to || !solDest.has(to)) no(`it sends your SOL to ${short(to || 'an account in a lookup table')}, which is neither your wallet nor one of RektBull's fee wallets`);
+            if (S.feeWallet && to === S.feeWallet) fee += le(d, 4, 8); // the Trade desk's fee: held to its rate below (audit GD-10)
+            continue;
+          }
           if (kind === 0) { const owner = d.length >= 52 ? b58encode(d.slice(20, 52)) : null; if (!owner || !S.programs[owner]) no('it creates an account for a program RektBull\'s pages don\'t use'); continue; }
           no('it asks the System program for something RektBull\'s pages never do');
         }
@@ -769,11 +1081,67 @@
             if (!S.executor || keyBytes(d, 16) !== S.executor) no('the budget names another executor than RektBull\'s pinned key');
             const checker = keyBytes(d, 99);
             if (checker !== SYSTEM && checker !== S.checker) no('the budget names another checker than RektBull\'s pinned checks key');
+            // Its limits (src/trade/solanaOrderProgram.js placeBudget's layout) against the ones you typed (audit GD-8).
+            if (d.length < 139) no('the budget can\'t be read');
+            const i64 = at => { const v = le(d, at, 8); return v >= (1n << 63n) ? v - (1n << 64n) : v; };
+            budgetLimits(takeLimits('solana_budget'), {
+              perTradeMax: le(d, 48, 8), periodMax: le(d, 56, 8), periodSecs: i64(64), maxBuys: d[72], totalMax: le(d, 73, 8),
+              maxMcapLamports: le(d, 81, 8), validUntil: i64(89), maxLossBps: le(d, 97, 2), ...(checker !== SYSTEM ? { minLiquidity: le(d, 131, 8) } : {}),
+            }, null);
           }
           continue;
         }
-        // Pinned venues and helpers (Compute Budget, Memo, Jupiter, pump.fun, PumpSwap, Relay): their own instructions,
-        // signed by the user alone (checked above). Where a swap pays out is the server's check (src/trade/solana.js).
+        if (program === COMPUTE) {
+          // The priority fee is paid by you whatever the trade does: one price, one limit, together at most the cap.
+          if (d[0] === 2 || d[0] === 3) {
+            const which = d[0] === 2 ? 'limit' : 'price';
+            if (budget[which] !== null) no(`it sets the compute unit ${which} twice`);
+            if (d.length !== (d[0] === 2 ? 5 : 9)) no('its compute budget can\'t be read');
+            budget[which] = le(d, 1, d[0] === 2 ? 4 : 8);
+          }
+          continue;
+        }
+        if (program === S.venues?.jupiter) {
+          // Jupiter (audit GD-4): one swap, route_v2 or shared_accounts_route_v2 only, by your wallet, its output to your own
+          // token account for that coin, no fee taken inside it, read as src/trade/solana.js checkInstructions reads it.
+          if (swapped) no('the Solana transaction makes a second Jupiter swap');
+          swapped = true;
+          const head = Array.from(d.slice(0, 8)).join(',');
+          let o, who, dest, srcMint, dstMint, dstProgram, extra = null;
+          if (head === disc('route_v2')) { o = 8; [who, dest, srcMint, dstMint, dstProgram, extra] = [acc(0), acc(2), acc(3), acc(4), acc(6), acc(7)]; }
+          else if (head === disc('shared_accounts_route_v2')) { o = 9; [who, dest, srcMint, dstMint, dstProgram] = [acc(1), acc(5), acc(6), acc(7), acc(9)]; }
+          else no('it makes a kind of Jupiter swap RektBull\'s pages don\'t send');
+          if (d.length < o + 22) no('its Jupiter swap can\'t be read');
+          if (who !== user) no('its Jupiter swap is made for another wallet');
+          if (!dest || !dstMint || !dstProgram) no('its Jupiter swap pays out to an account in a lookup table, which RektBull\'s pages never do');
+          if (![TOKEN, TOKEN22].includes(dstProgram) || dest !== ataOf(user, dstProgram, dstMint)) no(`its Jupiter swap pays out to ${short(dest)}, which isn't your own token account for that coin`);
+          if (ix.accounts.length > 7 && o === 8 && extra !== S.venues.jupiter && extra !== dest) no(`its Jupiter swap sends what it buys to ${short(extra || 'an account in a lookup table')}, not your own token account`);
+          const quoted = le(d, o + 8, 8), slip = Number(le(d, o + 16, 2));
+          if (le(d, o + 18, 2) !== 0n || le(d, o + 20, 2) !== 0n) no('its Jupiter swap takes a fee inside the swap');
+          if (quoted === 0n || slip >= 10000) no('its Jupiter swap accepts getting nothing back');
+          swap = { inAmount: le(d, o, 8), quoted, srcMint, dstMint };
+          continue;
+        }
+        if (program === S.venues?.pumpFun || program === S.venues?.pumpAmm) {
+          // pump.fun and PumpSwap: only their volume account for your order address, paid by you (src/trade/sniper.js
+          // budgets; audit GD-4). Trades on them go through RektBull's order program, never straight from your wallet.
+          if (Array.from(d.slice(0, 8)).join(',') !== disc('init_user_volume_accumulator')) no(`it trades on ${S.programs[program]} straight from your wallet, which RektBull's pages never do`);
+          if (acc(0) !== user || !S.orderProgram || acc(1) !== findPda([utf8bytes('transit'), b58decode(user)], S.orderProgram)) no(`it opens a ${S.programs[program]} account for another wallet than your order address`);
+          continue;
+        }
+        // Memo, and Relay's Depository: its deposit pays out by Relay's own order, which the page can't read (docs/SIGNING_GUARD.md).
+      }
+      // The Trade desk's fee in SOL (src/trade/solana.js): on a buy, its rate of what you spend (the swap gets the rest);
+      // on a sale, its rate of the SOL the swap returns. Never without a swap, never more (audit GD-10).
+      if (fee > 0n) {
+        const bps = BigInt(S.maxFeeBps || 0);
+        const most = !swap ? 0n : swap.srcMint === WSOL ? swap.inAmount * bps / (10000n - bps) + 1n : swap.dstMint === WSOL ? swap.quoted * bps / 10000n + 1n : 0n;
+        if (fee > most) no(`it pays RektBull's fee wallet ${Number(fee) / 1e9} SOL, more than RektBull's ${Number(bps) / 100}% fee on this trade`);
+      }
+      if (budget.price !== null && S.priorityMaxLamports) {
+        // With no limit set, Solana allows up to 1,400,000 units: counted at that.
+        const lamports = (budget.price * (budget.limit ?? 1_400_000n) + 999_999n) / 1_000_000n;
+        if (lamports > BigInt(S.priorityMaxLamports)) no(`it pays up to ${Number(lamports) / 1e9} SOL of priority fee, over the ${Number(S.priorityMaxLamports) / 1e9} SOL RektBull's pages ever ask`);
       }
     }
 
@@ -785,7 +1153,11 @@
     /** A value the page made itself: a trading key it generated ('agent'), a wallet the user typed ('wallet'). */
     function expect(kind, value) {
       if (kind === 'agent' && isAddr(value)) registered.agents.add(lower(value));
+      else if (kind === 'given' && isAddr(value)) { registered.agents.add(lower(value)); registered.given.add(lower(value)); }
       else if (kind === 'wallet' && isAddr(value)) registered.wallets.add(lower(value));
+      else if (kind === 'limits') registered.limits = value && ['meme_budget', 'dex_budget', 'solana_budget', 'gmx'].includes(value.venue) ? { ...value, at: Date.now() } : null;
+      else if (kind === 'allowance') registered.allowance = value && value.venue === 'gmx' ? { ...value, at: Date.now() } : null;
+      else if (kind === 'order') registered.order = value && ['cow', 'polymarket'].includes(value.venue) ? { ...value, at: Date.now() } : null; // null: none any more
       else throw new Error(`RBGuard.expect: unknown ${kind}`);
     }
     /** A deposit address, accepted only once it derives from the pinned xpub at `index`. */
@@ -799,7 +1171,19 @@
       registered.deposits.add(derived);
     }
 
-    return { evm, solana, solanaMessage, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
+    /**
+     * Checks typed data the page will ask the wallet to sign later, without asking it: so a page can find out before an
+     * approval the order needs that the order itself would be refused (#259 review). The order stays registered.
+     */
+    async function typed(td, c = {}) {
+      ready();
+      await eth();
+      const ctx = ctxOf({ ...c, chainId: Number(c.chainId) });
+      peeking = true;
+      try { checkTyped(ctx, td); } finally { peeking = false; }
+    }
+
+    return { evm, solana, solanaMessage, typed, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
   }
 
   async function loadEthersFromVendor() {
@@ -814,6 +1198,6 @@
     return root.ethers;
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = { createGuard, GuardRefused, b58encode, b58decode, onCurve };
+  if (typeof module === 'object' && module.exports) module.exports = { createGuard, GuardRefused, readLifi, b58encode, b58decode, onCurve };
   else root.RBGuard = createGuard({ pins: root.RB_PINS, location: root.location, loadEthers: loadEthersFromVendor });
 })(typeof self !== 'undefined' ? self : this);

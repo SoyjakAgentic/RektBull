@@ -102,10 +102,12 @@
         markets: marketsFor($('a-markets').value), thin_markets: thin, ...(thin ? { accept_risks: true } : {}),
       };
       say('a-msg', 'Preparing the key…');
+      // What you typed, for the signing guard: the terms and the approval are held to it (GD-8).
+      window.RBGuard.expect('limits', { venue: 'gmx', ...body });
       const prep = await api('POST', '/v1/gmx/auto/prepare', body);
       const g = prep.grant;
       // The key RektBull made for this approval: the signing guard accepts terms and an approval for it, and no other.
-      window.RBGuard.expect('agent', g.subaccount);
+      window.RBGuard.expect('given', g.subaccount);
       await RB.switchChain(ARBITRUM);
       sameWallet();
       say('a-msg', `First your wallet signs your terms for the key ${short(g.subaccount)} (a message, not a transaction): up to ${usd(g.max_trade_usd)} a trade, ${usd(g.max_day_usd)} in 24 hours, ${g.max_leverage}× at most, until ${day(g.valid_until)}.`);
@@ -138,9 +140,20 @@
     const btn = $('a-approve'); btn.disabled = true;
     try {
       sameWallet();
+      // Cut to 6 decimals, never rounded up: the precision the approvals are encoded in, so what's sent, what the guard
+      // holds them to and what the wallet approves are the same amount (#259 review).
+      // Cut the typed digits before they become a number: Number() and toFixed both round (0.0049999999999999999 → 0.005).
+      // Only plain decimals are taken: an exponent (4.9999999999999999e-3) would round as it's read.
+      const six = v => {
+        const typed = String(v).trim();
+        if (!/^\d*\.?\d*$/.test(typed) || !/\d/.test(typed)) throw new Error('Type each amount as a plain number, like 250 or 0.005.');
+        return Number(typed.includes('.') ? typed.slice(0, typed.indexOf('.') + 7) : typed);
+      };
       const body = {};
-      if ($('a-usdc').value !== '') body.usdc = Number($('a-usdc').value);
-      if ($('a-weth').value !== '') body.weth = Number($('a-weth').value);
+      if ($('a-usdc').value !== '') body.usdc = six($('a-usdc').value);
+      if ($('a-weth').value !== '') body.weth = six($('a-weth').value);
+      // What you typed, for the signing guard: the approvals to GMX's Router are held to it (audit GD-9).
+      window.RBGuard.expect('allowance', { venue: 'gmx', usdc: body.usdc ?? null, weth: body.weth ?? null });
       const prep = await api('POST', '/v1/gmx/auto/allowances', body);
       await RB.switchChain(prep.chain_id);
       sameWallet();

@@ -102,6 +102,9 @@
       const d = p.disclosure;
       if (!window.confirm([d.worst_case, d.checks_rule, d.contract, d.dex, d.exits, d.any_price].filter(Boolean).join('\n\n') + '\n\nPlace the budget? Your wallet signs it next.')) return say('sn-msg', 'Not placed.');
       say('sn-msg', 'Confirm it in your wallet…');
+      // The limits you typed (an empty field: the default it showed), for the signing guard (GD-8).
+      const or = (v, k) => (v === null || v === undefined ? defaults?.[k] : v);
+      window.RBGuard?.expect('limits', { venue: 'solana_budget', buy: or(body.buy_sol, 'buy_sol'), day: or(body.day_sol, 'day_sol'), buys_per_day: or(body.buys_per_day, 'buys_per_day'), total: or(body.total_sol, 'total_sol'), days: or(body.days, 'days'), ceiling: or(body.ceiling_sol, 'ceiling_sol'), max_loss_pct: body.max_loss_pct });
       await signAndSend(p.solana.transaction);
       for (let i = 0; i < 20; i++) {
         const c = await api('POST', `/v1/solana/sniper/budgets/${p.budget.id}/confirm`);

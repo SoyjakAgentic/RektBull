@@ -84,6 +84,8 @@
       if (!$('o-price-wrap').hidden) body.price = $('o-price').value;
       if (pm.proposal && pm.proposal.asset_id === body.asset_id && body.side === 'BUY') body.proposal_id = pm.proposal.id;
       const p = pm.prepared = await api('POST', '/v1/polymarket/orders', body);
+      // The order you chose, for the signing guard (GD-5): your outcome, side and amount; your price, or the one shown.
+      p.chosen = { tokenId: body.asset_id, side: body.side, usd: body.amount_usd ?? null, shares: body.size ?? null, price: body.price ?? String(p.summary.price) };
       const s = p.summary;
       $('o-plan').hidden = false;
       $('o-plan').replaceChildren(
@@ -132,6 +134,8 @@
     const creds = await credentials();
     tell('Your wallet will show the order to sign…');
     const body = JSON.parse(JSON.stringify(p.body));
+    if (!p.chosen) throw new Error('This order doesn\'t say what you chose, so it isn\'t sent.');
+    window.RBGuard?.expect('order', { venue: 'polymarket', ...p.chosen });
     body.order.signature = await signOrder(p);
     body.owner = creds.key;
     tell('Sending to Polymarket…');

@@ -55,6 +55,20 @@ launches.curves = async ({ chain }) => ({ chain, launchpad: 'x', tokens: [], sou
     await page.selectOption('#eb-quote', 'WETH');
     await page.waitForFunction(() => /WETH/.test(document.getElementById('eb-worst').textContent));
     assert.equal(await page.inputValue('#eb-ceiling'), '', 'a copy budget\'s ceiling is the user\'s own');
+    // An empty field is sent as the default the page showed (with the server's floors: a day at least a buy), so the
+    // request and the signing guard's registration carry the same numbers (#259 review).
+    const shown = { day: Number(await page.inputValue('#eb-day')), total: Number(await page.inputValue('#eb-total')), days: Number(await page.inputValue('#eb-days')) };
+    let posted = null;
+    await page.route('**/v1/evm/budgets', r => { if (r.request().method() !== 'POST') return r.fallback(); posted = r.request().postDataJSON(); return r.fulfill({ status: 400, json: { error: 'stand-in: not opened' } }); });
+    await page.evaluate(() => { window.RB.signedIn = () => true; });
+    const bigBuy = shown.day * 2;
+    await page.fill('#eb-buy', String(bigBuy));
+    for (const id of ['#eb-day', '#eb-total', '#eb-days']) await page.fill(id, '');
+    await page.fill('#eb-ceiling', '1000');
+    await page.click('#eb-place');
+    await page.locator('#eb-msg', { hasText: 'stand-in: not opened' }).waitFor();
+    assert.deepEqual([posted.buy, posted.day, posted.total, posted.days], [bigBuy, bigBuy, Math.max(shown.total, bigBuy), shown.days], 'the defaults shown, at least a buy a day');
+    await page.unroute('**/v1/evm/budgets');
     // The 100% exit rule shows its risk.
     await page.selectOption('#eb-loss', '100');
     assert.equal(await page.isVisible('#eb-any'), true);

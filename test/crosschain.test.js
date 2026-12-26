@@ -29,7 +29,7 @@ const baseToArb = () => {
 };
 const solToBase = () => ({ fromChain: 'solana', toChain: 'base', from: xc.tokenOf('solana', 'SOL'), to: xc.tokenOf('base', 'USDC'), amount: 500000000n, sender: SOL_U, recipient: U, feeBps: 50, feeWallet: FEE_WALLET });
 // LI.FI's quote as it reads with RektBull's fee set up on its portal: the integrator's share in the fee's feeSplit.
-const lifiWithFee = (ours = '500000') => { const q = fixture('lifi_base_usdc_to_arbitrum_eth_nofee'); q.estimate.feeCosts[0].feeSplit.integratorFee = ours; return q; };
+const { lifiWithFee } = require('./helpers/lifiQuote'); // the real quote, its transaction paying RektBull's fee
 const refused = (fn, re) => assert.throws(fn, err => err.isTradeBlocked && re.test(err.message), `expected a refusal matching ${re}`);
 
 test('tokens: by symbol, by address, the native coin; anything else is refused', () => {
@@ -81,11 +81,11 @@ test('Relay: refused when it pays anyone else, hides or changes the fee, or call
   refused(() => { const j = q(); j.fees.app.amountUsd = '0'; return xc.checkRelay(j, x); }, /doesn't show RektBull's fee/);
   refused(() => { const j = q(); j.fees.app.amount = '5000000'; j.fees.app.amountUsd = '5'; return xc.checkRelay(j, x); }, /not RektBull's 0.5%/);
   refused(() => { const j = q(); j.fees.app.amount = '50000'; j.fees.app.amountUsd = '0.05'; return xc.checkRelay(j, x); }, /not RektBull's 0.5%/);
-  refused(() => { const j = q(); dep(j).to = ATTACKER; return xc.checkRelay(j, x); }, /not one of Relay's contracts/);
-  refused(() => { const j = q(); appr(j).data = new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [ATTACKER, 100000000n]); return xc.checkRelay(j, x); }, /approval to .* not one of Relay's contracts/);
+  refused(() => { const j = q(); dep(j).to = ATTACKER; return xc.checkRelay(j, x); }, /not Relay's Depository/);
+  refused(() => { const j = q(); appr(j).data = new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [ATTACKER, 100000000n]); return xc.checkRelay(j, x); }, /approval to .* not Relay's Depository/);
   refused(() => { const j = q(); appr(j).data = new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', ['0x4cd00e387622c35bddb9b4c962c136462338bc31', ethers.MaxUint256]); return xc.checkRelay(j, x); }, /approve more than/);
-  refused(() => { const j = q(); appr(j).data = new ethers.Interface(['function transfer(address,uint256)']).encodeFunctionData('transfer', [ATTACKER, 1n]); return xc.checkRelay(j, x); }, /not one of Relay's contracts/);
-  refused(() => { const j = q(); dep(j).value = '1'; return xc.checkRelay(j, x); }, /sends coins with a token swap/);
+  refused(() => { const j = q(); appr(j).data = new ethers.Interface(['function transfer(address,uint256)']).encodeFunctionData('transfer', [ATTACKER, 1n]); return xc.checkRelay(j, x); }, /not Relay's Depository/);
+  refused(() => { const j = q(); dep(j).value = '1'; return xc.checkRelay(j, x); }, /deposit spends another token or amount than you asked/);
   refused(() => { const j = q(); dep(j).chainId = 1; return xc.checkRelay(j, x); }, /on chain 1, not Base/);
   refused(() => { const j = q(); dep(j).from = ATTACKER; return xc.checkRelay(j, x); }, /from another wallet/);
   refused(() => { const j = q(); j.steps[0].kind = 'signature'; return xc.checkRelay(j, x); }, /asks for a signature/);

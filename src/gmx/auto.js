@@ -962,13 +962,16 @@ function allowances(account, body = {}) {
   };
   const usdc = amount('usdc', MAX_USDC_APPROVAL);
   const weth = amount('weth', MAX_WETH_APPROVAL);
+  // 6 decimals, cut rather than rounded, so an approval is never for more than was asked (#259 review).
+  // Cut to 6 decimals from the number's own digits: toFixed would round first (0.0050009999999 → 0.005001).
+  const six = n => { const s = /e/i.test(String(n)) ? n.toFixed(20) : String(n); return s.includes('.') ? s.slice(0, s.indexOf('.') + 7) : s; };
   if (usdc === null && weth === null) no('Say how much USDC, WETH or both to approve to GMX\'s Router.', 400, 'bad_request');
   if (usdc !== null) {
-    calls.push({ to: C.ADDRESSES.usdc, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseUnits(usdc.toFixed(6), 6)]), value: '0x0',
+    calls.push({ to: C.ADDRESSES.usdc, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseUnits(six(usdc), 6)]), value: '0x0',
       label: usdc ? `Let GMX's Router move up to ${usdc} USDC from your wallet, for your automatic copies' collateral` : 'Take away GMX\'s Router\'s USDC approval' });
   }
   if (weth !== null) {
-    calls.push({ to: C.ADDRESSES.weth, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseEther(weth.toFixed(6))]), value: '0x0',
+    calls.push({ to: C.ADDRESSES.weth, data: C.ERC20.encodeFunctionData('approve', [C.ADDRESSES.router, ethers.parseUnits(six(weth), 18)]), value: '0x0',
       label: weth ? `Let GMX's Router move up to ${weth} WETH from your wallet, for topping the key's gas up` : 'Take away GMX\'s Router\'s WETH approval' });
   }
   return { chain_id: C.CHAIN_HEX, atomic: false, calls, wallet: account.wallet };
