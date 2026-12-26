@@ -62,9 +62,10 @@ function build(e = env) {
     contract(c.chainId, c.allowanceHolder, '0x AllowanceHolder', 'zeroex');
     spender(c.chainId, c.allowanceHolder, '0x AllowanceHolder');
   }
-  // Cross-chain: Relay's and LI.FI's own contracts (src/trade/crosschain.js), on every chain they run on.
+  // Cross-chain: Relay's Depository and LI.FI's Diamond, the only contracts a cross-chain quote may call (src/trade/crosschain.js), on every chain they run on.
   for (const id of everyChain) {
-    for (const a of crosschain.RELAY_EVM) { contract(id, a, 'Relay', 'relay'); spender(id, a, 'Relay'); }
+    contract(id, crosschain.RELAY_DEPOSITORY, 'Relay Depository', 'relay');
+    spender(id, crosschain.RELAY_DEPOSITORY, 'Relay Depository');
     contract(id, crosschain.LIFI_DIAMOND, 'LI.FI', 'lifi');
     spender(id, crosschain.LIFI_DIAMOND, 'LI.FI');
   }

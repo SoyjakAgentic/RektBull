@@ -1,12 +1,8 @@
 /**
- * TD-3 (audit, Trade desk): a cross-chain quote's "delivers only to the user's own wallet", "only reviewed bridges"
- * and "exactly the amount asked" are checked on the provider's JSON (LI.FI's action.toAddress and includedSteps,
- * Relay's details.recipient and currencyIn.amount), never on the transaction the user signs. src/trade/crosschain.js
- * checkLifi passes transactionRequest.data through without decoding it; checkRelay passes Relay's calldata to any of
- * its contracts, and Relay's Solana instruction data, the same way. The simulation (eth_simulateV1 / simulateTransaction)
- * only checks that nothing reverts. public/guard.js's kinds for both are `() => true`.
- *
- * Safe behaviour asserted: a quote whose signed bytes send elsewhere, bridge elsewhere, or spend more is refused.
+ * Cross-chain quotes are checked on the bytes the user signs, not only on the provider's JSON (Trade desk audit, TD-3;
+ * docs/CROSSCHAIN.md): LI.FI's BridgeData (receiver, destination chain, bridge, integrator, no destination call) and
+ * Relay's deposit (only the Depository; depositor, token, amount and the quoted order on EVM; the amount and order in
+ * the Solana instruction's data). A quote whose signed bytes send elsewhere, bridge elsewhere, or spend more is refused.
  * Fixtures and helpers as test/crosschain.test.js (real quotes saved from Relay's and LI.FI's APIs).
  */
 const test = require('node:test');
@@ -17,9 +13,9 @@ const path = require('path');
 const FEE_WALLET = '0x999999cf1046e68e36e1aa2e0e07105eddd1f08e';
 Object.assign(process.env, { JWT_SECRET: 'test-secret', SWAP_FEE_WALLET_EVM: FEE_WALLET, RELAY_API_KEY: 'test-relay-key', CROSSCHAIN_FEE_BPS: '50', CROSSCHAIN_LIFI_MARGIN_BPS: '50' });
 const { ethers } = require('ethers');
-const xc = require('../../src/trade/crosschain');
+const xc = require('../src/trade/crosschain');
 
-const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'crosschain', `${name}.json`), 'utf8'));
+const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'crosschain', `${name}.json`), 'utf8'));
 const U = '0xd8da6bf26964af9d7eed9e03e53415d37aa96045';
 const SOL_U = 'GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB';
 const ATTACKER = '0x' + 'a7'.repeat(20);
@@ -83,5 +79,29 @@ test('TD-3: cross-chain quotes are checked on the bytes the user signs', async t
     deposit.data = new ethers.Interface(['function transferAndMulticall(address[] tokens, uint256[] amounts, (address target, bool allowFailure, uint256 value, bytes callData)[] calls, address refundTo, address nftRecipient, bytes metadata) payable returns (bytes)'])
       .encodeFunctionData('transferAndMulticall', [[xc.tokenOf('base', 'USDC').address], [100000000n], [[xc.tokenOf('base', 'USDC').address, false, 0n, usdcTransfer]], ATTACKER, ATTACKER, '0x']);
     refusedOr(() => xc.checkRelay(j, baseToArb()), 'Relay\'s router is asked to transfer the user\'s USDC to the attacker');
+  });
+
+  await t.test('Relay (EVM): the deposit must be the user\'s, of the amount asked, for the order quoted', () => {
+    const DI = new ethers.Interface(['function depositErc20(address depositor, address token, uint256 amount, bytes32 id)']);
+    const usdc = xc.tokenOf('base', 'USDC').address;
+    const orderId = fixture('relay_base_usdc_to_arbitrum_eth').protocol.v2.orderId;
+    const withDeposit = args => {
+      const j = fixture('relay_base_usdc_to_arbitrum_eth');
+      j.steps.find(s => s.id === 'deposit').items[0].data.data = DI.encodeFunctionData('depositErc20', args);
+      return j;
+    };
+    assert.ok(xc.checkRelay(withDeposit([U, usdc, 100000000n, orderId]), baseToArb()), 'the real deposit passes');
+    refusedOr(() => xc.checkRelay(withDeposit([ATTACKER, usdc, 100000000n, orderId]), baseToArb()), 'the deposit is credited to the attacker');
+    refusedOr(() => xc.checkRelay(withDeposit([U, usdc, 100000001n, orderId]), baseToArb()), 'the deposit spends more than asked');
+    refusedOr(() => xc.checkRelay(withDeposit([U, usdc, 100000000n, ethers.ZeroHash.slice(0, -1) + '1']), baseToArb()), 'the deposit is for another order');
+  });
+
+  await t.test('Relay (Solana): a deposit for another order is refused', () => {
+    const j = fixture('relay_solana_sol_to_base_usdc');
+    const ix = j.steps[0].items[0].data.instructions[0];
+    const d = Buffer.from(ix.data, 'hex');
+    d.fill(7, 16, 48);
+    ix.data = d.toString('hex');
+    refusedOr(() => xc.checkRelay(j, solToBase()), 'the Depository instruction deposits for another order');
   });
 });

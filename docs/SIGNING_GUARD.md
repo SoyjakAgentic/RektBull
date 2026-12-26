@@ -81,6 +81,8 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 | Kind | Contract | Checked |
 |------|----------|---------|
 | `zeroex` | 0x AllowanceHolder | `exec` only; the target is the operator it lends to, and the Settler 0x's registry (pinned) names now, or the one before it, read through the wallet's own network (`eth_call`, each read within 10 seconds or refused), never the API; the Settler's `execute` pays the user and asks for more than nothing |
+| `relay` | Relay's Depository (its routers aren't pinned) | `depositErc20` or `depositNative` only, made for the user's wallet; no coins with a token deposit |
+| `lifi` | LI.FI's Diamond | the call's `BridgeData` (every facet's first argument): the receiver is the user's wallet, and no call at the other end |
 | `gmx` | GMX ExchangeRouter | `multicall` of `sendWnt`/`sendTokens` (only to GMX's order vault), `createOrder` (pays the user, cancels to the user, no callback, the UI fee to RektBull's pinned receiver), `cancelOrder` |
 | `gmx_subaccount` | GMX SubaccountRouter | the automatic-trading approval: one `multicall` naming one key, the one the page was given for the approval (`RBGuard.expect('agent', …)`), that adds it, sends it exactly the ETH the transaction carries and at most `GRANT_CAPS.maxFloatEth`, an order-action expiry within 30 days, a count and a top-up within the caps (`src/gmx/subaccount.js`); `removeSubaccount` always |
 | `meme_router` | RektBull Meme Router | `cancel` (the user's own order), `cancelAll`; never `fill` |
@@ -148,9 +150,10 @@ deposit address, accepted only once it derives from the pinned xpub at the index
   Settler's actions decide where the tokens go from there, and an action can pay someone else, so long as the user
   still gets that minimum. So the most at risk is what the wallet approves to the AllowanceHolder, with only the swap's
   named minimum sure to come back; never more than that.
-- **Relay's and LI.FI's calldata, and Jupiter's, pump.fun's, PumpSwap's and Relay's Solana instructions:** checked by
-  address (they're pinned), not decoded. The server decodes and simulates each quote before the page sees it
-  (docs/CROSSCHAIN.md, `src/trade/solana.js`).
+- **Relay's deposit amount and order, LI.FI's bridge, chain and amount, and Jupiter's, pump.fun's, PumpSwap's and
+  Relay's Solana instructions:** the guard reads who a Relay deposit is for and where a LI.FI bridge pays, and checks
+  Solana programs by address (they're pinned); the rest it doesn't decode. The server decodes all of it and simulates
+  each quote before the page sees it (docs/CROSSCHAIN.md, `src/trade/solana.js`).
 - **The Hyperliquid automatic grant's key.** It's made by the signing service for that grant, so its address comes
   from the API. The guard accepts it only under the automatic grant's name; a forged one could trade (never withdraw)
   the account until revoked. A later step: the signing service attests each key with a key of its own, pinned here.
