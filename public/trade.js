@@ -268,7 +268,9 @@
     const seq = ++tradeState.seq;
     const i = input();
     if (!quiet) say('trade-msg', 'Checking…');
-    const run = api('POST', '/v1/trading/preview', i).then(pv => {
+    // A background refresh says so: it isn't a sale the user asked for, so it doesn't take the capacity kept for exits
+    // (src/lib/protective.js) (#249 review).
+    const run = api('POST', '/v1/trading/preview', quiet ? { ...i, refresh: true } : i).then(pv => {
       if (seq !== tradeState.seq) return null;
       tradeState.preview = pv;
       showPlan(pv);
@@ -397,6 +399,9 @@
       const landed = tradeState.preview;
       pv = landed && landed !== shown && matches(landed, i) && fresh(landed) ? landed : await previewNow();
       if (pv) say('trade-msg', 'Checked again on the current price. Click again to trade.');
+      // A sale goes ahead when its check can't run (it's how you get out), but only the sale as it was when this click
+      // began: one changed while the click waited needs another click, whether or not its new check ran (#249 review).
+      if (!pv && isSell() && tradeState.edits !== editsAt) return say('trade-msg', 'You changed this sale while it was being checked, and the new check couldn\'t run. Click again to sell as it is now.', 'warn');
       if (pv || !isSell()) return;
     }
     // Checked and set with no wait in between, so two clicks (the button, a preset) can't both send.

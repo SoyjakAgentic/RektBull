@@ -267,6 +267,42 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
     console.log('✔ a trade edited while the click waits: shown again, and needs another click');
 
+    // A sale edited while the click waits, whose new check then fails, isn't sent either: a sale goes ahead without its
+    // check only as it was when the click began (#249 review, third pass). The page's background refresh says it's one.
+    let sale = 0, refreshBody = null;
+    await page.route('**/v1/trading/preview', async route => {
+      const n = sale++;
+      if (n >= 2) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
+      // The test wallet holds none of the token, so the sale's preview stands in: the buy's, as a sale.
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
+      if (n === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      if (n === 1) { refreshBody = route.request().postDataJSON(); await new Promise(r => setTimeout(r, 1500)); }
+      await route.fulfill({ response: res, json: body });
+    });
+    page.on('request', onTrade);
+    const saleRead = page.waitForResponse(r => isPreview(r.request()));
+    await page.selectOption('#side', 'sell');
+    assert.equal((await saleRead).status(), 200);
+    await page.waitForFunction(() => !document.getElementById('go').disabled);
+    await page.mouse.move(12, 12);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // the quiet refresh on its way
+    await page.click('#go');
+    await page.fill('#fraction', '10'); // edited while the click waits
+    await page.locator('#trade-msg', { hasText: 'You changed this sale while it was being checked' }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the edited sale isn\'t sent without a check');
+    assert.equal(refreshBody?.refresh, true, 'the background refresh is marked, so it doesn\'t take the capacity kept for exits');
+    await page.unroute('**/v1/trading/preview');
+    page.off('request', onTrade);
+    await page.fill('#fraction', '100');
+    await page.selectOption('#side', 'buy');
+    await page.locator('#ack').waitFor(); // the stand-in token check's high risk, confirmed again after the side switch
+    await confirmRisks();
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    console.log('✔ a sale edited while the click waits, its new check failing: not sent, and needs another click');
+
     // BNB Chain: its own base assets; a wallet that doesn't have the chain is asked to add it.
     await page.selectOption('#chain', 'bsc');
     assert.deepEqual(await page.$$eval('#base option', o => o.map(x => x.textContent)), ['USDT', 'USDC', 'BNB', 'WBNB']);
