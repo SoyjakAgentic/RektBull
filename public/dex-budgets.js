@@ -84,21 +84,30 @@
     return RB.sendCalls({ chain_id: calls.chain_id, atomic: false, calls: calls.calls }, m => msg(m));
   }
 
+  /** An empty field: the default this page showed, with the server's own floors (a day at least a buy, the total at least
+   * a day). Sent as typed, so the server prepares exactly these and the signing guard checks exactly these (#259 review). */
+  function resolved(body, keys) {
+    const out = { ...body };
+    for (const k of keys) if (out[k] === null || out[k] === undefined) out[k] = d?.[k] ?? null;
+    if (body.day == null && out.day != null && out.buy != null) out.day = Math.max(out.day, out.buy);
+    if (body.total == null && out.total != null && out.day != null) out.total = Math.max(out.total, out.day);
+    return out;
+  }
+
   async function place() {
     if (!RB.signedIn()) return msg('Connect and sign in with your wallet first (top right): the budget is opened from your wallet.', 'bad');
-    const body = {
+    const body = resolved({
       chain: $('db-chain').value, quote_symbol: $('db-quote').value, buy: val('db-buy'), day: val('db-day'), buys_per_day: val('db-buys'), total: val('db-total'), days: val('db-days'),
       ceiling: val('db-ceiling'), max_slip_pct: val('db-slip'), min_pool: val('db-pool'), max_impact_pct: val('db-impact'),
       max_loss_pct: Number($('db-loss').value), take_profit_x: val('db-tp'), max_hold_hours: val('db-hold') || 'off',
-    };
+    }, ['buy', 'day', 'buys_per_day', 'total', 'days', 'ceiling', 'min_pool', 'max_impact_pct']);
     try {
       msg('Preparing your budget and checking it with the contract…');
       const p = await api('POST', '/v1/dex/budgets', body);
       const x = p.disclosure;
       if (!window.confirm([x.worst_case, x.dex, x.checks_rule, x.contract, x.zero_ex, x.exits, x.any_price, p.costs.fee].filter(Boolean).join('\n\n') + '\n\nOpen the budget? Your wallet sends it next.')) return msg('Not opened.');
-      // The limits you typed (an empty field: the default it showed), for the signing guard (GD-8).
-      const or = (v, k) => (v === null || v === undefined ? d?.[k] : v);
-      window.RBGuard?.expect('limits', { venue: 'dex_budget', quote: body.quote_symbol, buy: or(body.buy, 'buy'), day: or(body.day, 'day'), buys_per_day: or(body.buys_per_day, 'buys_per_day'), total: or(body.total, 'total'), days: or(body.days, 'days'), ceiling: or(body.ceiling, 'ceiling'), max_loss_pct: body.max_loss_pct, min_pool: or(body.min_pool, 'min_pool'), max_impact_pct: or(body.max_impact_pct, 'max_impact_pct') });
+      // The limits as sent (an empty field: the default it showed), for the signing guard (GD-8).
+      window.RBGuard?.expect('limits', { venue: 'dex_budget', quote: body.quote_symbol, buy: body.buy, day: body.day, buys_per_day: body.buys_per_day, total: body.total, days: body.days, ceiling: body.ceiling, max_loss_pct: body.max_loss_pct, min_pool: body.min_pool, max_impact_pct: body.max_impact_pct });
       const hashes = await send(p.calls);
       const hash = hashes[hashes.length - 1];
       for (let i = 0; i < 20; i++) {

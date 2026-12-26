@@ -362,6 +362,12 @@ test('CoW orders: only the order the page registered (coin, base, amounts, appDa
   await signAs(td());
   await signAs(td({ receiver: ethers.ZeroAddress }));
   await refused(sign(g, td()), /didn't say which order/); // registered once, signed once
+  // Checked before its approval (RBGuard.typed): a refusal shows before the approval goes out, and the order stays for
+  // its own signature (#259 review).
+  g.expect('order', want);
+  await assert.rejects(g.typed(td({ buyAmount: '4999' }), { address: USER, chainId: 8453 }), /accepts less back/);
+  await g.typed(td(), { address: USER, chainId: 8453 });
+  await sign(g, td());
   await refused(signAs(td({ receiver: EVIL })), /CoW order pays/);
   await refused(signAs(td({}, { verifyingContract: EVIL })), /settlement/);
   await refused(signAs(td({ buyToken: EVIL })), /other tokens/);

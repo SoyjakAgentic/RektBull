@@ -276,10 +276,13 @@
     const registered = { agents: new Set(), given: new Set(), wallets: new Set(), deposits: new Set(), order: null, limits: null, allowance: null };
     // The order the user chose (audit GD-5), from the page's own inputs and the plan it showed: one CoW or Polymarket
     // order is signed against it, then it's gone. A page that registered none gets no order signed.
+    // One at a time: a later order replaces an earlier one, so an order you changed your mind about can't be signed.
+    // RBGuard.typed checks an order before an approval it needs, and leaves it for its own signature (#259 review).
     const ORDER_MS = 10 * 60 * 1000;
+    let peeking = false;
     const takeOrder = venue => {
       const o = registered.order;
-      registered.order = null;
+      if (!peeking) registered.order = null;
       if (!o || o.venue !== venue || Date.now() - o.at > ORDER_MS) no('the page didn\'t say which order you chose, so it can\'t tell this one is yours');
       return o;
     };
@@ -1168,7 +1171,19 @@
       registered.deposits.add(derived);
     }
 
-    return { evm, solana, solanaMessage, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
+    /**
+     * Checks typed data the page will ask the wallet to sign later, without asking it: so a page can find out before an
+     * approval the order needs that the order itself would be refused (#259 review). The order stays registered.
+     */
+    async function typed(td, c = {}) {
+      ready();
+      await eth();
+      const ctx = ctxOf({ ...c, chainId: Number(c.chainId) });
+      peeking = true;
+      try { checkTyped(ctx, td); } finally { peeking = false; }
+    }
+
+    return { evm, solana, solanaMessage, typed, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
   }
 
   async function loadEthersFromVendor() {

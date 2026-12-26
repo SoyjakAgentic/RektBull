@@ -140,9 +140,12 @@
     const btn = $('a-approve'); btn.disabled = true;
     try {
       sameWallet();
+      // Cut to 6 decimals, never rounded up: the precision the approvals are encoded in, so what's sent, what the guard
+      // holds them to and what the wallet approves are the same amount (#259 review).
+      const six = v => { const n = Number(v); if (!Number.isFinite(n)) return n; const s = n.toFixed(12); return Number(s.slice(0, s.indexOf('.') + 7)); };
       const body = {};
-      if ($('a-usdc').value !== '') body.usdc = Number($('a-usdc').value);
-      if ($('a-weth').value !== '') body.weth = Number($('a-weth').value);
+      if ($('a-usdc').value !== '') body.usdc = six($('a-usdc').value);
+      if ($('a-weth').value !== '') body.weth = six($('a-weth').value);
       // What you typed, for the signing guard: the approvals to GMX's Router are held to it (audit GD-9).
       window.RBGuard.expect('allowance', { venue: 'gmx', usdc: body.usdc ?? null, weth: body.weth ?? null });
       const prep = await api('POST', '/v1/gmx/auto/allowances', body);

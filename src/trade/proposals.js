@@ -238,9 +238,12 @@ async function approve(account, id, input = {}) {
     if (err.isTradeBlocked && !err.needsAcknowledgement) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
     // What they confirmed in this attempt is kept, so the retry names only the risk the refusal shows now; the risks found
     // in this attempt are not added: they're asked.
+    // Added to the row as it is now (not as this attempt read it), so two attempts at once can't erase each other's (#259).
     if (err.needsAcknowledgement && more?.length) {
-      const kept = [...new Set([...(row.plan?.acknowledged_risks || []), ...more])];
-      await db.query(`UPDATE trade_proposals SET plan = plan || jsonb_build_object('acknowledged_risks', $2::jsonb) WHERE id = $1 AND status = 'proposed'`, [id, JSON.stringify(kept)]);
+      await db.query(
+        `UPDATE trade_proposals SET plan = plan || jsonb_build_object('acknowledged_risks',
+           (SELECT COALESCE(jsonb_agg(v ORDER BY at), '[]'::jsonb) FROM (SELECT v, min(n) AS at FROM jsonb_array_elements_text(COALESCE(plan->'acknowledged_risks', '[]'::jsonb) || $2::jsonb) WITH ORDINALITY AS e(v, n) GROUP BY v) AS kept))
+         WHERE id = $1 AND status = 'proposed'`, [id, JSON.stringify(more)]);
     }
     throw err;
   }
