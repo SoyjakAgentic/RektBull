@@ -178,6 +178,9 @@
       // An edit too: a click still waiting on a check sends only the trade as it was when it began, so it mustn't send the
       // earlier amount or fraction now (#249 review); this preset's own click trades what it set.
       tradeState.edits++;
+      // And a check still on its way is of the earlier amount or fraction: it isn't shown, so the page never shows one
+      // trade while the form says another, and this click checks what it set (#249 review).
+      tradeState.seq++;
       labelGo();
       go();
     } }, sell ? `Sell ${v}%` : `Buy $${v}`)));

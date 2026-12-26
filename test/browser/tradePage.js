@@ -322,6 +322,27 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.waitForTimeout(4000);
     const fractions = trades.slice(before).map(r => r.postDataJSON()?.sell_fraction);
     assert.ok(!fractions.includes(1), `the waiting 100% sale isn't sent after "Sell 50%" (sent: ${JSON.stringify(fractions)})`);
+    // And a check of the earlier fraction, landing after a preset, isn't shown as this sale's: "Sell 100%" while a 50%
+    // sale is being checked checks the 100% sale itself, rather than showing the 50% check for a click to trade on.
+    await page.unroute('**/v1/trading/preview');
+    const checkedFractions = [];
+    await page.route('**/v1/trading/preview', async route => {
+      checkedFractions.push(route.request().postDataJSON()?.sell_fraction);
+      await new Promise(r => setTimeout(r, 1500));
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
+      await route.fulfill({ response: res, json: body });
+    });
+    const halfCheck = page.waitForRequest(r => isPreview(r) && r.postDataJSON()?.sell_fraction === 0.5, { timeout: 5000 });
+    await page.fill('#fraction', '50');
+    await halfCheck; // the 50% sale's check, on its way
+    const before100 = trades.length;
+    const wholeCheck = page.waitForRequest(r => isPreview(r) && r.postDataJSON()?.sell_fraction === 1, { timeout: 6000 }).catch(() => null);
+    await page.locator('#presets button', { hasText: 'Sell 100%' }).click();
+    assert.ok(await wholeCheck, `"Sell 100%" checks the 100% sale, not the 50% check landing meanwhile (checked: ${JSON.stringify(checkedFractions)})`);
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    assert.equal(trades.length, before100, 'nothing is sent before the 100% sale is shown');
     await page.unroute('**/v1/trading/preview');
     page.off('request', onTrade);
     await page.fill('#fraction', '100');
