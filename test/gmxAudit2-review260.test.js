@@ -327,7 +327,8 @@ test('#260 review k: a stop-loss the signing service keeps refusing doesn\'t hol
   const acct = await T.freshDb();
   const { close, stop } = await closing(acct, 'af');
   await T.ready();
-  signer.refuse = req => (req.kind === 'stop' ? 'A stop-loss refused for this test.' : null);
+  let refusedStops = 0;
+  signer.refuse = req => (req.kind === 'stop' ? (refusedStops++, 'A stop-loss refused for this test.') : null);
   try {
     await auto.tick();
     await auto.tick();
@@ -337,12 +338,16 @@ test('#260 review k: a stop-loss the signing service keeps refusing doesn\'t hol
     const c = await T.intent(close.id);
     assert.ok(['sent', 'done'].includes(c.status), `the close isn't held behind the refused stop-loss (${c.status}, ${c.error})`);
     // A stop-loss whose earlier request went unanswered keeps its claim when it's refused next: that request may still
-    // be signing.
+    // be signing. (The close above is set aside as never sent, so the stop-loss isn't waiting on it but reaches the
+    // signing service and is refused there.)
+    await db.query(`UPDATE gmx_auto_intents SET status = 'failed', charged = NULL, finished_at = now() WHERE id = $1`, [close.id]);
     await db.query(`UPDATE gmx_auto_intents SET nonce = 3, tried_at = now() - interval '10 minutes' WHERE id = $1`, [stop.id]);
     await T.ready();
+    const before = refusedStops;
     await auto.tick();
+    assert.ok(refusedStops > before, 'the stop-loss reached the signing service and was refused');
     const s2 = await T.intent(stop.id);
-    assert.equal(s2.status, 'queued');
+    assert.equal(s2.status, 'queued', `waits (${s2.error})`);
     assert.notEqual(s2.nonce, null, 'claimed before with no answer: the claim is kept');
   } finally { signer.refuse = null; }
 });
