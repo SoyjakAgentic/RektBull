@@ -21,6 +21,13 @@ const stream = require('../src/gmx/copyStream');
 const realReadNow = copy.readNow;
 const C = require('../src/gmx/constants');
 
+// Each run starts without what an earlier run against the same database left in the cache: the stream's state (fresh
+// for two minutes, which health() reads first) and its daily log counts. A database not migrated yet has no cache.
+test.before(async () => {
+  if (!DB) return;
+  await require('../src/config/db').query(`DELETE FROM cache WHERE key LIKE 'gmx:copy:stream:%'`).catch(err => { if (err.code !== '42P01') throw err; });
+});
+
 const tick = () => new Promise(r => setImmediate(r));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const L1 = '0x' + '11'.repeat(20);
