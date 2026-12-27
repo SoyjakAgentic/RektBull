@@ -1,0 +1,224 @@
+/**
+ * The second audit of Aster automatic and copy trading (AS2-1 to AS2-4), against Postgres (TEST_DATABASE_URL) and the
+ * stand-in Aster of test/helpers/asterStandIn.js. Each test failed before its fix:
+ *   - AS2-1: a filled open whose stop-loss couldn't be placed (no answer, refused, or the open's own answer lost) has it
+ *     placed by the next passes (restoreExits), read back by client order id first so none is sent twice; handed back
+ *     to the user, and told, when it can't be (the grant ended, the position reduced since, 30 minutes);
+ *   - AS2-2: a copy's close whose stop-loss couldn't be cancelled has the cancel sent again by the next passes;
+ *   - AS2-3: a position can be closed in a market new terms no longer cover;
+ *   - AS2-4: a stop-loss the position's liquidation would come first is brought in to just inside it (src/lib/liqStop.js),
+ *     on Aster and on Hyperliquid.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const DB = process.env.TEST_DATABASE_URL;
+const { WRAP_KEY } = require('./helpers/fakeKms');
+const { BUILDER, IPS, setup, limitOrders, stops } = require('./helpers/asterStandIn');
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  ASTER_ENABLED: 'true', ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_IP_WHITELIST: IPS, KMS_AGENT_WRAP_KEY: WRAP_KEY,
+  ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001', HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
+});
+const auto = require('../src/aster/auto');
+const liqStop = require('../src/lib/liqStop');
+
+const skip = !DB && 'set TEST_DATABASE_URL to run';
+const LIMITS = { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null };
+const row = async (s, id) => (await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [id])).rows[0];
+const due = (s, id) => s.db.query(`UPDATE aster_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [id]);
+const heldStops = s => Object.values(s.orders).filter(o => o.type === 'STOP_MARKET');
+const cancels = s => s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
+
+test.after(() => DB && require('../src/config/db').getPool().end());
+
+test('AS2-4: a stop-loss past the liquidation price is brought in to just inside it; one inside is left as asked', () => {
+  // Long from 100, liquidated at 90: a stop at 85 never fires; at most 90% of the way to it, so 91.
+  assert.equal(liqStop.stopInside(85, { entry: 100, liq: 90, long: true }), 91);
+  assert.equal(liqStop.stopInside(91.5, { entry: 100, liq: 90, long: true }), null);
+  // Short from 100, liquidated at 110: a stop at 112 is brought in to 109.
+  assert.equal(liqStop.stopInside(112, { entry: 100, liq: 110, long: false }), 109);
+  assert.equal(liqStop.stopInside(105, { entry: 100, liq: 110, long: false }), null);
+  // No liquidation price to compare with (unread, none, or not on the stop's side): left as asked.
+  for (const liq of [null, 0, 120]) assert.equal(liqStop.stopInside(85, { entry: 100, liq, long: true }), null);
+});
+
+test('AS2-4: Hyperliquid brings a stop-loss in to just inside the position\'s liquidation price', () => {
+  const hlAuto = require('../src/hyperliquid/auto');
+  const intent = { id: '00000000-0000-4000-8000-000000000001', side: 'long', stop_loss_pct: 15, take_profit_pct: null };
+  const m = { asset: 1, sz_decimals: 2 };
+  const notes = [];
+  const [sl] = hlAuto._exitOrders(intent, m, 3000, '0.1', ['sl'], { liq: 2800, notes });
+  assert.equal(sl.t.trigger.triggerPx, '2820', 'not 2550, past the liquidation at 2800');
+  assert.match(notes[0], /placed at 2820, not 2550: at 2550 the position's liquidation \(at 2800\) would come first/);
+  const [asked] = hlAuto._exitOrders(intent, m, 3000, '0.1', ['sl'], { liq: 2000 });
+  assert.equal(asked.t.trigger.triggerPx, '2550', 'inside the liquidation price: as asked');
+});
+
+test('AS2-4: Aster brings a stop-loss in to just inside the position\'s liquidation price', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.liq = { ETHUSDT: 2800 }; // a long filled at 3015 (the limit), liquidated at 2800
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 5, stop_loss_pct: 15 });
+  await auto.tick();
+  const [stop] = stops(s);
+  assert.equal(stop.p.stopPrice, '2821.5', 'not 2562.7, past the liquidation at 2800');
+  const r = await row(s, i.id);
+  assert.equal(r.status, 'done'); assert.match(r.error, /stop-loss was placed at 2821\.5, not 2562\.7: at 2562\.7 the position's liquidation \(at 2800\) would come first/);
+  // A stop the liquidation doesn't come before is placed as asked.
+  s.liq = { BTCUSDT: 50000 };
+  await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 5, stop_loss_pct: 10 });
+  await auto.tick();
+  assert.equal(stops(s).at(-1).p.stopPrice, '58792.5');
+});
+
+test('AS2-1: a stop-loss Aster didn\'t answer for is placed by the next pass, never sent twice', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true; // not taken, no answer
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  let r = await row(s, i.id);
+  assert.equal(r.status, 'done'); assert.ok(r.exits_missing_since, 'marked for the next passes');
+  assert.match(r.error, /isn't placed yet: RektBull is placing it/);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'STOP_MARKET').length, 0, 'Aster holds none');
+  // Not before its retry time; then placed.
+  s.exitDown = false;
+  await auto.restoreExits();
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'STOP_MARKET').length, 0, 'not tried again at once');
+  await due(s, i.id);
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  const held = Object.values(s.orders).filter(o => o.type === 'STOP_MARKET');
+  assert.equal(held.length, 1); assert.equal(held[0].stopPrice, '2864.2');
+  assert.deepEqual([stops(s).at(-1).p.reduceOnly, stops(s).at(-1).p.workingType, stops(s).at(-1).p.side], ['true', 'MARK_PRICE', 'SELL'], 'reduce-only, as at the open');
+  assert.equal(r.exits_missing_since, null); assert.match(r.error, /stop-loss was placed after a delay/);
+  assert.ok(r.result.some(x => x.exit === 'STOP_MARKET' && x.orderId), 'recorded with the open, so a copy\'s close cancels it');
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(stops(s).length, 2, 'once placed, never sent again (the first try got no answer)');
+});
+
+test('AS2-1: a stop-loss Aster took though its answer was lost is read back, not sent again', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.lostExit = true; // taken, its answer lost
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  assert.ok((await row(s, i.id)).exits_missing_since);
+  await due(s, i.id);
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(stops(s).length, 1, 'read back by its client order id, not sent twice');
+  assert.equal(r.exits_missing_since, null);
+  assert.ok(r.result.some(x => x.exit === 'STOP_MARKET' && x.orderId && x.read_back));
+});
+
+test('AS2-1: a stop-loss whose open\'s answer was lost is placed once the open is read back', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.answer = 'lost';
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'short', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [i.id]);
+  s.answer = 'result';
+  await auto.reconcile();
+  assert.ok((await row(s, i.id)).exits_missing_since);
+  await due(s, i.id);
+  await auto.restoreExits();
+  const placed = Object.values(s.orders).filter(o => o.type !== 'LIMIT').map(o => [o.type, o.side, o.stopPrice]);
+  assert.deepEqual(placed.sort(), [['STOP_MARKET', 'BUY', '3134.2'], ['TAKE_PROFIT_MARKET', 'BUY', '2686.5']], 'both, from the fill price (2985)');
+  assert.match((await row(s, i.id)).error, /stop-loss and take-profit were placed after a delay/);
+});
+
+test('AS2-1: missing exits are handed back to the user when they can\'t be placed', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const open = async () => {
+    s.exitDown = true;
+    const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 50, leverage: 3, stop_loss_pct: 5 });
+    await auto.tick();
+    s.exitDown = false;
+    await due(s, i.id);
+    return i;
+  };
+  // Aster refuses it: the user is told why.
+  let i = await open();
+  s.refuseExit = -2021;
+  await auto.restoreExits();
+  let r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null); assert.match(r.error, /stop-loss couldn't be placed: Aster: Order would immediately trigger\. Set it on the Aster page/);
+  // The position was reduced since it opened: its exits would no longer match it.
+  delete s.positions.ETHUSDT;
+  i = await open();
+  s.trades = [{ symbol: 'ETHUSDT', side: 'SELL', qty: '0.01', orderId: 999, time: Date.now(), id: 1 }];
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  assert.match(r.error, /reduced or closed since it opened/); assert.equal(heldStops(s).length, 0, 'none placed');
+  s.trades = [];
+  // Tried for 30 minutes.
+  i = await open();
+  await s.db.query(`UPDATE aster_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [i.id]);
+  await auto.restoreExits();
+  assert.match((await row(s, i.id)).error, /RektBull tried for 30 minutes\. Set it on the Aster page/);
+  // The user stopped automatic trading first.
+  i = await open();
+  await auto.revoke(s.acct);
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  assert.match(r.error, /automatic trading ended for this account first/); assert.equal(r.exits_missing_since, null);
+  assert.equal(heldStops(s).length, 0, 'nothing placed for any of them');
+});
+
+test('AS2-1: missing exits wait for a copy\'s close under way, and none is placed once it closed the copy', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.ok((await row(s, i.id)).exits_missing_since, 'waits while the close is queued');
+  await auto.execute(c);
+  assert.equal((await row(s, c.id)).status, 'done');
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null); assert.match(r.error, /copy closed before its stop-loss was placed: none is needed now/);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'STOP_MARKET').length, 0);
+});
+
+test('AS2-2: a copy\'s stop-loss that couldn\'t be cancelled when it closed is cancelled by the next pass', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = Object.values(s.orders).filter(o => o.type === 'STOP_MARKET');
+  s.cancelDown = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'done'); assert.ok(r.exits_missing_since);
+  assert.match(r.error, /couldn't be cancelled: cancel it on the Aster page.*RektBull keeps trying for 30 minutes/);
+  assert.equal(stop.status, 'NEW', 'still resting');
+  // While RektBull has paused automatic trading, nothing is signed: it waits.
+  s.cancelDown = false;
+  const emergency = require('../src/admin/stops');
+  await emergency.set('auto_trading', true, { wallet: '0xtest', reason: 'test' });
+  await due(s, c.id);
+  await auto.restoreExits();
+  assert.equal(stop.status, 'NEW'); assert.ok((await row(s, c.id)).exits_missing_since);
+  await emergency.set('auto_trading', false, { wallet: '0xtest', reason: 'test' });
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.equal(stop.status, 'CANCELED', 'cancelled by the next pass'); assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /cancelled after a delay/);
+  assert.ok(cancels(s).length >= 2);
+});
+
+test('AS2-3: a position is closed in a market the grant\'s terms no longer cover; opens there are still refused', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  // New terms narrow the markets to ETHUSDT (as setTerms leaves the grant).
+  await s.db.query(`UPDATE aster_auto_grants SET markets = ARRAY['ETHUSDT'] WHERE id = $1`, [s.grant.id]);
+  await assert.rejects(auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3 }), err => err.code === 'market_not_allowed');
+  const c = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  assert.equal((await row(s, c.id)).status, 'done');
+  assert.equal(limitOrders(s).at(-1).p.reduceOnly, 'true'); assert.equal(s.positions.BTCUSDT, undefined, 'closed');
+});

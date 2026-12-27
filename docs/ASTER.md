@@ -128,7 +128,8 @@ orders for them, within the terms their wallet signed. The key is free.
   own wallet signed them, just now, for a key it holds. The terms go to the signing service **before** the approval goes
   to Aster: if it can't take them, nothing is sent to Aster and the grant already on stays as it was, so a key is never
   approved without terms in place. New terms (`POST /v1/aster/auto/terms`) are signed again by the
-  wallet; nothing new is opened until the signing service has them. The signing service signs and **sends** every
+  wallet; nothing new is opened until the signing service has them. Terms that narrow the markets narrow only what's
+  opened: a position opened before can still be closed there, a copy's close included (a close needs no terms). The signing service signs and **sends** every
   request with the key itself (Aster accepts it only from RektBull's outbound address), so the trade service never sees
   the key or holds a signed request.
 - **What the signing service signs**, on its own reads, never on the trade service's word: nothing until Aster lists
@@ -188,7 +189,10 @@ orders for them, within the terms their wallet signed. The key is free.
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only, triggered by the mark price, and only on the side where they don't fire at
-  once. Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
+  once. A stop-loss the position's liquidation would come before (on isolated margin it's liquidated before its loss
+  reaches the whole margin, so a stop near 100 / leverage percent may never fire) is brought in to 90% of the way from
+  the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), and the user is told;
+  with that price unread, it's placed as asked. Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
   `key_signatures` first.
 - **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
   markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
@@ -216,7 +220,8 @@ orders for them, within the terms their wallet signed. The key is free.
   Perps copy trading) stops queued opens too; closes are never paused.
 - **A lost answer is "unknown", not "failed".** If Aster gives no clear answer after the order was sent (a timeout, or
   a 5xx), the order is `unknown` and counts at its full amount. Two minutes later it's read back by its client id: it
-  becomes `done` with what filled (the user is told to set its stop-loss on the Aster page, since that wasn't placed),
+  becomes `done` with what filled (its stop-loss and take-profit, placed only once an open's answer comes, are then
+  placed by the next passes: below),
   or `failed` once Aster still has no such order 15 minutes on. An answer with Aster's own error code sent nothing, so
   it stays `failed`. An order Aster answered but RektBull couldn't record (its database write failed) is `unknown` too,
   read back the same way, keeping its stop-loss and take-profit. A copy's close and the close of its rest are recorded in
@@ -240,7 +245,26 @@ orders for them, within the terms their wallet signed. The key is free.
   size, they could close part of the user's own position. A close whose answer was lost does the same once it's read
   back as filled (an exit whose state Aster can't give then is taken as still resting and cancelled; nothing is signed
   once the user has stopped automatic trading or while RektBull has paused it); one that can't be cancelled, or isn't
-  for those reasons, is written on the close for the user, to cancel on the Aster page.
+  for those reasons, is written on the close for the user, to cancel on the Aster page, and the close is marked
+  (`exits_missing_since`): each pass from a minute later sends the cancel again (one already gone is harmless), waiting
+  while RektBull has paused automatic trading, for up to 30 minutes, and tells the user once it's done. Once the user
+  has stopped automatic trading it isn't sent again.
+- **An open's stop-loss and take-profit are placed even when they weren't at first.** When an open fills but one of
+  them isn't placed (Aster or the signing service didn't answer or refused, or the open's own answer was lost and read
+  back later), the open is marked (`exits_missing_since`) and the user is told RektBull is placing it. From a minute
+  later, each trade-service pass (`restoreExits`, up to 10 at a time) first reads each from Aster by every client order
+  id it was sent under: one Aster holds (resting or filled) is recorded, never sent twice; one it cancelled, expired or
+  rejected isn't sent again (the user is told). The rest are placed under a new client order id (the signing service
+  signs each id once: a retry's carries its attempt's number, `sl1` and on, up to 9 retries), at what the open filled
+  less what a copy's closes took (never more than the position now), from its fill price, with the stop-loss checked
+  against the liquidation price as above. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
+  placed, and the user is told why and to set it on the Aster page, when the position is gone or on the other side
+  (none is needed), something in that market was sold back (bought back, for a short) since the open other than a
+  copy's own closes and exits (the position held now may not be the one opened), the price has already passed the
+  trigger (it would fire at once), the grant has ended, Aster or the signing service refuses it, or 30 minutes have
+  passed; before it stops, each is looked for once more by its client order ids (a read), so the user is told when
+  Aster holds one, or when its state couldn't be read. A copy's wait while its close is queued, being sent or read back
+  (the close cancels what's resting), and none is placed once its closes took all of it.
 - **The fees.** Orders the user queues carry their own rate (0.025%). Trades RektBull decides (copy trading) carry
   `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit (a
   take-profit included), nothing at a loss; the user approves up to 0.10% once (`ApproveBuilder`, or `UpdateBuilder` to
@@ -301,6 +325,12 @@ shredded either way).
   the close waiting in the queue while it can't be), a close that fills only part of the copy queues the rest and keeps
   the copy's stop-loss, and the stop-loss is cancelled once the copy is fully closed (but not by a read-back once the
   user stopped automatic trading or while RektBull has paused it).
+- `test/asterAudit2.test.js` (the second audit's findings, AS2-1 to AS2-4, each failing before its fix): a stop-loss
+  that wasn't placed (no answer, its answer lost, or the open's) is placed by the next pass, read back first and never
+  sent twice, and handed back to the user when it can't be (refused, the position reduced since, 30 minutes, the grant
+  ended), or not needed once a copy's close took it all; a copy's stop-loss that couldn't be cancelled is cancelled by
+  the next pass (not while RektBull has paused automatic trading); a position is closed in a market new terms no
+  longer cover; a stop-loss past the liquidation price is brought in, on Aster and on Hyperliquid.
 
 ## Not yet
 

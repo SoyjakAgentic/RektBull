@@ -39,6 +39,7 @@
  * nonces never collide.
  */
 const crypto = require('crypto');
+const liqStop = require('../lib/liqStop');
 const db = require('../config/db');
 const { fixed } = require('../lib/sqlText'); // a piece of SQL the code picks, only from a fixed list
 const env = require('../config/env');
@@ -796,10 +797,18 @@ const triggerAt = (ref, pct, up, szDecimals) => H.formatPrice(ref * (1 + (up ? 1
  * An open's stop-loss and take-profit (those of `kinds` it asked for): reduce-only market triggers, so they can only close
  * what was opened, at its fill price (avgPx) and size (sz, formatted), each with its own client id (exitCloid).
  */
-function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent)) {
+function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent), { liq = null, notes = [] } = {}) {
   const isBuy = intent.side === 'long';
   return kinds.map(kind => {
-    const t = triggerAt(avgPx, Number(kind === 'sl' ? intent.stop_loss_pct : intent.take_profit_pct), kind === 'sl' ? !isBuy : isBuy, m.sz_decimals);
+    let t = triggerAt(avgPx, Number(kind === 'sl' ? intent.stop_loss_pct : intent.take_profit_pct), kind === 'sl' ? !isBuy : isBuy, m.sz_decimals);
+    // A stop-loss the position's liquidation (at liq, as Hyperliquid shows it) would always come before is brought in to
+    // just inside it (AS2-4); `notes` gets what the user is told.
+    const inside = kind === 'sl' ? liqStop.stopInside(t, { entry: avgPx, liq, long: isBuy }) : null;
+    if (inside !== null) {
+      const asked = t;
+      t = H.formatPrice(inside, m.sz_decimals);
+      notes.push(liqStop.broughtIn(asked, t, liq));
+    }
     return H.orderWire({ asset: m.asset, isBuy: !isBuy, px: H.slippagePrice(Number(t), !isBuy, 0.1, m.sz_decimals), sz, reduceOnly: true, trigger: { triggerPx: t, isMarket: true, tpsl: kind }, cloid: exitCloid(intent, kind) });
   });
 }
@@ -974,7 +983,8 @@ async function restoreExitsOf(r) {
   if (!(mark > 0)) return null;
   // At the size opened, never more than the position now (reduce-only either way), at the open's fill price.
   const sz = H.formatSize(Math.min(Number(entry.size) - closedSz, pos.size), m.sz_decimals);
-  const orders = exitOrders(r, m, Number(entry.avg_px), sz, missing);
+  const liqNotes = [];
+  const orders = exitOrders(r, m, Number(entry.avg_px), sz, missing, { liq: pos.liquidation_px, notes: liqNotes });
   // One whose trigger the price has already passed would fire at once: not placed, and the user told.
   const passed = orders.filter(o => {
     const trig = Number(o.t.trigger.triggerPx);
@@ -996,6 +1006,7 @@ async function restoreExitsOf(r) {
   const notes = [];
   const placed = results.filter(x => x.oid).map(x => x.tpsl);
   if (placed.length) notes.push(`Its ${names(placed)} ${placed.length > 1 ? 'were' : 'was'} placed after a delay.`);
+  if (placed.includes('sl')) notes.push(...liqNotes);
   const refused = results.filter(x => x.error);
   if (refused.length) {
     const kinds = [...new Set(refused.flatMap(x => x.not_placed || [x.tpsl]).filter(Boolean))];
@@ -1213,7 +1224,11 @@ async function execute(row) {
         // The stop and the take-profit: reduce-only, so they can only close what was opened. What isn't placed now is
         // placed by the next passes (restoreExits), which read back by client id what was.
         try {
-          await sendExits(exitOrders(intent, m, f.avg_px, H.formatSize(f.size, m.sz_decimals)), intent, g, signer, results);
+          // The position's liquidation price as Hyperliquid shows it now (AS2-4): unread, the stop is placed as asked.
+          const liq = await markets.account(g.wallet, { ms: 0 }).then(a => a.positions.find(p => p.coin === intent.coin)?.liquidation_px ?? null, () => null);
+          const liqNotes = [];
+          await sendExits(exitOrders(intent, m, f.avg_px, H.formatSize(f.size, m.sz_decimals), EXIT_KINDS(intent), { liq, notes: liqNotes }), intent, g, signer, results);
+          if (liqNotes.length) warning = warning ? `${warning} ${liqNotes.join(' ')}` : liqNotes.join(' ');
         } catch (err) {
           results.push({ exit: true, error: `The stop-loss or take-profit couldn't be placed yet: ${err.message}.` });
         }
@@ -1381,5 +1396,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, sendNow, overview, cancel,
-  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; }, _fillsSince: fillsSince,
+  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; }, _fillsSince: fillsSince, _exitOrders: exitOrders,
 };
