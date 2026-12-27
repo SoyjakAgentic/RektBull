@@ -5,7 +5,7 @@
  *   - answer: 'result' (Aster's final IOC status, as asked), 'ack' (Aster's default, before matching), 'lost' (it fills,
  *     but no answer comes back);
  *   - lostExit: the next stop-loss or take-profit is taken, its answer lost; exitDown: the next ones aren't taken and
- *     get no answer; refuseExit: the next one is refused with that Aster error code;
+ *     get no answer (exitDownFor: a Set of the order types that aren't); refuseExit: the next one is refused with that Aster error code;
  *   - liq: { symbol: price }, the liquidation price Aster shows on that position; cancelDown: cancels get no answer;
  *   - trades, failTrades, failQuery, queryDown, partial, onPost: the account's trades and reads, as before.
  * The caller sets the environment (ASTER_BUILDER_ADDRESS = BUILDER, ASTER_AGENT_IP_WHITELIST = IPS) before requiring src.
@@ -75,7 +75,7 @@ async function setup(t, limits) {
       if (s.onPost) { const f = s.onPost; s.onPost = null; await f(p); }
       const orderId = s.sent.length;
       if (p.type !== 'LIMIT') { // a stop-loss or take-profit: it waits
-        if (s.exitDown) return { status: 504, data: 'Gateway Timeout' }; // not taken, no answer
+        if (s.exitDown || s.exitDownFor?.has(p.type)) return { status: 504, data: 'Gateway Timeout' }; // not taken, no answer
         if (s.refuseExit) { const code = s.refuseExit; s.refuseExit = null; return { status: 400, data: { code, msg: 'Order would immediately trigger.' } }; }
         const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, origType: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0', price: '0', stopPrice: p.stopPrice || '0', time: Date.now() };
         s.orders[o.clientOrderId] = o;

@@ -255,9 +255,14 @@ orders for them, within the terms their wallet signed. The key is free.
   later, each trade-service pass (`restoreExits`, up to 10 at a time) first reads each from Aster by every client order
   id it was sent under: one Aster holds (resting or filled) is recorded, never sent twice; one it cancelled, expired or
   rejected isn't sent again (the user is told). The rest are placed under a new client order id (the signing service
-  signs each id once: a retry's carries its attempt's number, `sl1` and on, up to 9 retries), at what the open filled
-  less what a copy's closes took (never more than the position now), from its fill price, with the stop-loss checked
-  against the liquidation price as above. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
+  signs each id once: a retry's carries its attempt's number, `sl1` and on, up to 9 retries; each is recorded on the
+  open before it's sent, so if the service stops first the next pass reads it back and a copy's close cancels it), at
+  what the open filled less what a copy's closes and its own exits already took (each exit counted once, though it may
+  be recorded under its client and Aster's order ids; never more than the position now, and nothing once they used it
+  up, so a new exit never reduces the user's own position), from its fill price, with the stop-loss checked against
+  the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
+  until it's placed, so a revoke meanwhile waits for it; a cancel sent again is held the same way. Its reads and sends
+  are protective (`usage.protective`), as closes are. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
   placed, and the user is told why and to set it on the Aster page, when the position is gone or on the other side
   (none is needed), something in that market was sold back (bought back, for a short) since the open other than a
   copy's own closes and exits (the position held now may not be the one opened), the price has already passed the

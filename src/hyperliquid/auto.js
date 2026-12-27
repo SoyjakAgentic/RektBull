@@ -1225,7 +1225,7 @@ async function execute(row) {
         // placed by the next passes (restoreExits), which read back by client id what was.
         try {
           // The position's liquidation price as Hyperliquid shows it now (AS2-4): unread, the stop is placed as asked.
-          const liq = await markets.account(g.wallet, { ms: 0 }).then(a => a.positions.find(p => p.coin === intent.coin)?.liquidation_px ?? null, () => null);
+          const liq = await markets.account(g.wallet, { ms: 0 }).then(a => a?.positions?.find(p => p.coin === intent.coin)?.liquidation_px ?? null, () => null); // unread: null (#264 review)
           const liqNotes = [];
           await sendExits(exitOrders(intent, m, f.avg_px, H.formatSize(f.size, m.sz_decimals), EXIT_KINDS(intent), { liq, notes: liqNotes }), intent, g, signer, results);
           if (liqNotes.length) warning = warning ? `${warning} ${liqNotes.join(' ')}` : liqNotes.join(' ');

@@ -109,6 +109,8 @@ test('AS2-1: a stop-loss Aster took though its answer was lost is read back, not
   assert.equal(stops(s).length, 1, 'read back by its client order id, not sent twice');
   assert.equal(r.exits_missing_since, null);
   assert.ok(r.result.some(x => x.exit === 'STOP_MARKET' && x.orderId && x.read_back));
+  // The note that it's being placed is replaced (#264 review).
+  assert.match(r.error, /stop-loss is placed: Aster took it though the answer was lost/); assert.doesNotMatch(r.error, /isn't placed yet/);
 });
 
 test('AS2-1: a stop-loss whose open\'s answer was lost is placed once the open is read back', { skip }, async t => {
@@ -221,4 +223,70 @@ test('AS2-3: a position is closed in a market the grant\'s terms no longer cover
   await auto.tick();
   assert.equal((await row(s, c.id)).status, 'done');
   assert.equal(limitOrders(s).at(-1).p.reduceOnly, 'true'); assert.equal(s.positions.BTCUSDT, undefined, 'closed');
+});
+
+test('#264 review: no exit is restored once the copy\'s other exit has closed it, so the user\'s own position is never reduced', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']); // its stop-loss placed, its take-profit not
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDownFor = null;
+  assert.ok((await row(s, i.id)).exits_missing_since);
+  // The stop-loss fills in full; the user also holds 1 ETH of their own.
+  const [stop] = heldStops(s);
+  Object.assign(stop, { status: 'FILLED', executedQty: stop.origQty });
+  s.positions.ETHUSDT.positionAmt = '1';
+  await due(s, i.id);
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'no take-profit against the user\'s own ETH');
+  assert.equal(r.exits_missing_since, null); assert.match(r.error, /own stop-loss or take-profit closed it before its take-profit was placed/);
+});
+
+test('#264 review: an exit recorded twice (its client id, then Aster\'s id once read back) is counted once when the copy closes', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.lostExit = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  await due(s, i.id);
+  await auto.restoreExits(); // read back: recorded again, with Aster's order id
+  const opened = Number((await row(s, i.id)).result.find(x => !x.exit).executedQty);
+  // Its stop-loss fills 0.01 of it; the close then takes the rest, not the rest less 0.01 again.
+  const [stop] = heldStops(s);
+  Object.assign(stop, { status: 'PARTIALLY_FILLED', executedQty: '0.01' });
+  s.positions.ETHUSDT.positionAmt = String(Math.round((opened - 0.01) * 1000) / 1000);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  assert.equal((await row(s, c.id)).status, 'done');
+  assert.equal(limitOrders(s).at(-1).p.quantity, String(Math.round((opened - 0.01) * 1000) / 1000), 'the rest of the copy closed');
+  assert.equal(stop.status, 'CANCELED', 'and the rest of its stop-loss cancelled once');
+});
+
+test('#264 review: a retry\'s client id is recorded before it\'s sent, protective, with the grant held (a revoke waits)', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  const usage = require('../src/providers/usage');
+  const signerClient = require('../src/signer/client');
+  const send = signerClient.asterSend;
+  const protective = [];
+  signerClient.asterSend = req => { if (String(req.purpose).startsWith('exits:')) protective.push(usage.isProtective()); return send(req); };
+  t.after(() => { signerClient.asterSend = send; });
+  let recorded = null; let revoking = null; let doneWhileSending = null;
+  s.onPost = async () => { // as the retry reaches Aster
+    recorded = (await row(s, i.id)).result.find(x => x.attempt);
+    revoking = auto.revoke(s.acct);
+    let done = false; revoking.then(() => { done = true; });
+    await new Promise(r => setTimeout(r, 300));
+    doneWhileSending = done;
+  };
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(recorded?.clientOrderId, `sl1${i.id.replace(/-/g, '')}`, 'the new id was recorded before it was sent');
+  assert.ok(protective.length > 0 && protective.every(Boolean), 'every read and send of the recovery is protective');
+  assert.equal(doneWhileSending, false, 'the revoke waited for the stop-loss');
+  assert.equal((await revoking).revoked, true);
+  assert.equal(heldStops(s).length, 1, 'placed before the revoke took effect');
 });
