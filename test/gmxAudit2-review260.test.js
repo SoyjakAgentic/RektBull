@@ -12,7 +12,11 @@
  *   e) an empty position read at a block before the copy executed failed the copy's stop-loss as not needed (second
  *      review);
  *   f) a Hyperliquid copy's earlier copy, open in a market other than the one chosen now (the terms' markets changed),
- *      was marked closed without a close (second review).
+ *      was marked closed without a close (second review);
+ *   g) a close sized for the copy (what it closes counted against it) but waiting for its key's nonce, failed as unsent
+ *      when the user stopped, still counted as closing the copy: the copy's stop-loss was then dropped as "already
+ *      closed" (third review);
+ *   h) the same for a close left mid-signing that the signing service never signed (third review).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -186,4 +190,54 @@ test('#260 review f: a Hyperliquid copy still open in another market isn\'t forg
     const { rows: [after] } = await db.query('SELECT * FROM hl_copy_trades WHERE id = $1', [t.id]);
     assert.equal(after.status, 'open', `the copy still open in ${OTHER} is kept (${after.reason})`);
   } finally { markets.read = read; chainState.positions = []; }
+});
+
+/** An executed copy with its stop-loss to place again, and the trader's close of it queued (not yet claimed). */
+async function closing(acct, tag) {
+  const { auto, db, chainState, position, e30 } = T;
+  const open = await copying(acct);
+  await auto.tick();
+  T.mine({ key: '0x' + tag.repeat(32) });
+  chainState.positions = [position({ sizeUsd: 500n * e30 })];
+  await auto.tick();
+  const s = (await db.query('SELECT * FROM gmx_copy_signals ORDER BY id DESC LIMIT 1')).rows[0];
+  await T.signal('close', { openedAt: Number(s.opened_at) });
+  await auto.queueRecent([T.L]);
+  const [close] = (await T.intents('close')).filter(c => c.close_of === open.id);
+  const [stop] = (await T.intents('stop')).filter(x => x.close_of === open.id);
+  await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = NULL, tx_hash = NULL, sent_at = NULL, error = NULL WHERE id = $1`, [stop.id]);
+  T.signer.intents.delete(`gmx:${stop.id}`);
+  // Sized against the copy (as execute() records it before the nonce gate): $500 of what the copy opened.
+  await db.query(`UPDATE gmx_auto_intents SET size_usd = 500, charged = $2 WHERE id = $1`, [close.id, JSON.stringify([{ key: open.id, usd: 500 }])]);
+  return { open, close, stop };
+}
+
+test('#260 review g: a sized close failed as unsent when the user stops doesn\'t drop the copy\'s stop-loss', { skip }, async () => {
+  const acct = await T.freshDb();
+  const { close, stop } = await closing(acct, 'ab');
+  await T.auto.stop(acct);
+  const c = await T.intent(close.id);
+  assert.equal(c.status, 'failed');
+  assert.equal(c.charged, null, 'an unsent close closes nothing of the copy');
+  await T.ready();
+  await T.auto.tick();
+  const r = await T.intent(stop.id);
+  assert.doesNotMatch(String(r.error), /already closed/, `the stop-loss isn't dropped (${r.status}, ${r.error})`);
+});
+
+test('#260 review h: a close left mid-signing and never signed doesn\'t drop the copy\'s stop-loss', { skip }, async () => {
+  const { auto, db } = T;
+  const acct = await T.freshDb();
+  const { close, stop } = await closing(acct, 'ac');
+  // Claimed, then the trade service stopped before the signing service signed it.
+  await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = 7, tried_at = now() - interval '10 minutes' WHERE id = $1`, [close.id]);
+  T.signer.intents.delete(`gmx:${close.id}`);
+  await auto.tick();
+  const c = await T.intent(close.id);
+  assert.equal(c.status, 'failed', `failed as not sent (${c.error})`);
+  assert.equal(c.charged, null, 'an unsigned close closes nothing of the copy');
+  await T.ready();
+  await auto.tick();
+  const r = await T.intent(stop.id);
+  assert.doesNotMatch(String(r.error), /already closed/, `the stop-loss isn't dropped (${r.status}, ${r.error})`);
 });

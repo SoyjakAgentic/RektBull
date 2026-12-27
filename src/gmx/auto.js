@@ -260,7 +260,8 @@ async function end(g, reason, q = db, { onlyPending = false } = {}) {
   const { rows: [r] } = await q.query(
     `UPDATE gmx_auto_grants SET status = 'ended', end_reason = $2, ended_at = now() WHERE id = $1 AND ${onlyPending ? `status = 'pending'` : `status <> 'ended'`} RETURNING *`, [g.id, reason]);
   if (r) {
-    await q.query(`UPDATE gmx_auto_intents SET status = 'failed', error = $2, finished_at = now() WHERE grant_id = $1 AND status = 'queued' AND nonce IS NULL AND kind IN ('open', 'close')`,
+    // charged cleared as fail() does: an unsent close closed nothing of its copy, so the copy's stop-loss stays wanted.
+    await q.query(`UPDATE gmx_auto_intents SET status = 'failed', error = $2, charged = NULL, finished_at = now() WHERE grant_id = $1 AND status = 'queued' AND nonce IS NULL AND kind IN ('open', 'close')`,
       [g.id, `Not sent: automatic GMX trading ended (${reason}). Close copies on the GMX page when you choose.`]);
   }
   return r || null;
@@ -1077,7 +1078,7 @@ async function tick() {
       for (const r of stuck) {
         try {
           if (r.subaccount && await recover(r, r)) continue;
-          await db.query(`UPDATE gmx_auto_intents SET status = 'failed', error = 'Not sent: the trade service stopped while it was being signed.', finished_at = now()
+          await db.query(`UPDATE gmx_auto_intents SET status = 'failed', error = 'Not sent: the trade service stopped while it was being signed.', charged = NULL, finished_at = now()
                           WHERE id = $1 AND status = 'sending'`, [r.id]);
         } catch (err) {
           logger.warn('gmx auto: what was signed for a row left sending couldn\'t be read; asked again next pass', { id: r.id, error: err.message });

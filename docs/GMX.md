@@ -287,7 +287,8 @@ service (and returns the approval); `POST /v1/gmx/auto/activate` turns the grant
 than the terms' (with an hour's leeway) and orders left. `POST /v1/gmx/auto/stop` is never refused: no new copy is
 opened or closed, and it returns `removeSubaccount(key)` for the wallet to end the key on GMX at once. A grant ends when
 stopped, at its end date, when the account's wallet changes, or a day after it was prepared and never approved; no new
-open or close is sent under it then (those queued and never claimed are failed), and copies already open stay open in
+open or close is sent under it then (those queued and never claimed are failed, a close then counting as closing
+nothing of its copy, so the copy's stop-loss is still placed), and copies already open stay open in
 the user's wallet with their stop-losses on GMX, which GMX's keepers execute without the key. What follows from an
 order still in flight goes out all the same: a copy that executes after the grant ended gets its stop-loss, and a copy
 closed after it has its stop-loss cancelled, with the account's grant now on (in the same wallet), or else with the
