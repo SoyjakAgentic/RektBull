@@ -63,7 +63,8 @@ function install(extraEnv = {}) {
   signerClient.gmxMakeKey = async () => ({ address: ethers.getAddress(SUB) });
   signerClient.gmxSendTerms = async body => { signer.terms.push(body); return { ok: true }; };
   signerClient.gmxSign = async req => {
-    if (signer.refuse) { const e = new Error(signer.refuse); e.refused = true; e.code = 'refused'; e.status = 422; throw e; }
+    const why = typeof signer.refuse === 'function' ? signer.refuse(req) : signer.refuse; // a reason, or one by request
+    if (why) { const e = new Error(why); e.refused = true; e.code = 'refused'; e.status = 422; throw e; }
     if (req.intent && signer.intents.has(req.intent)) return { tx_hash: signer.intents.get(req.intent), sent: true };
     signer.signed.push(req);
     const raw = ethers.hexlify(ethers.toUtf8Bytes(`signed ${signer.signed.length} nonce ${req.gas?.nonce}`));

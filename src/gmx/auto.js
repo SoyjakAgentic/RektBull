@@ -821,6 +821,8 @@ async function execute(row) {
 
   const held = await nonceHeld(row, g, gas.nonce);
   if (held) return later(row, `Waiting: ${held}.`);
+  // Claimed before, its answer never came: that request may still be signing, so the row keeps its claim on the key.
+  const unsure = row.nonce !== null && row.nonce !== undefined;
   const { rows: [claimed] } = await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = $2, tried_at = now() WHERE id = $1 AND status = 'queued' RETURNING id`, [row.id, gas.nonce]);
   if (!claimed) return { id: row.id, status: 'skipped' };
   let signed;
@@ -828,6 +830,13 @@ async function execute(row) {
     signed = await signer().gmxSign({ ...built.req, gas });
   } catch (err) {
     if (err.refused && row.kind === 'open') return fail(row, `Not sent: RektBull's signing service refused it: ${err.message}`);
+    // A refusal is an answer: nothing was signed for it. With no earlier claim left unanswered, no request for it is
+    // still signing either, so its nonce is given back: a stop-loss the signing service keeps refusing never holds the
+    // key's other closes, stop-losses and cancels behind it (#260 review). intent_reused names one signed before.
+    if (err.refused && err.code !== 'intent_reused' && !unsure) {
+      await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = NULL, error = $2, tried_at = now() WHERE id = $1 AND status = 'sending'`, [row.id, `Waiting: ${err.message}`]);
+      return { id: row.id, status: 'queued', error: `Waiting: ${err.message}` };
+    }
     return later(row, `Waiting: ${err.message}`);
   }
   // The signing service sent it already (it keeps what it signs: this service never holds a signed transaction).
