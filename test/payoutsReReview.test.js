@@ -505,8 +505,8 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
     assert.strictEqual((await call('POST', '/v1/auth/link/verify', stale, { challenge_id: n.body.challenge_id, signature: mine.sign(n.body.message) })).status, 401);
     const signIn = await call('POST', '/v1/auth/nonce', null, { address: mine.address, kind: 'solana' });
     assert.strictEqual((await call('POST', '/v1/auth/link/verify', fresh, { challenge_id: signIn.body.challenge_id, signature: mine.sign(signIn.body.message) })).status, 401);
-    // Scoped tokens (extension, Telegram Mini App) with a fresh `sat`-looking claim: not a session on these routes.
-    const ext = (await require('../src/auth/extensionTokens').issue(p.R, 'test')).token;
+    // Scoped tokens (a scope no longer issued, the Telegram Mini App's) with a fresh `sat`-looking claim: not a session on these routes.
+    const ext = jwt.sign({ sub: String(p.R.id), wallet: p.R.wallet, scope: 'extension', jti: crypto.randomUUID(), sat: now() }, 'test-secret', { expiresIn: '1h' });
     assert.strictEqual((await call('POST', '/v1/auth/link/nonce', ext, { address: mine.address, kind: 'solana' })).status, 401);
     const tg = jwt.sign({ sub: String(admin.id), wallet: ADMIN, scope: 'telegram', tg: 1, sat: now() }, 'test-secret', { expiresIn: '1h' });
     assert.ok([401, 403].includes((await call('PUT', '/v1/admin/referrals/limits', tg, { payout_daily_usd: 1e7, reason: 'x' })).status));

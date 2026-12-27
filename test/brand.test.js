@@ -24,7 +24,6 @@ test('every face and the mark, as committed, are what brand/bull.js draws', () =
   }
   assert.equal(read('public', 'brand', 'mark.svg'), mark());
   assert.equal(read('public', 'favicon.svg'), mark(), 'the favicon is the mark');
-  assert.equal(read('snap', 'images', 'icon.svg'), mark({ size: 64 }), 'the Snap\'s icon is the mark');
   for (const [file] of MEMES) assert.deepEqual(pngSize(`brand/memes/${file}.png`), [1080, 1080], file);
 });
 
@@ -33,8 +32,6 @@ test('the icons are the sizes their places ask for', () => {
   assert.deepEqual(pngSize('public/apple-touch-icon.png'), [180, 180]);
   assert.deepEqual(pngSize('public/icon-512.png'), [512, 512]);
   assert.deepEqual(pngSize('public/og.png'), [1200, 630]);
-  const manifest = JSON.parse(read('extension', 'manifest.json'));
-  for (const [size, file] of Object.entries(manifest.icons || {})) assert.deepEqual(pngSize(`extension/${file}`), [Number(size), Number(size)], `extension icon ${size}`);
 });
 
 test('the site uses the new mark, and the old hidden one is gone', () => {

@@ -89,7 +89,7 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   await credits.add(user.id, 2000, 'deposit', 'deposit:base:0xtx:0');
   await credits.add(user.id, 900, 'deposit', 'nowpayments:7');
   await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), NULL, 'token_report', 'x402', 300, 'succeeded'), (gen_random_uuid(), $1, 'token_report', 'credits', 300, 'failed')`, [user.id]);
-  const runId = (await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), $1, 'approval_cleanup', 'credits', 100, 'succeeded') RETURNING id`, [user.id])).rows[0].id;
+  const runId = (await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), $1, 'launch_check', 'credits', 100, 'succeeded') RETURNING id`, [user.id])).rows[0].id;
   await credits.spend(user.id, 100, 'run', `run:${runId}`);
   const x402Run = (await db.query(`SELECT id FROM runs WHERE payment_method = 'x402'`)).rows[0].id;
   const dash = (await call('GET', '/v1/admin/dashboard?days=7')).body;
@@ -102,14 +102,14 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   /* ── health ── */
   const jobs = require('../src/admin/jobs');
   await jobs.run('alerts', async () => {});
-  await jobs.run('monitor', async () => { throw new Error('RPC down'); });
-  await until(`SELECT name FROM job_runs WHERE name IN ('alerts', 'monitor')`, r => r.length === 2);
+  await jobs.run('agents', async () => { throw new Error('RPC down'); });
+  await until(`SELECT name FROM job_runs WHERE name IN ('alerts', 'agents')`, r => r.length === 2);
   const health = (await call('GET', '/v1/admin/health')).body;
   assert.equal(health.jobs.find(j => j.name === 'alerts').state, 'ok');
-  assert.equal(health.jobs.find(j => j.name === 'monitor').state, 'late', 'it never worked, so it is late');
-  assert.equal(health.jobs.find(j => j.name === 'monitor').last_error, 'RPC down');
+  assert.equal(health.jobs.find(j => j.name === 'agents').state, 'late', 'it never worked, so it is late');
+  assert.equal(health.jobs.find(j => j.name === 'agents').last_error, 'RPC down');
   assert.equal(health.jobs.find(j => j.name === 'research').state, 'never');
-  assert.ok(health.problems.includes('monitor: hasn\'t run'));
+  assert.ok(health.problems.includes('agents: hasn\'t run'));
   assert.ok(health.problems.includes('merkl: switched off') === false && health.problems.includes('claude: switched off'));
 
   /* ── accounts ── */
@@ -142,12 +142,12 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   // The built pages show it from /v1/site, as text (public/common.js); the server-rendered ones get it as escaped HTML.
   assert.deepEqual((await call('GET', '/v1/site')).body.banner, { text: 'Maintenance <b>tonight</b> 22:00 UTC', level: 'warn', link: '/about' });
   assert.match(await (await fetch(base + '/privacy')).text(), /<div data-banner><\/div>/);
-  const digest = await (await fetch(base + '/agents/wallet-checkup')).text();
+  const digest = await (await fetch(base + '/agents/token-watch')).text();
   assert.match(digest, /<div class="site-banner warn" role="status"><div class="wrap">Maintenance &lt;b&gt;tonight&lt;\/b&gt; 22:00 UTC <a href="\/about">More<\/a><\/div><\/div>/, 'plain text, escaped');
   assert.match((await call('PUT', '/v1/admin/banner', { text: 'x', link: '//evil.example', reason: 'test' })).body.message, /page on RektBull/, 'never another host');
   await call('PUT', '/v1/admin/banner', { text: '', reason: 'done' });
   assert.equal((await call('GET', '/v1/site')).body.banner, null);
-  const after = await (await fetch(base + '/agents/wallet-checkup')).text();
+  const after = await (await fetch(base + '/agents/token-watch')).text();
   assert.ok(!after.includes('site-banner') && !after.includes('<!--#banner-->'));
 
   /* ── tools: the airdrop list, switched with a log row ── */

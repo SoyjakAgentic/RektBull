@@ -21,12 +21,6 @@
       "reason": "Google Cloud's metadata server, which serves only plain http inside Google's network (metadata.google.internal, with the Metadata-Flavor header). It mints the ID token for the trade service's call to the signing service; it is never reachable from outside."
     },
     {
-      "rule": "res-render-injection",
-      "file": "src/routes/index.js",
-      "code": "const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });",
-      "reason": "Not a template engine: auditPdf.render draws a PDF from the stored audit result. runId is used only after contractAudit.report found a completed audit with that id, and is printed as text."
-    },
-    {
       "rule": "rektbull-no-local-private-key",
       "file": "src/signer/keystore.js",
       "code": "return new ethers.Wallet(`0x${key.toString('hex')}`);",

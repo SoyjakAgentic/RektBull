@@ -25,9 +25,8 @@
     if (schedule.tagName === 'SELECT') schedule.addEventListener('change', () => save(a, { every_hours: Number(schedule.value) }, schedule));
     const state = !signedIn ? null
       : a.status.state === 'needs_pro' ? el('a', { href: '/safety#pro-card', class: 'small' }, 'Part of Safety Pro')
-        : a.status.state === 'needs_wallets' ? el('a', { href: '/safety#monitor-card', class: 'small' }, a.status.text)
-          : a.status.state === 'needs_setup' ? el('span', { class: 'small muted' }, a.status.text)
-            : el('span', { class: `small ${a.enabled ? 'up' : 'muted'}` }, a.status.text);
+        : a.status.state === 'needs_setup' ? el('span', { class: 'small muted' }, a.status.text)
+          : el('span', { class: `small ${a.enabled ? 'up' : 'muted'}` }, a.status.text);
     const last = live && (a.last_run_at || a.last_error) ? el('p', { class: 'small muted last' },
       a.last_error ? el('span', { class: 'risk' }, a.last_error) : `Last run ${ago(a.last_run_at)}: ${a.last_result?.text || ''}${a.last_result?.alerts ? ` · ${a.last_result.alerts} alert${a.last_result.alerts === 1 ? '' : 's'} sent` : ''}`,
       a.last_result?.not_checked?.length ? el('span', { class: 'block' }, `Not checked: ${a.last_result.not_checked.join('; ')}`) : null) : null;
@@ -90,7 +89,7 @@
       const d = await api('GET', '/v1/my-agents');
       $('ma-alerts').replaceChildren(
         d.alert_channels.length ? `Alerts go to ${d.alert_channels.map(k => KINDS[k] || k).join(', ')}. ` : el('span', { class: 'risk' }, 'No alert channel yet: alerts only show on the Safety page. '),
-        el('a', { href: '/safety#monitor-card' }, d.alert_channels.length ? 'Change' : 'Add Telegram, email or browser'),
+        el('a', { href: '/safety#alerts-card' }, d.alert_channels.length ? 'Change' : 'Add Telegram, email or browser'),
         d.unread_alerts ? ` · ${d.unread_alerts} unread` : '');
       $('ma-list').replaceChildren(...d.agents.map(a => card(a, true, d)));
       if (!keepMsg) say('ma-msg', '');
