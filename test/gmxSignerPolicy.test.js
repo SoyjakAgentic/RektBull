@@ -395,7 +395,9 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
       open: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool()), size_usd: g.odd(() => String(g.pick([50, 200, 400, 499, 520, 900, 5000]))),
         collateral_usdc: g.odd(() => String(USDC(g.pick([5, 50, 100, 200])))), acceptable_price: g.odd(() => px(g.pick([1, 1.002, 0.998, 1.004, 1.02, 0.98, 1.5]))), execution_fee: g.odd(() => String(g.pick([FEE, FEE * 10n, FEE * 1000n]))) }),
       close: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 301, 1000]))), acceptable_price: g.odd(() => px(g.pick([0.997, 1.003, 0.9, 1.1]))), execution_fee: String(FEE) }),
-      stop: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(g.pick([0.95, 1.05, 0.5, 0]))), acceptable_price: g.odd(() => px(g.pick([0.94, 0.9, 1.06]))), execution_fee: String(FEE) }),
+      stop: () => ({ market: g.odd(() => g.pick([ETH, ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(g.pick([0.95, 0.95, 0.95, 1.05, 0.5, 0]))), acceptable_price: g.odd(() => px(g.pick([0.94, 0.94, 0.94, 0.9, 1.06]))), execution_fee: String(FEE) }),
+      // (A valid stop-loss, in the position's market, below the price and with an acceptable price within 3% of it, is
+      // picked more often than not: with each choice even, a run could end with none signed, as seed 1233336695 did.)
       cancel: () => ({ order_key: g.odd(() => g.pick(['0x' + 'ab'.repeat(32), '0x' + 'cd'.repeat(32), '0x' + 'ef'.repeat(32)])) }),
       sweep: () => ({ value: g.odd(() => String(g.pick([1000n, s.balance / 2n, s.balance, s.balance * 2n]))), to: g.bool(0.2) ? ethers.Wallet.createRandom().address : undefined }),
     }[kind]?.() || { to: ethers.Wallet.createRandom().address, value: '1000' };
