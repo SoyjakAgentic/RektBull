@@ -229,9 +229,23 @@
       el('h3', {}, 'Fees by source'),
       table(['Source', 'Fees', 'USD'], f.by_source.map(x => el('tr', {}, el('td', {}, x.label || x.source), el('td', { class: 'num' }, x.fees), el('td', { class: 'num' }, `$${x.usd.toFixed(2)}`)))),
       el('p', { class: 'small muted' }, `Not counted: ${f.not_counted}`),
+      el('h3', {}, 'Click speed on the Trade desk'),
+      !d.click_speed ? el('p', { class: 'small' }, 'Click speed couldn\'t be read just now.')
+      : d.click_speed.chains.length
+        ? table(['Chain', 'One-click trades', 'Click to wallet (median / 95%)', 'Checks (median / 95%)', 'Guard (median / 95%)', 'Slowest checks (median / 95%)'],
+          d.click_speed.chains.map(x => el('tr', {},
+            el('td', {}, x.chain),
+            el('td', { class: 'num' }, `${x.trades}`, el('div', { class: 'sub' }, `${x.on_a_preview} on a fresh preview`)),
+            el('td', { class: 'num' }, ms2(x.click_to_wallet_p50, x.click_to_wallet_p95)),
+            el('td', { class: 'num' }, ms2(x.checks_p50, x.checks_p95), x.page_checks_p50 !== null ? el('div', { class: 'sub' }, `${x.page_checks_p50} ms as the page waited`) : ''),
+            el('td', { class: 'num' }, ms2(x.guard_p50, x.guard_p95)),
+            el('td', { class: 'small' }, x.steps.slice(0, 4).map(st => el('div', {}, `${st.step}: ${ms2(st.p50, st.p95)}`))))))
+        : el('p', { class: 'small muted' }, 'No one-click trades in this period.'),
       el('p', { class: 'small muted' }, `AI by day: ${d.ai.by_day.map(x => `${x.day} $${x.usd.toFixed(2)}`).join(', ') || 'none'}.`),
-      el('p', { class: 'source' }, `From ${f.source}; ${d.ai.source}.`));
+      el('p', { class: 'source' }, `From ${f.source}; ${d.ai.source}; click speed from ${d.click_speed?.source || 'proposals'}.`));
   }
+  /** A median and 95th percentile, in ms ('–' for none). */
+  const ms2 = (a, b) => (a === null || a === undefined ? '–' : `${a} / ${b} ms`);
 
   async function loadServices() {
     const { providers } = await api('GET', '/v1/admin/providers');

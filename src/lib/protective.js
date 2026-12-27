@@ -34,7 +34,10 @@ function isProtective(req) {
   if (path === '/v1/gmx/orders') return ['close', 'stop_loss', 'take_profit', 'cancel'].includes(String(body.action || ''));
   if (path === '/v1/hyperliquid/exchange') return hlProtective(body);
   if (path === '/v1/aster/relay') return String(body.action || '') === 'cancel';
-  if (path === '/v1/trading/trades' || path === '/v1/trading/preview') return String(body.side || '') === 'sell';
+  if (path === '/v1/trading/trades') return String(body.side || '') === 'sell';
+  // A sale's preview, unless it's the page's own background refresh of one (public/trade.js keepFresh), which the user
+  // didn't ask for and mustn't take the capacity kept for exits (#249 review).
+  if (path === '/v1/trading/preview') return String(body.side || '') === 'sell' && body.refresh !== true;
   return false;
 }
 

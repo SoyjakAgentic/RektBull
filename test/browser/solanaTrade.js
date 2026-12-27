@@ -112,8 +112,33 @@ const SIGNATURE = '5'.repeat(88);
     assert.equal(msg.staticAccounts[0], USER, 'the user pays');
     const { rows: [row] } = await db.query('SELECT status, tx_hash, wallet FROM trade_proposals');
     assert.deepEqual([row.status, row.tx_hash, row.wallet], ['submitted', SIGNATURE, USER]);
-    assert.deepEqual(errors, []);
     console.log('ok: a Solana buy previewed, signed in the wallet as one transaction, and recorded');
+
+    // Snipe now isn't kept fresh in the background: each of its previews starts the checks it skipped, and their
+    // alert, which a timer mustn't do for a coin the user may not buy (#249 review). Here its preview is 21 s old and
+    // the page is in use: no preview follows it.
+    await page.goto(`${base}/trade?chain=solana&token=${PUMP}&amount=1&side=buy&snipe=1`);
+    await page.click('#wallets button:has-text("Test Solana")');
+    const previews = [];
+    await page.route('**/v1/trading/preview', async route => {
+      previews.push(route.request().postDataJSON());
+      const res = await route.fetch().catch(() => null);
+      if (!res) return; // the page closed under it
+      const body = await res.json();
+      if (body.quoted_at) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      await route.fulfill({ response: res, json: body }).catch(() => {});
+    });
+    const confirmed = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/trading/preview' && r.request().postDataJSON()?.acknowledge_risks === true);
+    await page.locator('#ack').check();
+    assert.equal((await confirmed).status(), 200, 'the confirmed snipe is previewed');
+    await page.locator('#plan', { hasText: 'Snipe now' }).waitFor();
+    const asked = previews.length;
+    assert.ok(previews.at(-1).snipe && previews.at(-1).acknowledge_risks, 'the confirmed snipe was previewed');
+    for (let n = 0; n < 4; n++) { await page.mouse.move(10 + n, 10); await page.waitForTimeout(800); }
+    assert.equal(previews.length, asked, 'no quiet refresh of a Snipe now preview');
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    assert.deepEqual(errors, []);
+    console.log('ok: Snipe now: its preview isn\'t checked again quietly in the background');
   } finally {
     await browser.close();
     app.close();
