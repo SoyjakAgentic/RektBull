@@ -6,7 +6,8 @@
  * Speed: 'standard' leaves the fee to the wallet. 'fast' and 'fastest' offer a
  * priority fee at the 75th and 95th percentile of what the chain's last 20
  * blocks paid (eth_feeHistory, the median over those blocks), and a max fee of
- * twice the next block's base fee plus that. The wallet shows the fee and the
+ * twice the next block's base fee plus that, never over the chain's ceiling
+ * (PRIORITY_CEILING_GWEI: over it, nothing is offered). The wallet shows the fee and the
  * user can still change it. Arbitrum orders transactions as they arrive, so a
  * priority fee doesn't make a trade faster there: none is offered.
  *
@@ -28,6 +29,13 @@ const SPEEDS = { standard: null, fast: 75, fastest: 95 };
 // Chains whose sequencer orders transactions as they arrive: a priority fee buys nothing there.
 const FIRST_COME = { arbitrum: 'Arbitrum', robinhood: 'Robinhood Chain' };
 const BLOCKS = 20;
+// The most priority fee RektBull offers, per chain, in gwei of its gas coin (audit TD-6): the fee history comes from a
+// third-party RPC, so one that lies can't have the page offer a huge tip. Each is well over what the chain's busiest
+// blocks paid lately (as Solana's 0.005 SOL cap is), and at 300,000 gas costs about a dollar or less: Ethereum 10 gwei
+// (0.003 ETH), BNB Chain 5 (0.0015 BNB), Polygon 3,000 (0.9 POL), Avalanche 100 (0.03 AVAX), Monad 1,000 (0.3 MON),
+// HyperEVM 100 (0.03 HYPE), Arc 1,000 (0.3 USDC), the OP Stack chains 1 (0.0003 ETH). Over it, the wallet chooses.
+const PRIORITY_CEILING_GWEI = { ethereum: 10, bsc: 5, polygon: 3000, avalanche: 100, monad: 1000, hyperevm: 100, arc: 1000, base: 1, optimism: 1, unichain: 1 };
+const GWEI = 10n ** 9n;
 
 const PROTECTED = {
   ethereum: {
@@ -60,6 +68,7 @@ const PROTECTED = {
   solana: { networks: [], note: 'Solana has no public mempool to add a network for. Your speed setting sets the priority fee inside the transaction itself: Standard takes Jupiter\'s suggestion, Fast and Fastest what the swap\'s accounts paid lately (75th and 95th percentile), at most 0.005 SOL. Your wallet may add its own protection.' },
 };
 
+const fmtGwei = wei => (Number(wei / 1_000_000n) / 1000).toLocaleString('en-US', { maximumFractionDigits: 3 });
 const median = xs => { const s = [...xs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)); return s[Math.floor(s.length / 2)]; };
 
 /**
@@ -76,8 +85,13 @@ async function suggest(chain, speed) {
   let priority = rewards.length ? median(rewards) : 0n;
   if (priority < 1n) priority = 1n; // never 0: Flashbots Protect drops those
   const base = BigInt(h.baseFeePerGas[h.baseFeePerGas.length - 1]); // the next block's
+  const ceiling = PRIORITY_CEILING_GWEI[chain];
+  if (ceiling === undefined) return { speed, none: `RektBull hasn't set a most priority fee for ${chain} yet, so your wallet chooses the fee.` };
+  if (priority > BigInt(ceiling) * GWEI) {
+    return { speed, none: `${chain}'s RPC reports a ${SPEEDS[speed]}th-percentile priority fee of ${fmtGwei(priority)} gwei, over RektBull's most for ${chain} (${ceiling} gwei), so your wallet chooses the fee.` };
+  }
   const hex = v => '0x' + v.toString(16);
   return { speed, max_priority_fee_per_gas: hex(priority), max_fee_per_gas: hex(base * 2n + priority), base_fee_per_gas: hex(base), source: `the median ${SPEEDS[speed]}th-percentile priority fee of ${chain}'s last ${BLOCKS} blocks (eth_feeHistory)` };
 }
 
-module.exports = { suggest, SPEEDS, PROTECTED };
+module.exports = { suggest, SPEEDS, PROTECTED, PRIORITY_CEILING_GWEI };
