@@ -98,17 +98,29 @@
     return RB.sendCalls({ chain_id: calls.chain_id, atomic: false, calls: calls.calls }, m => say('eb-msg', m));
   }
 
+  /** An empty field: the default this page showed, with the server's own floors (a day at least a buy, the total at least
+   * a day). Sent as typed, so the server prepares exactly these and the signing guard checks exactly these (#259 review). */
+  function resolved(body, keys) {
+    const out = { ...body };
+    for (const k of keys) if (out[k] === null || out[k] === undefined) out[k] = d?.[k] ?? null;
+    if (body.day == null && out.day != null && out.buy != null) out.day = Math.max(out.day, out.buy);
+    if (body.total == null && out.total != null && out.day != null) out.total = Math.max(out.total, out.day);
+    return out;
+  }
+
   async function place() {
     if (!RB.signedIn()) return say('eb-msg', 'Connect and sign in with your wallet first (top right): the budget is opened from your wallet.', 'bad');
-    const body = {
+    const body = resolved({
       chain: $('eb-chain').value, kind: $('eb-kind').value, quote_symbol: $('eb-quote').value, buy: val('eb-buy'), day: val('eb-day'), buys_per_day: val('eb-buys'), total: val('eb-total'),
       days: val('eb-days'), ceiling: val('eb-ceiling'), max_loss_pct: Number($('eb-loss').value), take_profit_x: val('eb-tp'), max_hold_hours: val('eb-hold') || 'off',
-    };
+    }, ['buy', 'day', 'buys_per_day', 'total', 'days', 'ceiling']);
     try {
       say('eb-msg', 'Preparing your budget and checking it with the contract…');
       const p = await api('POST', '/v1/evm/budgets', body);
       const x = p.disclosure;
       if (!window.confirm([x.worst_case, x.checks_rule, x.contract, x.launchpads, x.exits, x.any_price, p.costs.fee].filter(Boolean).join('\n\n') + '\n\nOpen the budget? Your wallet sends it next.')) return say('eb-msg', 'Not opened.');
+      // The limits as sent (an empty field: the default it showed), for the signing guard (GD-8).
+      window.RBGuard?.expect('limits', { venue: 'meme_budget', quote: body.quote_symbol, buy: body.buy, day: body.day, buys_per_day: body.buys_per_day, total: body.total, days: body.days, ceiling: body.ceiling, max_loss_pct: body.max_loss_pct });
       const hashes = await send(p.calls);
       const hash = hashes[hashes.length - 1];
       for (let i = 0; i < 20; i++) {
