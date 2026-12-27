@@ -35,7 +35,10 @@
  *   n) those minutes assumed a request couldn't still be signing after them, which nothing enforced: one held up in the
  *      signing service could sign after its claim was given back and the close moved to another key. Each request now
  *      names its claim time on the database's clock, and the signing service keeps nothing signed later than a minute
- *      after it (its own test in gmxSignerPolicy; tenth review).
+ *      after it (its own test in gmxSignerPolicy; tenth review);
+ *   o) a claimed row could still be failed as unsent (Stop, a stale signal, a closed copy) in the moments its unanswered
+ *      request could still be signed and sent, and would then never be read back: its position left with no stop-loss
+ *      or close. Such a row now waits until that request can't be signing any more (eleventh review).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -418,4 +421,24 @@ test('#260 review n: each request to the signing service names its claim time, o
   const c = await T.intent(close.id);
   assert.ok(req.requested_at, 'it names when it was claimed');
   assert.equal(Date.parse(req.requested_at), new Date(c.tried_at).getTime(), 'the claim\'s own time, as the database recorded it');
+});
+
+test('#260 review o: a claimed open isn\'t failed as unsent while its unanswered request may still be signed', { skip }, async () => {
+  const { auto, db } = T;
+  const acct = await T.freshDb();
+  const open = await copying(acct);
+  // Claimed at nonce 0, its request unanswered 20 seconds ago, nothing signed for it yet; and its signal now stale.
+  await db.query(`UPDATE gmx_auto_intents SET nonce = 0, unanswered_at = now() - interval '20 seconds', created_at = now() - interval '3 minutes' WHERE id = $1`, [open.id]);
+  await T.ready();
+  await auto.tick();
+  const r = await T.intent(open.id);
+  assert.equal(r.status, 'queued', `it waits (${r.error})`);
+  assert.match(String(r.error), /may still be signed/);
+  // Once that request can't be signing any more, it's decided: failed as unsent (its signal is stale).
+  await db.query(`UPDATE gmx_auto_intents SET unanswered_at = now() - interval '6 minutes' WHERE id = $1`, [open.id]);
+  await T.ready();
+  await auto.tick();
+  const r2 = await T.intent(open.id);
+  assert.equal(r2.status, 'failed', `then failed (${r2.error})`);
+  assert.match(String(r2.error), /waited too long/);
 });

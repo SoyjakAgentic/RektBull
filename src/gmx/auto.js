@@ -407,7 +407,17 @@ async function queueHl(accountId, o, { inTx } = {}) {
 /* ── sending ── */
 
 async function fail(row, message, status = 'failed') {
-  await db.query(`UPDATE gmx_auto_intents SET status = $2, error = $3, charged = NULL, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending', 'sent')`, [row.id, status, message]);
+  // A claimed row whose earlier request went unanswered within SIGNING_MS isn't given up yet: that request may still be
+  // signed and sent (the signing service keeps it up to a minute after its claim), and a row failed then would never be
+  // read back, leaving its position without its stop-loss or close. It waits, and is decided once that can't happen.
+  const { rows: [done] } = await db.query(
+    `UPDATE gmx_auto_intents SET status = $2, error = $3, charged = NULL, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending', 'sent')
+        AND NOT (status IN ('queued', 'sending') AND nonce IS NOT NULL AND COALESCE(unanswered_at > now() - ($4 || ' milliseconds')::interval, false)) RETURNING id`,
+    [row.id, status, message, String(SIGNING_MS)]);
+  if (!done) {
+    const { rows: [unsure] } = await db.query(`SELECT 1 FROM gmx_auto_intents WHERE id = $1 AND status IN ('queued', 'sending') AND nonce IS NOT NULL AND unanswered_at > now() - ($2 || ' milliseconds')::interval`, [row.id, String(SIGNING_MS)]);
+    if (unsure) return later(row, `Waiting: an earlier request to sign it went unanswered and may still be signed, so it isn't given up yet (${message}).`);
+  }
   return { id: row.id, status, error: message };
 }
 async function later(row, why) {
