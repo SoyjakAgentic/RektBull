@@ -61,7 +61,23 @@
    * wallet's chain, which the registry reads (`call`) and the request itself are then bound to.
    */
   const CHECK_DEADLINE_MS = 20000; // above the guard's own 10 seconds per registry read
+  /*
+   * When a signing's first guard check began, how long it took, and when the wallet was first asked: the Trade desk's
+   * click-speed timing (trade.js go), read once the wallet has answered. Only times: nothing here changes what's signed.
+   */
+  const clock = { guardAt: null, guardMs: null, askedAt: null };
+  const signClock = {
+    reset: () => { clock.guardAt = clock.guardMs = clock.askedAt = null; },
+    // The wallet refused the first ask as one it doesn't support (wallet_sendCalls): the real prompt is the next ask,
+    // after the guard checks again, so both are timed again (the guard from its first start).
+    again: () => { clock.guardMs = clock.askedAt = null; },
+    read: () => ({ ...clock }),
+  };
+  const guardStarts = () => { if (clock.guardAt === null) clock.guardAt = performance.now(); };
+  const guardPassed = () => { if (clock.guardMs === null && clock.guardAt !== null) clock.guardMs = Math.round(performance.now() - clock.guardAt); };
+  const walletAsked = () => { if (clock.askedAt === null) clock.askedAt = performance.now(); };
   async function check(method, params = []) {
+    guardStarts();
     const p = state.provider;
     // A network change while the guard reads (0x's registry, through the wallet) voids the check: the wallet's own event,
     // and, after a registry read, its chain read again, so the answers and the request are for the chain the guard checked.
@@ -83,6 +99,7 @@
           if (moved || Number(after) !== Number(chainId) || p !== state.provider) {
             throw Object.assign(new Error('Your wallet changed network while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_chain_moved' });
           }
+          guardPassed();
           return chainId;
         })(),
         new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('Your wallet didn\'t answer while RektBull was checking this. Nothing was signed; try again.'), { code: 'rb_check_timeout' })), CHECK_DEADLINE_MS); }),
@@ -97,6 +114,7 @@
       const chainId = await check(method, params);
       // A transaction names the chain the guard checked, so the wallet refuses it if the network changed meanwhile.
       if (method === 'eth_sendTransaction' && params[0] && params[0].chainId === undefined) params = [{ ...params[0], chainId }, ...params.slice(1)];
+      walletAsked();
     }
     return state.provider.request({ method, params });
   }
@@ -105,7 +123,9 @@
     const send = sol?.wallet?.features?.['solana:signAndSendTransaction'];
     if (!send) throw new Error('This wallet can\'t send Solana transactions from a web page. Try Phantom, Solflare or MetaMask.');
     const transaction = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
+    guardStarts();
     await guard().solana(transaction, { address: sol.address });
+    guardPassed(); walletAsked();
     const [out] = await send.signAndSendTransaction({ account: sol.account, chain: SOL_CHAIN, transaction, options: { preflightCommitment: 'confirmed' } });
     return base58(out.signature);
   }
@@ -120,7 +140,9 @@
     if (!sign) throw new Error('This wallet can\'t sign a Solana transaction without sending it.');
     const transaction = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
     // `tips`: the Trade desk's trade with your tip, as you saved it in this browser ({ lamports, route })
+    guardStarts();
     await guard().solana(transaction, { address: sol.address, tips });
+    guardPassed(); walletAsked();
     const [out] = await sign.signTransaction({ account: sol.account, chain: SOL_CHAIN, transaction });
     let bin = '';
     for (const b of out.signedTransaction) bin += String.fromCharCode(b);
@@ -632,7 +654,7 @@
     state, el, say, api, short, usd, request, check, switchChain, catalog, priceLabel, paymentMessage, paidLabel,
     onSignedIn: f => listeners.push(f),
     signedIn: () => !!state.token,
-    connect, signIn, link, SOL_CHAIN, base58, solSend, solSign, solCanSign,
+    connect, signIn, link, SOL_CHAIN, base58, solSend, solSign, solCanSign, signClock,
     // Signs a plain message with the connected wallet of a kind ('evm' or 'solana'): a referral withdrawal.
     signText: (kind, message) => signChallenge({ kind, message }),
   };
