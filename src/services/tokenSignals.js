@@ -5,6 +5,7 @@
  */
 const gt = require('../providers/geckoterminal');
 const { cached } = require('../lib/cache');
+const { tokenLink } = require('./tokenLink');
 
 class TokenSignalsRefused extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -49,7 +50,7 @@ async function tokens({ list = 'trending', chain = 'base' } = {}) {
     rows.push({
       ...p, chain, chain_name: NAMES[chain] || chain,
       signals: poolSignals(p),
-      check: `/token?chain=${chain}&token=${p.token.address}`,
+      check: tokenLink(chain, p.token.address),
       flags_available: true,
     });
   }

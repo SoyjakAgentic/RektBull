@@ -31,7 +31,7 @@ const rpc = require('../providers/rpc');
 const env = require('../config/env');
 const { isOffCurveAddress } = require('@solana/kit');
 
-const CHAINS = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain', solana: 'Solana' };
+const { PAGE_CHAINS: CHAINS } = require('./tokenLink');
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const INCINERATOR = '1nc1nerator11111111111111111111111111111111';

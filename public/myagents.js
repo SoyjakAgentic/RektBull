@@ -12,6 +12,8 @@
   };
   const short = a => (a.length > 14 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
   let chains = Object.keys(CHAINS);
+  // The chains with a token page (src/services/tokenLink.js PAGE_CHAINS).
+  const PAGE_CHAINS = ['base', 'ethereum', 'arbitrum', 'bsc', 'solana'];
 
   function card(a, signedIn, data) {
     const live = signedIn && data;
@@ -55,7 +57,8 @@
     });
     return el('div', { class: 'tokens' },
       a.tokens.length ? el('ul', { class: 'plain' }, ...a.tokens.map((t, i) => el('li', {},
-        el('a', { href: `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}`, class: 'mono' }, `${t.label || short(t.token)}`),
+        // Only the chains with a token page link to it (src/services/tokenLink.js; #257 review).
+        PAGE_CHAINS.includes(t.chain) ? el('a', { href: `/token?chain=${t.chain}&token=${encodeURIComponent(t.token)}`, class: 'mono' }, `${t.label || short(t.token)}`) : el('span', { class: 'mono' }, `${t.label || short(t.token)}`),
         ` on ${CHAINS[t.chain] || t.chain} `,
         el('button', { class: 'link', type: 'button', onclick: e => save(a, { tokens: a.tokens.filter((_, j) => j !== i), tokens_from: a.tokens }, e.target) }, 'Remove')))) : null,
       el('p', { class: 'small muted' }, `${a.tokens.length} of ${a.max_tokens} tokens.`),

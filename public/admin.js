@@ -222,12 +222,13 @@
     const f = d.fees;
     $('dash').replaceChildren(
       el('div', { class: 'tiles' },
-        tile('Trading fees', `$${f.total_usd.toFixed(2)}`, 'credited to signed-in accounts'),
+        tile('Trading fees recorded', `$${f.total_usd.toFixed(2)}`, 'credited to signed-in accounts'),
         tile('Fees paid in tokens', `${f.claim_fees_paid}`, 'claims'),
         tile('AI spend', `$${d.ai.total_usd.toFixed(2)}`, 'estimated at list prices'),
         tile('Accounts', String(d.accounts.total), `${d.accounts.new} new`)),
       el('h3', {}, 'Fees by source'),
       table(['Source', 'Fees', 'USD'], f.by_source.map(x => el('tr', {}, el('td', {}, x.label || x.source), el('td', { class: 'num' }, x.fees), el('td', { class: 'num' }, `$${x.usd.toFixed(2)}`)))),
+      el('p', { class: 'small muted' }, `Not counted: ${f.not_counted}`),
       el('p', { class: 'small muted' }, `AI by day: ${d.ai.by_day.map(x => `${x.day} $${x.usd.toFixed(2)}`).join(', ') || 'none'}.`),
       el('p', { class: 'source' }, `From ${f.source}; ${d.ai.source}.`));
   }
