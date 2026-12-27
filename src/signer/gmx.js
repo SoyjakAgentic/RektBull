@@ -341,6 +341,10 @@ async function signOnce(open, signNow, { account, subaccount, v, g, digest, inte
         const { rows: [had] } = await c.query('SELECT * FROM signer.gmx_signatures WHERE subaccount = $1 AND intent = $2 AND raw IS NOT NULL', [subaccount, intent]);
         if (had) return { had };
       }
+      // This exact transaction (the same nonce and order) signed already, for another intent or none: it's that open,
+      // so it's neither signed nor counted against the 24-hour limit again (a property test's case, seed 1727925097).
+      const { rows: [same] } = await c.query('SELECT 1 FROM signer.gmx_opens WHERE tx_hash = $1', [digest]);
+      if (same) no('This exact open was signed already, for another request: it isn\'t signed or counted twice.', 'already_signed', 409);
       if (!await ledger.gmxTermsStill(c, subaccount, v.terms.issuedAt)) no(`${TERMS_NOT_CURRENT} Newer terms arrived while this was checked.`, 'terms_not_current', 409);
       const used = await ledger.gmxUsedToday(c, account);
       if (used + open.size > v.terms.maxDayUsd * SIZE_SLACK) no(`It would make $${Math.round(used + open.size)} in 24 hours, over the user's $${v.terms.maxDayUsd} a day.`, 'over_day_limit');

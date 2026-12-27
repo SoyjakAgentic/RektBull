@@ -386,6 +386,22 @@ test('#255 review: one transaction per intent: asked again (its answer lost), th
   await assert.rejects(s.ledger.query(`INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, intent) VALUES ($1, $2, '0x00', 'open', '{}', 'gmx:intent-1')`, [s.sub, s.account]), /duplicate key/);
 });
 
+test('the same open under another intent, at the same nonce: refused, never a crash, and counted once', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  // Found by the property test below (seed 1727925097): the same transaction, asked for under a second intent, met the
+  // opens' primary key and crashed the request instead of being refused.
+  const s = await setup(t);
+  await sendTerms(s);
+  const ask = openReq(s, { intent: 'gmx:dup-1' });
+  const first = await gmx.sign(ask);
+  const { rows: [{ n: opens0 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_opens');
+  await assert.rejects(gmx.sign({ ...ask, intent: 'gmx:dup-2' }), refused('already_signed'));
+  const { rows: [{ n: opens1 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_opens');
+  assert.equal(opens1, opens0, 'counted against the 24 hours once');
+  await assert.rejects(gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:dup-2' }), refused('unknown_intent'), 'nothing signed for the second intent');
+  // The first intent still gets its own transaction.
+  assert.equal((await gmx.sign(ask)).tx_hash, first.tx_hash);
+});
+
 test('#255 review: a retry waiting on the account\'s lock while the first signs its intent gets that transaction, never over_day_limit', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   await sendTerms(s, { maxDayUsd: 500 }); // room for one $400 open a day, not two
