@@ -25,7 +25,13 @@
  *      service signs it only on that same position (sixth review; its own test in gmxSignerPolicy.test.js);
  *   k) a stop-loss the signing service kept refusing kept the nonce it had claimed, so the key's other orders waited
  *      behind it, with no end on an active grant: a refusal now gives the claim back, unless an earlier request for
- *      the row went unanswered and may still be signing (seventh review).
+ *      the row went unanswered and may still be signing (seventh review);
+ *   l) that claim was kept for good: a stop-loss refused on an active grant after one unanswered request held the key's
+ *      other orders with no end. Once the unanswered request can't be signing any more (5 minutes, as for a row left
+ *      'sending') and nothing was signed for it, the claim is given back (ninth review);
+ *   m) after Stop, a close whose unanswered request might still be signing was built and signed afresh with the old key:
+ *      stopping promises no new close. It now waits while that request might still be signing, and is then failed as
+ *      unsent (ninth review).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -129,7 +135,7 @@ test('#260 review d: a row claimed under a key stays with it when the account tu
     const done = await T.intent(open.id);
     node.head = Number(done.exec_block) - 1;
     const [stop] = (await T.intents('stop')).filter(s => s.close_of === open.id);
-    await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = 7, tx_hash = NULL, sent_at = NULL WHERE id = $1`, [stop.id]);
+    await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = 7, unanswered_at = now(), tx_hash = NULL, sent_at = NULL WHERE id = $1`, [stop.id]);
     T.signer.intents.delete(`gmx:${stop.id}`);
     // The user stops, and turns automatic trading on again in the same wallet.
     await auto.stop(acct);
@@ -341,7 +347,7 @@ test('#260 review k: a stop-loss the signing service keeps refusing doesn\'t hol
     // be signing. (The close above is set aside as never sent, so the stop-loss isn't waiting on it but reaches the
     // signing service and is refused there.)
     await db.query(`UPDATE gmx_auto_intents SET status = 'failed', charged = NULL, finished_at = now() WHERE id = $1`, [close.id]);
-    await db.query(`UPDATE gmx_auto_intents SET nonce = 3, tried_at = now() - interval '10 minutes' WHERE id = $1`, [stop.id]);
+    await db.query(`UPDATE gmx_auto_intents SET nonce = 3, unanswered_at = now(), tried_at = now() - interval '10 minutes' WHERE id = $1`, [stop.id]);
     await T.ready();
     const before = refusedStops;
     await auto.tick();
@@ -350,4 +356,49 @@ test('#260 review k: a stop-loss the signing service keeps refusing doesn\'t hol
     assert.equal(s2.status, 'queued', `waits (${s2.error})`);
     assert.notEqual(s2.nonce, null, 'claimed before with no answer: the claim is kept');
   } finally { signer.refuse = null; }
+});
+
+test('#260 review l: an unanswered request\'s claim is given back once it can\'t be signing any more', { skip }, async () => {
+  const { auto, db, signer } = T;
+  const acct = await T.freshDb();
+  const { close, stop } = await closing(acct, 'b4');
+  await T.ready();
+  let refusedStops = 0;
+  signer.refuse = req => (req.kind === 'stop' ? (refusedStops++, 'A stop-loss refused for this test.') : null);
+  try {
+    // Its request went unanswered six minutes ago, and the signing service signed nothing for it.
+    await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = 3, unanswered_at = now() - interval '6 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    await auto.tick();
+    assert.ok(refusedStops > 0, 'the stop-loss reached the signing service');
+    const s = await T.intent(stop.id);
+    assert.equal(s.status, 'queued', `the stop-loss waits (${s.error})`);
+    assert.equal(s.nonce, null, 'the claim is given back');
+    const c = await T.intent(close.id);
+    assert.ok(['sent', 'done'].includes(c.status), `the close isn't held behind it (${c.status}, ${c.error})`);
+  } finally { signer.refuse = null; }
+});
+
+test('#260 review m: after Stop, a close whose request went unanswered isn\'t signed afresh, and is then failed as unsent', { skip }, async () => {
+  const { auto, db, signer } = T;
+  const acct = await T.freshDb();
+  const { close } = await closing(acct, 'b5');
+  // Claimed, and its request to the signing service went unanswered: nothing signed for it (yet).
+  await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = 7, unanswered_at = now(), tried_at = now() WHERE id = $1`, [close.id]);
+  signer.intents.delete(`gmx:${close.id}`);
+  await auto.stop(acct);
+  const before = signer.signed.filter(r => r.kind === 'close').length;
+  await T.ready();
+  await auto.tick();
+  assert.equal(signer.signed.filter(r => r.kind === 'close').length, before, 'no close signed afresh after Stop');
+  const c = await T.intent(close.id);
+  assert.equal(c.status, 'queued', `it waits while its request might still be signing (${c.error})`);
+  // Six minutes on, that request can't be signing any more: it's failed as unsent, closing nothing of the copy.
+  await db.query(`UPDATE gmx_auto_intents SET unanswered_at = now() - interval '6 minutes' WHERE id = $1`, [close.id]);
+  await T.ready();
+  await auto.tick();
+  const c2 = await T.intent(close.id);
+  assert.equal(c2.status, 'failed', `failed as unsent (${c2.error})`);
+  assert.equal(c2.charged, null, 'an unsent close closes nothing of the copy');
+  assert.equal(signer.signed.filter(r => r.kind === 'close').length, before, 'never signed');
 });

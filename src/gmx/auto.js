@@ -52,6 +52,7 @@ const EXECUTION_WAIT_MS = DAY; // GMX's keepers normally execute in seconds; pas
 const PENDING_MS = DAY; // a grant prepared and never approved ends after a day
 const INDEXER_LAG_BLOCKS = 40; // about 10 seconds of Arbitrum blocks
 const LOGS_ONLY_BLOCKS = 10000; // about 40 minutes of Arbitrum blocks: read from the chain's own logs alone when the indexer is behind
+const SIGNING_MS = 5 * 60 * 1000; // a request to the signing service still unanswered this long is no longer signing
 const STOP_HOLD_MS = 5 * 60 * 1000; // a copy's stop-loss waiting this long holds up the account's new opens
 const LOCK_ID = 727071; // one trade service sends at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727072;
@@ -700,6 +701,17 @@ async function execute(row) {
     } catch (err) {
       return later(row, `Waiting: ${err.message}`);
     }
+    // Nothing signed for it. While its unanswered request could still be signing, it keeps its claim (and a close under a
+    // grant that ended waits rather than being signed afresh: stopping sends no new close). Once that request can't be
+    // signing any more (SIGNING_MS, as for a row left 'sending'), the claim is given back, so it never holds the key's
+    // other orders for good, and it goes on as an unclaimed row: moved to the grant now on, or failed as unsent (#260 review).
+    if (row.unanswered_at && Date.now() - new Date(row.unanswered_at).getTime() < SIGNING_MS) {
+      if (row.kind === 'close' && g.status !== 'active') return later(row, 'Waiting: an earlier request to sign it went unanswered, and it may still be signed.');
+    } else {
+      const { rows: [freed] } = await db.query(`UPDATE gmx_auto_intents SET nonce = NULL, unanswered_at = NULL WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id]);
+      if (!freed) return { id: row.id, status: 'skipped' };
+      row = freed;
+    }
   }
   const age = Date.now() - new Date(row.created_at).getTime();
   if (lower(g.account_wallet) !== g.wallet) {
@@ -821,7 +833,8 @@ async function execute(row) {
 
   const held = await nonceHeld(row, g, gas.nonce);
   if (held) return later(row, `Waiting: ${held}.`);
-  // Claimed before, its answer never came: that request may still be signing, so the row keeps its claim on the key.
+  // Claimed before, its answer never came, within SIGNING_MS: that request may still be signing, so the row keeps its
+  // claim on the key (a claim older than that was given back above).
   const unsure = row.nonce !== null && row.nonce !== undefined;
   const { rows: [claimed] } = await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = $2, tried_at = now() WHERE id = $1 AND status = 'queued' RETURNING id`, [row.id, gas.nonce]);
   if (!claimed) return { id: row.id, status: 'skipped' };
@@ -837,6 +850,8 @@ async function execute(row) {
       await db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = NULL, error = $2, tried_at = now() WHERE id = $1 AND status = 'sending'`, [row.id, `Waiting: ${err.message}`]);
       return { id: row.id, status: 'queued', error: `Waiting: ${err.message}` };
     }
+    // No answer: the request may still be signing, from now until SIGNING_MS on.
+    if (!err.refused) await db.query('UPDATE gmx_auto_intents SET unanswered_at = now() WHERE id = $1', [row.id]);
     return later(row, `Waiting: ${err.message}`);
   }
   // The signing service sent it already (it keeps what it signs: this service never holds a signed transaction).

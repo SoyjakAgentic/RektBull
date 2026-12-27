@@ -356,8 +356,10 @@ ever sent again by the signing service, as it was signed (above). The node's pen
 transaction the node hasn't got (the signing service answered `sent: false`, keeping it): so before each order, the
 key's own rows are checked too, and one of them signed and unmined at that nonce or after (or claimed and not yet read
 back) is sent again first while this one waits. A row the signing service refused outright gives its claim back, unless
-an earlier request for it went unanswered (that one may still be signing): so a stop-loss it keeps refusing never holds
-the key's other orders behind it. Only an open no longer pushed (its signal stale, or its grant ended) may
+an earlier request for it went unanswered within the last 5 minutes (that one may still be signing). Past that, with
+nothing signed for it, the claim is given back too, as for a row left mid-signing. So no order holds the key's other
+orders behind it for good, and after Stop a close whose request went unanswered is never signed afresh: it waits out
+those minutes and is then failed as unsent. Only an open no longer pushed (its signal stale, or its grant ended) may
 be replaced at its nonce, as above. The receipt gives GMX's
 order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
 execute a market order in full or cancel it, with its reason). An executed order and what follows from it (the copy's
