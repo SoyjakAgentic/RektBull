@@ -21,7 +21,6 @@ const usd = v => {
   const [d, s] = a >= 1e9 ? [1e9, 'B'] : a >= 1e6 ? [1e6, 'M'] : a >= 1e3 ? [1e3, 'K'] : [1, ''];
   return `$${(v / d).toLocaleString('en-US', { maximumFractionDigits: d === 1 ? 0 : 1 })}${s}`;
 };
-const pct = v => (v === null || v === undefined ? null : `${v >= 0 ? 'up' : 'down'} ${Math.abs(v).toLocaleString('en-US', { maximumFractionDigits: 1 })}%`);
 const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 const day = iso => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 
@@ -39,33 +38,6 @@ const FACTS = {
     if (top) out.push({ text: `The costliest way in over 90 days: ${top.technique}, ${usd(top.lost_usd)} across ${plural(top.count, 'hack')}.`, source: r.source });
     if (latest) out.push({ text: `The latest weekly digest covers the week of ${day(latest.week_start)}.`, source: 'RektBull Research', href: `/research/${latest.week_start}` });
     return out;
-  },
-  async '/markets'() {
-    const markets = require('../services/markets');
-    const [o, s] = await Promise.all([markets.overview(), markets.stablecoinList().catch(() => null)]);
-    const out = [];
-    if (o.tvl) out.push({ text: `Money locked in DeFi: ${usd(o.tvl.usd)}${pct(o.tvl.change_7d_pct) ? `, ${pct(o.tvl.change_7d_pct)} on the week` : ''}.`, source: o.sources.tvl });
-    if (o.dex_volume) out.push({ text: `DEX trading in the last 24 hours: ${usd(o.dex_volume.usd_24h)}.`, source: o.sources.dex_volume });
-    if (o.fees) out.push({ text: `Fees users paid in the last 24 hours: ${usd(o.fees.usd_24h)}.`, source: o.sources.fees });
-    if (o.stablecoins) out.push({ text: `US dollar stablecoins: ${usd(o.stablecoins.usd)} in all${pct(o.stablecoins.change_7d_pct) ? `, ${pct(o.stablecoins.change_7d_pct)} on the week` : ''}.`, source: o.sources.stablecoins });
-    if (s) {
-      const flagged = s.stablecoins.filter(c => c.signals.some(x => x.level !== 'ok'));
-      out.push({ text: flagged.length ? `${plural(flagged.length, 'stablecoin')} flagged (off peg by over 0.5%, or supply down 10% in a week): ${flagged.slice(0, 4).map(c => c.symbol).join(', ')}${flagged.length > 4 ? ' and more' : ''}.` : 'No large US dollar stablecoin is off its peg by over 0.5%, or down 10% in supply on the week.', source: s.source });
-    }
-    return out;
-  },
-  async '/agents'() {
-    const r = await require('../services/agents').x402Services({ limit: 3 });
-    const out = [{ text: `${plural(r.total, 'x402 service')} had 5 or more different payers in the last 30 days, from the busiest ${r.read.endpoints.toLocaleString('en-US')} of ${(r.read.listed || 0).toLocaleString('en-US')} listed endpoints.`, source: r.source }];
-    if (r.services.length) out.push({ text: `Most used by different payers: ${r.services.map(s => `${s.name} (${s.payers_30d.toLocaleString('en-US')})`).join(', ')}.`, source: r.source });
-    return out;
-  },
-  async '/discover'() {
-    const r = await require('../services/discover').dapps({ sort: 'tvl', limit: 5 });
-    return [
-      { text: `Largest dapps by money locked: ${r.dapps.map(d => `${d.name} (${usd(d.tvl_usd)})`).join(', ')}.`, source: 'DefiLlama protocols' },
-      { text: `${plural(r.total, 'dapp')} tracked, each with its hack and audit record.`, source: 'DefiLlama protocols and hacks' },
-    ];
   },
 };
 

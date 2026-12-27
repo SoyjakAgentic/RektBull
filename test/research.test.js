@@ -26,32 +26,16 @@ const HACKS = [
   H('2026-10-20', 'Older Pool', null, 'Oracle Manipulation'),
   H('2026-06-01', 'Last Summer', 2e7, 'Oracle Manipulation'),
 ];
-const stubDesks = ({ failCampaigns = false } = {}) => {
+const stubDesks = ({ failPegs = false } = {}) => {
   llama.hackList = async () => HACKS;
-  require('../src/services/markets').overview = async () => ({ tvl: { usd: 85e9, change_7d_pct: -0.9 }, dex_volume: { usd_24h: 8.3e9 }, fees: { usd_24h: 6.65e7 }, stablecoins: { usd: 295.2e9, change_7d_pct: -2.1 }, not_checked: [], sources: { tvl: 'DefiLlama TVL', dex_volume: 'DefiLlama DEX volumes', fees: 'DefiLlama fees', stablecoins: 'DefiLlama stablecoins' } });
-  require('../src/services/markets').stablecoinList = async () => ({ source: 'DefiLlama stablecoins', stablecoins: [
+  require('../src/research/marketFacts').overview = async () => ({ tvl: { usd: 85e9, change_7d_pct: -0.9 }, dex_volume: { usd_24h: 8.3e9 }, fees: { usd_24h: 6.65e7 }, stablecoins: { usd: 295.2e9, change_7d_pct: -2.1 }, not_checked: [], sources: { tvl: 'DefiLlama TVL', dex_volume: 'DefiLlama DEX volumes', fees: 'DefiLlama fees', stablecoins: 'DefiLlama stablecoins' } });
+  require('../src/research/marketFacts').stablecoinList = async () => {
+    if (failPegs) throw new Error('DefiLlama didn\'t answer');
+    return { source: 'DefiLlama stablecoins', stablecoins: [
     { symbol: 'USDT', supply_usd: 178e9, signals: [{ level: 'ok', text: 'On its peg' }] },
     { symbol: 'USDD', supply_usd: 1.5e9, signals: [{ level: 'warn', text: 'Supply down 14% in a week (holders redeeming or leaving)' }] },
-  ] });
-  require('../src/services/discover').dapps = async () => ({ dapps: [
-    { name: 'Falling Bridge', category: 'Bridge', tvl_usd: 5.3e8, change_7d_pct: -16.6 },
-    { name: 'Rising Lend', category: 'Lending', tvl_usd: 5.6e9, change_7d_pct: 11.8 },
-    { name: 'Flat Dex', category: 'Dexs', tvl_usd: 9e8, change_7d_pct: 1 },
-  ] });
-  const C = (name, started, extra) => ({ name, chain_name: 'Base', action_label: 'Lend', apr_pct: 2.5, tvl_usd: 4.6e8, started_at: started, signals: [], ...extra });
-  require('../src/services/opportunities').campaigns = async () => {
-    if (failCampaigns) throw new Error('Merkl didn\'t answer');
-    return { total: 197, campaigns: [C('Supply USDC', '2026-09-01T00:00:00.000Z'), C('New Pool', '2026-10-28T10:00:00.000Z', { action_label: 'Provide liquidity', apr_pct: 31, tvl_usd: 6e5, signals: [{ level: 'bad', text: 'Hacked before, $2M lost' }] })] };
+  ] };
   };
-  require('../src/yield/rates').listRates = async () => [
-    { asset: 'USDC', name: 'Aave', chain_label: 'Base', apy_pct: 4.1, supply_open: true, source: 'Aave v3 onchain' },
-    { asset: 'USDC', name: 'Closed Vault', chain_label: 'Base', apy_pct: 9, supply_open: false },
-    { asset: 'USDT', name: 'Compound', chain_label: 'Arbitrum', apy_pct: 3.2, supply_open: true },
-  ];
-  const governors = require('../src/services/governors');
-  governors.REGISTRY.splice(0, governors.REGISTRY.length, { chain: 'ethereum', address: '0x' + '11'.repeat(20), name: 'Test DAO' });
-  governors.readGovernor = async () => ({ chain: 'ethereum' });
-  governors.openProposals = async () => [{ state: 'Active', title: 'Fund the grants program', hours_left: 30, deadline: { at: '2026-11-06T12:00:00.000Z', estimated: true } }, { state: 'Pending', title: 'Not open yet' }];
 };
 
 test('lastWeek: the Monday-to-Monday week (UTC) just ended', () => {
@@ -75,28 +59,19 @@ test('hack tracker: totals per period, techniques by amount, a filter; unrecorde
 });
 
 test('the digest\'s facts: each with its source; a part that fails is named', async () => {
-  stubDesks({ failCampaigns: true });
+  stubDesks({ failPegs: true });
   const w = research.lastWeek(new Date(NOW));
   const f = await research.gatherFacts(w.start, w.end);
   const texts = f.items.map(i => i.text);
   assert.equal(texts[0], '3 exploits recorded, $6.4B lost in all', 'the week\'s hacks only (26 Oct to 2 Nov)');
   assert.ok(texts.includes('Small Vault (2026-10-27): $1M lost, Withdrawal Logic Flaw; $500K returned; Ethereum'));
-  assert.ok(texts.includes('USDD ($1.5B supply): Supply down 14% in a week (holders redeeming or leaving)'));
-  assert.ok(!texts.some(t => t.startsWith('USDT')), 'a stablecoin on its peg isn\'t news');
-  assert.ok(texts.includes('Falling Bridge (Bridge): TVL $530M, down 16.6% on the week'));
-  assert.ok(texts.includes('Rising Lend (Lending): TVL $5.6B, up 11.8% on the week'));
-  assert.ok(!texts.some(t => t.startsWith('Flat Dex')), 'a small move isn\'t news');
-  assert.ok(texts.includes('Highest USDC supply rate among the venues RektBull reads: Aave on Base, 4.1% a year (it changes with demand)'), 'a venue closed to deposits isn\'t the best rate');
-  assert.ok(texts.includes('Test DAO vote open: "Fund the grants program", closing 2026-11-06 (estimated)'));
-  assert.ok(!texts.some(t => t.includes('Not open yet')));
   for (const i of f.items) assert.ok(i.source, `"${i.text}" names its source`);
-  assert.deepEqual(f.not_checked, [{ check: 'reward campaigns', reason: 'Merkl didn\'t answer' }]);
+  assert.deepEqual(f.not_checked, [{ check: 'stablecoin pegs', reason: 'DefiLlama didn\'t answer' }]);
 
   stubDesks();
-  const o = (await research.gatherFacts(w.start, w.end)).items.filter(i => i.section === 'Opportunities').map(i => i.text);
-  assert.equal(o[0], '197 live reward campaigns with $50K or more in them on RektBull\'s six chains, 1 of them started this week');
-  assert.equal(o[1], 'New: New Pool (Base, provide liquidity): 31% extra rewards a year, $600K in it. Note: Hacked before, $2M lost.', 'a bad signal goes with it');
-  assert.equal(o[2], 'Supply USDC (Base, lend): 2.5% extra rewards a year, $460M in it.');
+  const g = (await research.gatherFacts(w.start, w.end)).items.map(i => i.text);
+  assert.ok(g.includes('USDD ($1.5B supply): Supply down 14% in a week (holders redeeming or leaving)'));
+  assert.ok(!g.some(t => t.startsWith('USDT')), 'a stablecoin on its peg isn\'t news');
 });
 
 test('the writer is told to use only the facts, cite them, and never predict or recommend; the fact-check removes what they don\'t support', async () => {

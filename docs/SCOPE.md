@@ -57,9 +57,7 @@ finds or saves**, and show that figure in the result.
 | Protect | **Approval cleanup** (every open token, NFT and Permit2 permission on six chains, rated with sources, value at risk, revokes prepared for the wallet to sign) | 5 points or $1; free preview | ✅ built, on `/safety` |
 | Protect | **Risk monitor**: up to 3 wallets checked daily for new risky approvals, flagged spenders, upgraded spender contracts, stablecoin depegs; alerts by Telegram, email and browser notifications | in Safety Pro | ✅ built, on `/safety` |
 | Find | **Airdrop and unclaimed-funds finder**: Merkl rewards on six chains and Merkle airdrops RektBull checked, each verified onchain; claims prepared for the wallet to sign | Check free; 5% of what's claimed, in the claimed tokens | ✅ built, on `/find` |
-| Find | **Yield proposals**: Aave v3, Compound v3 and Spark sUSDC on Ethereum, Base and Arbitrum, rates read onchain; moves that pass the rules, prepared for the wallet to sign; risk alerts | In Safety Pro; 0.1% of each move | ✅ built, on `/find`; automatic rebalancing built and switched off ([YIELD_ROUTER.md](YIELD_ROUTER.md)) |
 | Save | Tax and profit report | $29–99 / year | after paid data |
-| Save | **Governance assistant**: the Snapshot votes and on-chain governor proposals (OpenZeppelin Governor, Compound Bravo) a wallet can cast, its voting power, summaries of each proposal's own text (never a recommendation), votes signed by the wallet; alerts when a vote opens or closes | Free check and voting; summary 1 point or $0.10; alerts in Safety Pro | ✅ built, on `/governance`, with on-chain votes and delegation sent from the wallet |
 | Business | Sybil filtering for airdrops, team reports, contract monitoring, pre-audit check | $49–5k | after paid data |
 
 **Free:** rankings, safety-score summaries, the airdrop and rewards check,
@@ -82,26 +80,23 @@ Details: [PAYMENTS.md](PAYMENTS.md).
 
 ## 5. Site structure (target)
 
-Built so far: **Home** (`/`, the ask box and the free wallet checkup), **Discover**
-(`/discover`: rankings with safety facts, trending and new tokens), **Markets**
-(`/markets`: DeFi today, stablecoin pegs, RWA, prediction markets, largest tokens),
-**Opportunities** (`/opportunities`: a wallet's own, live reward campaigns; Find money and
-Governance sit under it in the menu), **Portfolio** (`/portfolio`: holdings on six chains with
-the facts on each), **Research** (`/research`: the hack tracker and the weekly digest, reviewed by the owner before it's published, and by email), **Agents** (`/agents`: x402 services ranked by real payers with signals, and the AI-agent protocols), **Developers** (`/developers`: the MCP server at `/mcp`, the API reference and OpenAPI, x402 prices), Safety
-(`/safety`), Find money (`/find`, under Opportunities), Trade (`/trade`),
-Governance (`/governance`, under Opportunities), the pre-sign check
-(`/extension`). Every page shares one header and footer (`src/pages/`).
+Built so far: **Home** (`/`, the ask box and the free wallet checkup), **Trade** (`/trade`, with
+Perps, Aster, GMX and Predictions under it in the menu), **Launches** (`/launches`), **AI agents**
+(`/agents`), **Portfolio** (`/portfolio`: holdings on six chains with the facts on each), **Find money**
+(`/find`), **Research** (`/research`: the hack tracker and the weekly digest, reviewed by the owner before
+it's published, and by email), **Safety** (`/safety`) and the pre-sign check (`/extension`). Every page
+shares one header and footer (`src/pages/`). Discover, Markets, Opportunities, Governance, yield, the
+Developer API and the MCP server were removed (26 December 2026) to keep RektBull on trading.
 
 ```
 Home
-├── Discover        rankings, trending, new launches, categories, chains
-├── Agents          x402 services (real payers, signals), AI-agent protocols
-├── Markets         DeFi/TVL, stablecoins, RWA, prediction markets, tokens
-├── Safety          token checks, risk scores, exploit tracker, approval cleanup
-├── Opportunities   airdrops, points programs, governance votes
+├── Trade           swaps, perps (Hyperliquid, Aster, GMX), predictions, automatic and copy trading
+├── Launches        new launches, graduations, launch checks
+├── AI agents       your agents, and agents for communities
 ├── Portfolio       wallet tracking with agent alerts and proposals
+├── Find money      airdrops and unclaimed rewards
 ├── Research        Hack tracker, weekly digest (owner-reviewed) and newsletter
-└── Developers      API reference, MCP server (/mcp), x402 pricing
+└── Safety          token checks, risk scores, approval cleanup
 ```
 
 ## 6. Roadmap
@@ -136,7 +131,7 @@ something more worth doing.
 | **Now (this repo)** | API service; wallet sign-in; credits, USDT/USDC top-ups, passes, x402; token quick check and report; free-plan provider layer; tests and CI |
 | **Next** | Website (Safety pages first: token check UI, then approval cleanup and pre-sign check); listing pages for 5 chains; safety score v1; airdrop checker |
 | **v1** | Filtered activity (sybil/wash filter), onchain-agents hub, stablecoin and RWA pages, position risk monitor |
-| **v2** | Public API, MCP server, DePIN and prediction-market hubs, governance hub, project listing console |
+| **v2** | DePIN and prediction-market hubs, project listing console (the public API, MCP server and governance hub were dropped, 26 December 2026) |
 | **v3** | Embeddable widgets, wallet reputation, weekly research digests |
 
 ## 7. Open questions
@@ -149,5 +144,5 @@ something more worth doing.
 3. **Solana payments.** USDC on Solana (x402 is widely used there) is planned
    but not built; Solana is covered for token checks only.
 4. **How open the safety-score method is.** Fully open builds trust, but makes it easier to game.
-5. **Legal review** before yield proposals or vote recommendations: in some
+5. **Legal review** before AI trade proposals and forecasts go live: in some
    places they may count as investment advice.

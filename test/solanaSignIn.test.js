@@ -102,7 +102,7 @@ test('accounts: sign in with Solana or EVM, link the other, unlink, and EVM-only
   assert.equal(me.status, 200);
   assert.deepEqual([me.body.account.wallet, me.body.account.solana_wallet], [null, sol.address]);
   assert.equal(me.body.points.allowance, 30, 'a Solana wallet with history gets the full allowance');
-  for (const [m, p] of [['POST', '/v1/trading/preview'], ['POST', '/v1/trading/trades'], ['GET', '/v1/trading/auto/setup?chain=base'], ['POST', '/v1/yield/auto/permissions']]) {
+  for (const [m, p] of [['POST', '/v1/trading/preview'], ['POST', '/v1/trading/trades'], ['GET', '/v1/trading/auto/setup?chain=base']]) {
     const r = await call(token, m, p, m === 'GET' ? undefined : {});
     assert.equal(r.status, 409, `${m} ${p}`);
     assert.equal(r.body.error, 'evm_wallet_required');

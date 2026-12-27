@@ -177,38 +177,6 @@ const PAGES = {
       ['Which chains and what does it cost?', 'Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain and Solana. The agent is part of Safety Pro; a single launch check is {{points:launch_check}} free points or {{price:launch_check}} on the Safety page.'],
     ],
   },
-  dao_votes: {
-    title: 'DAO Vote Alert Agent: Snapshot and Onchain | RektBull',
-    description: 'An AI agent that alerts you when a DAO vote opens that your wallet can cast, and a day before it closes, on Snapshot and onchain governors.',
-    lead: 'never miss a vote you can cast',
-    checks: [
-      ['Proposals open in the DAOs your wallets can vote in', 'Snapshot\'s hub, and OpenZeppelin and Compound governors read onchain'],
-      ['Your voting power, and whether you\'ve voted', 'Snapshot, and the governor contracts'],
-      ['Tokens counting for nobody because they aren\'t delegated', 'The token contracts, read onchain'],
-    ],
-    faq: [
-      ['Does it vote for me?', 'No. It tells you when a vote opens and before it closes. You vote from your own wallet, and RektBull never recommends a choice.'],
-      ['Can it explain a proposal?', 'Yes: a plain-English summary written from the proposal\'s own text, with what it would change and what money and powers it moves. With Safety Pro it comes out of your AI allowance.'],
-      ['What does it cost?', 'The alerts are part of Safety Pro. Checking your votes and voting are free on the Governance page.'],
-    ],
-  },
-  yield_watch: {
-    title: 'DeFi Exploit Alert Agent for Lending Positions | RektBull',
-    description: 'An AI agent that watches your Aave v3, Compound v3 and Spark positions every 5 minutes for exploits, runs, paused withdrawals and depegs, and alerts you.',
-    lead: 'your lending positions, watched every 5 minutes',
-    checks: [
-      ['Money leaving a market fast: a sign of an exploit or a run', 'Each venue\'s own contracts, read onchain every 5 minutes'],
-      ['A market so borrowed that withdrawals may stop', 'Each venue\'s contracts'],
-      ['Withdrawals paused by the protocol', 'Each venue\'s contracts'],
-      ['What a deposit is worth falling, which shouldn\'t happen', 'Each venue\'s contracts'],
-      ['A stablecoin trading below its peg', 'Each chain\'s Aave oracle'],
-    ],
-    faq: [
-      ['Will it withdraw my money for me?', 'No. It alerts you, with "withdraw now" when it\'s critical, and the withdrawal is prepared for your own wallet to sign.'],
-      ['Which lending venues does it watch?', 'Aave v3, Compound v3 and Spark, on Ethereum, Base and Arbitrum, for the wallets you watch.'],
-      ['What does it cost?', 'It\'s part of Safety Pro ({{price:pro_30d}} for 30 days).'],
-    ],
-  },
   group_guard: {
     title: 'Telegram Anti-Scam Bot for Crypto Groups | RektBull',
     description: 'A free Telegram bot for crypto groups: removes known phishing links, warns about fake sites and contracts, and flags admin impersonators. Every warning sourced.',

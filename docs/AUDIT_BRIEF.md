@@ -10,12 +10,11 @@ fixed or explicitly accepted.*
 |---|---|---|
 | `contracts/contracts/RektBullTradeRouter.sol` | 256 | 381 |
 | `contracts/contracts/RektBullSafeModule.sol` | 70 | 126 |
-| `contracts/contracts/RektBullYieldRouter.sol` (automatic yield rebalancing; [YIELD_ROUTER.md](YIELD_ROUTER.md) states its guarantees, `contracts/test/yieldRouter.test.js` tries to break them on a Base mainnet fork; the pre-audit fixes of 12 November 2026, the best-venue rule for deposits, the fee-free redeposit window and the Aave health-factor floor, and the accepted rate-manipulation risk are in YIELD_ROUTER.md) | — | ~310 |
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
 | `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; their trades on DEX pools and launchpads beyond pump.fun (Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC, with a second key's Ed25519 signature on every trade; added 3 December 2026) are in BUDGET_ORDERS.md "Solana DEX pools and launchpads" and `tests/dex.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
 | `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains and `DexBudgets.invariant.t.sol` tries to break them; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
-| **Total** | **326 + the Yield and Meme Routers** | |
+| **Total** | **326 + the Meme Router** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
   freeze when the audit is booked).
@@ -32,7 +31,6 @@ fixed or explicitly accepted.*
   - Safe 1.4.1.
   - Coinbase Smart Wallet and Coinbase's Spend Permission Manager.
   - 0x's AllowanceHolder.
-  - Aave v3, Compound v3 and Spark's sUSDC vaults (the Yield Router's venues).
   - Chainlink feeds.
   - Test mocks (`contracts/contracts/test/Mocks.sol`).
   - `contracts/contracts/SignInCheck6492.sol`: optional, low priority. It is
@@ -220,8 +218,8 @@ npm test        # 53 tests on a fork of Base Sepolia
 - `test/signInCheck.test.js`: 7 tests for the sign-in check (optional scope).
 - `../test/autonomous.e2e.js`: the off-chain service driving all three wallets
   end to end on a fork. Context only; the service is out of scope.
-- `test/*.invariant.t.sol`: invariant suites (Trade Router, Safe Module, Yield
-  Router, Meme Router, Meme Budgets, DEX Budgets), run by `npm test` under
+- `test/*.invariant.t.sol`: invariant suites (Trade Router, Safe Module,
+  Meme Router, Meme Budgets, DEX Budgets), run by `npm test` under
   Hardhat's fuzzer and in CI under Medusa too (`fuzz/medusa/`, made from the
   suites by `scripts/medusa.mjs`). `fuzz/halmos/`: Halmos's symbolic checks of
   the budgets' limits. See [SECURITY_SCANNING.md](SECURITY_SCANNING.md),
@@ -289,7 +287,7 @@ and USDT's approval behaviour on Ethereum (the router uses SafeERC20's
 ## 8. Changes since the November 2026 audit
 
 The November 2026 audit covered the **Trade Router** (at commit `31c9c8c`)
-and the **Yield Router** (the owner, 12 November 2026). The **Safe Module**
+and the Yield Router (since removed, with automatic yield). The **Safe Module**
 was not covered. Before any deployment, the next engagement should cover:
 
 - **Trade Router, finding H-1 (High), fixed.** Found by the pre-audit checks
@@ -305,9 +303,6 @@ was not covered. Before any deployment, the next engagement should cover:
   itself" in `contracts/test/breakIt.test.js`. Please review the fix and the
   rest of the exemption logic again.
 - **Safe Module:** the whole contract (81 lines), never audited.
-- **Yield Router:** the pre-audit fixes listed in section 1 (the best-venue
-  rule for deposits, the fee-free redeposit window, the Aave health-factor
-  floor), and the accepted rate-manipulation risk in YIELD_ROUTER.md.
 - **Meme Router:** the whole contract, new.
 - **Solana order program:** the whole program, new (SOLANA_ORDERS.md), if
   the same firm covers Solana, **with budgets** (BUDGET_ORDERS.md, added 28
@@ -362,12 +357,6 @@ asserts the safe behaviour. No Critical or High finding. Please review each fix.
 | | L-2 A trade worth under 1e-8 USD had no price floor | Zero-size and zero-value trades refused | `test_L2_dustAndZeroTradesAreRefused` |
 | | L-3 Chainlink min/max answers unchecked | Deploy pre-flight requires each price ≥ 10× the aggregator's minimum and ≥ 3% under its maximum. **Known bound:** the USDC and USDT feeds cap at $1.05, live only if the coin trades above $1.05 | `routerDeploy.test.js` (real feeds) |
 | | I-2, I-3 A token could be a venue; duplicate tokens; no onchain cap on a grant | Constructor refuses both; `validUntil` at most 30 days (`MAX_GRANT`) | I2, I3 tests |
-| Yield Router | **M-1** A flash loan defeats the "pays more" rule within a transaction: a hacked key churned a user daily, 0.1% each time | The same money pays at most once per fee period (`FEE_COOLDOWN`, the user's break-even: `FEE_BPS / MIN_GAIN_BPS` of a year, 36.5 days): moves of money that has paid are free in the period (refined by the re-review below) | `yieldRouterAudit.test.js` M-1; `invariant_eachUnitPaysOncePerPeriod` |
-| | L-1 Rates were only compared before a move or deposit | Both checked again after it (on Base's real markets this alone refuses the flash churn) | as above |
-| | L-2 The health-factor floor blocked exits that don't lower health | Refuses only a withdrawal that lowers the health factor and ends under 1.5 | L-2 test |
-| | L-3 One 1-unit withdrawal made every deposit fee-free for a week | A fee-free credit per account and asset, up to what was withdrawn (now only paid money: re-review L2) | re-review L1/L2 test; `invariant_creditOnlyFromPaidMoney` |
-| | L-5 The rate rule favours a venue in distress (100% utilisation) | No deposit or move into a venue paying over `MAX_RATE` (25% APR) | yieldRouter.test.js |
-| | I-1, I-3 Venues not validated; one reverting rate source blocked deposits | Constructor checks aToken / Comet base token / vault asset; a failing rate source is skipped | fork tests |
 | Meme Router | **M-1** A token listed as a venue would let anyone drain approvals of it (anyone can fill their own order) | Constructor refuses the wrapped native and base assets as venues; orders can't trade a venue. Deployment requirement: no venue may answer as a token (pre-flight, when the deploy script is written) | `memeRouterAudit.test.js` M-1 |
 | | M-2 A hacked executor can fill a floor order at its floor while the market is higher | The documented worst case; stated plainly in MEME_ROUTER.md | M-2 test checks the bound |
 | | L-1 Orders signed by an account that later gains code (EIP-7702) stopped being fillable | ECDSA first, then EIP-1271 | L-1 test |
@@ -390,14 +379,10 @@ reproduced before anything was changed; each fix has a regression test.
 
 | Contract | Finding | What changed | Regression test |
 |---|---|---|---|
-| Yield Router | L1 A dust deposit (fee: 1 unit) made every later deposit and move fee-free for the whole period | Fees are on money: within a period the router keeps the account's paid money in positions (`paidHeld`). A deposit pays on new money, a move is free up to `paidHeld` and pays on the rest, and an amount whose fee rounds to 0 counts as nothing | `yieldRouterAudit.test.js` re-review L1/L2; `invariant_eachUnitPaysOncePerPeriod` |
-| | L2 The redeposit credit could be inflated by withdrawing money supplied to the venue directly, and never expired if topped up | A withdrawal only turns the paid money it takes out into credit, and the credit ends with the fee period | as above; `invariant_creditOnlyFromPaidMoney` |
-| | L3 One venue above `MAX_RATE` (in distress) blocked every deposit of its asset | `_bestRate` skips rates above `MAX_RATE` | `test_distressedVenueDoesNotBlockDeposits` |
-| | L4 No floor on `FEE_COOLDOWN`: other settings could shorten it below a permission, or make every move impossible | Constructor refuses a cooldown under 30 days (unless the fee is 0) and a minimum gain of 25% or more; `setLimits` at most 30 days ahead (`MAX_GRANT`) | `test_settingsThatBreakTheFeeBoundCantBeDeployed` |
 | Trade Router | N-1 The "twice the limit in a day" disclosure was wrong: credits build across days, so one sale can be far over the daily and per-trade limits | Disclosure corrected (permission screen, SESSION_KEYS.md): over a grant, up to twice (days × daily limit); one sale of everything bought can exceed both limits | (wording) |
 | | N-2 Moving bought tokens out doesn't reduce what may be sold exempt within the grant | Accepted and documented: bounded by the grant's buys, each sale still price-checked | (wording) |
 | | N-3 Renewing or changing limits wiped the sell credits, so a stop-loss could take days | `setLimits` moves the epoch on only when the grant had ended (or was revoked); an early renewal keeps the credits | `test_M1_renewalKeepsCreditsANewGrantEndsThem` |
-| | N-4 A full 30 days could fail on a clock ahead of the chain | The app asks for 10 minutes less (also for Yield Router limits) | yield.e2e.js |
+| | N-4 A full 30 days could fail on a clock ahead of the chain | The app asks for 10 minutes less | — (it was yield.e2e.js, removed with automatic yield) |
 | | I-2 (refined) The spend-permission manager as a venue would let anyone spend another wallet's permission | Constructor refuses it as a venue | `test_spendPermissionManagerIsNotAVenue` |
 | Meme Router | N-1 Refusing orders that trade a venue didn't protect approvals of a token wrongly listed as a venue | Constructor refuses any venue that answers `totalSupply()` or `balanceOf()` (0x's AllowanceHolder and four.meme's TokenManager2 revert both, checked onchain). A venue with a pull-from-`from` function (Permit2-style) can't be told apart by a call: the venue list must be reviewed for that before deployment | `memeRouterAudit.test.js` M-1 |
 | | N-2 With no wrapped native, one wei sent to the router could block fills for wallets refusing native coin | A wrapped native is required | re-review N-2 test |
