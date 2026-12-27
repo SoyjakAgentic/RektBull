@@ -182,7 +182,7 @@ async function sign(req, { now = Date.now() } = {}) {
   if (kind !== 'sweep' && !Number.isFinite(requestedAt)) no('An order, stop-loss or cancel names when the trade service claimed it (requested_at).', 'bad_request', 400);
   if (intent) {
     const had = await signedFor(subaccount, intent);
-    if (had) return again(had, { account, kind, now });
+    if (had) return again(had, { account, kind, now, requestedAt });
   }
 
   // The terms bind the key to the account: signed by that account's own wallet, naming this key. Every kind needs them
@@ -309,13 +309,13 @@ async function sign(req, { now = Date.now() } = {}) {
   let raw;
   try {
     const out = await signOnce(open, signNow, { account, subaccount, v, g, digest, intent });
-    if (out.had) return again(out.had, { account, kind, now });
+    if (out.had) return again(out.had, { account, kind, now, requestedAt });
     raw = out.raw;
   } catch (err) {
     // The same intent signed at the same moment by another request: its transaction is the answer.
     if (err.code !== '23505') throw err;
     const had = intent ? await signedFor(subaccount, intent) : null;
-    if (had) return again(had, { account, kind, now });
+    if (had) return again(had, { account, kind, now, requestedAt });
     // The very same open (the same bytes, at the same nonce) signed already for another intent, as when the node didn't
     // take the first and an identical one is asked for: refused, not signed or counted twice.
     if (err.constraint === 'gmx_opens_pkey') no('This exact open was signed already, for another request: the same transaction isn\'t signed twice.', 'already_signed', 409);
@@ -360,9 +360,12 @@ async function signedFor(subaccount, intent) {
 }
 
 /** The answer for an intent signed already: its transaction (sent again only as rebroadcast would), never a new one. */
-async function again(r, { account, kind, now }) {
+async function again(r, { account, kind, now, requestedAt = null }) {
   if (r.account !== account || r.kind !== kind) no('This intent was signed for another order.', 'intent_reused', 409);
-  const sent = r.kind !== 'open' || await openStillPushed(r, now) ? await broadcast(r.raw) : false;
+  // Not sent by a request itself held up past sendWithinMs of its claim (as one waiting on the account's lock while
+  // the first signature's commit stalled): the trade service may have given that claim up since (#260 review).
+  const late = requestedAt !== null && await lateFor(requestedAt, LIMITS.sendWithinMs);
+  const sent = !late && (r.kind !== 'open' || await openStillPushed(r, now)) ? await broadcast(r.raw) : false;
   return { tx_hash: r.sent_hash, sent, checks: [...(r.checks || []), { check: 'intent', ok: true, source: 'the signing service\'s record of what it signed', signed_before: true }] };
 }
 

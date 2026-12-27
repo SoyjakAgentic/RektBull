@@ -363,7 +363,8 @@ those minutes and is then failed as unsent. Those minutes are safe because the s
 request names when it was claimed (`requested_at`, on the database's clock), and the signing service keeps (and so
 sends) nothing signed more than a minute after that (`request_expired`), so a request held up there can't sign once its
 claim may have been given back, or the order moved to another key; and one whose record was held up past two minutes
-(its commit stalled, unseen by the trade service's lookup meanwhile) is kept but never sent by that request. Nor is such a row failed as unsent meanwhile (by
+(its commit stalled, unseen by the trade service's lookup meanwhile) is kept but never sent by that request, nor by
+another request for the same order that was itself held up that long. Nor is such a row failed as unsent meanwhile (by
 Stop, a stale signal or its copy closing): a row failed then would never be read back, so it waits until its request
 can't be signing any more, and is decided then. Only an open no longer pushed (its signal stale, or its grant ended) may
 be replaced at its nonce, as above. The receipt gives GMX's

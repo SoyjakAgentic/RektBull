@@ -347,6 +347,12 @@ test('#260 review: a request is signed only within a minute of its claim; later,
     assert.equal(r.sent, false, 'not sent');
     assert.equal(s.sent.length, sentBefore, 'nothing broadcast');
     assert.deepEqual(await gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:held-1' }), { tx_hash: r.tx_hash, kind: 'close' }, 'kept: asked again for this intent, it\'s this one');
+    // A request for that intent, itself held up past sendWithinMs (as one waiting on the account's lock while the
+    // first one's commit stalled), gets that transaction but doesn't send it either (#260 review).
+    const again = await gmx.sign(closeReq({ intent: 'gmx:held-1', requested_at: new Date(Date.now() - 1000).toISOString(), gas: { nonce: GAS.nonce + 1 } }));
+    assert.equal(again.tx_hash, r.tx_hash, 'the same transaction');
+    assert.equal(again.sent, false, 'not sent by a late request');
+    assert.equal(s.sent.length, sentBefore, 'still nothing broadcast');
   } finally { gmx.LIMITS.sendWithinMs = was; }
 });
 
