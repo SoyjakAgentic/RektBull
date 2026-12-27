@@ -134,7 +134,7 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   assert.match(robots.body, /^Sitemap: https:\/\/rektbull\.test\/sitemap\.xml$/m);
   const llms = await get('/llms.txt');
   assert.match(llms.type, /text\/plain/);
-  assert.match(llms.body, /^# RektBull\n\n> Crypto safety and AI agents: free checks/);
+  assert.match(llms.body, /^# RektBull\n\n> Crypto trading with checks first:/);
   for (const route of Object.keys(seo.PAGES)) assert.ok(llms.body.includes(`(https://rektbull.test${route})`), `llms.txt links ${route}`);
   assert.ok(!/\/mcp\)|openapi\.json/.test(llms.body), 'no developer API listed');
   // One build's files, under its name (src/pages/site.js): kept for good, since a new build has a new name. The pages

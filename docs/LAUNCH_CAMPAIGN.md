@@ -1,5 +1,10 @@
 # Launch campaign: "Check your wallet"
 
+> **Out of date (26 December 2026).** RektBull is being repositioned around trading ("Alpha to Execution Layer"),
+> and the free wallet checkup, approval cleanup, the wallet monitor, the pre-sign extension and Snap, the contract audit,
+> Group Guard and the MCP server this plan leans on were removed. It's rewritten with the new positioning in its own
+> change; until then, don't take its hooks, targets or keyword pages as current.
+
 *Planned 5 November 2026, before launch. Built on
 [POSITIONING.md](POSITIONING.md) and [SEO.md](SEO.md). Weeks count from launch
 day (week 1). The launch date isn't set, so nothing here has a calendar date

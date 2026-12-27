@@ -29,13 +29,12 @@ reviews:
       mode: "off"
     issue_assessment:
       mode: "off"
-  # Generated or recorded files: lockfiles (checked by OSV-Scanner and Socket), recorded API responses, the Snap's
-  # bundle checksum, and deployment records.
+  # Generated or recorded files: lockfiles (checked by OSV-Scanner and Socket), recorded API responses, and
+  # deployment records.
   path_filters:
     - "!**/package-lock.json"
     - "!solana/Cargo.lock"
     - "!test/fixtures/**"
-    - "!snap/snap.manifest.json"
     - "!contracts/deployments/**"
     - "!brand/**"
   auto_review:

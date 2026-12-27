@@ -56,17 +56,7 @@ function createApp() {
     };
     adminSettings.fresh().then(() => next(), next);
   });
-  // The MetaMask Snap calls these from inside MetaMask (another origin), with its link token in a header.
-  // Only the routes a link token may use; no cookies are involved, so any origin is fine.
-  const { ALLOWED } = require('./auth/extensionTokens');
-  app.use((req, res, next) => {
-    if (!ALLOWED.some(([, p]) => p === req.path)) return next();
-    res.set({ 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-max-age': '600', 'cross-origin-resource-policy': 'cross-origin' });
-    if (req.method === 'OPTIONS') return res.status(204).end();
-    next();
-  });
-  // The MCP server (and the API's reference) are for any client, browsers on other sites included:
-  // a bearer token, never a cookie, so no origin can act as a signed-in user.
+  // A bearer token, never a cookie, for a signed-in user's API calls.
   app.use(optionalAuth);
   app.use(routes);
 

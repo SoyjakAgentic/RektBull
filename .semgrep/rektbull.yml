@@ -72,7 +72,7 @@ rules:
     severity: ERROR
     languages: [javascript]
     paths:
-      include: [/src/, /public/, /extension/, /snap/src/]
+      include: [/src/, /public/]
     pattern-either:
       - pattern: eval(...)
       - pattern: new Function(...)
