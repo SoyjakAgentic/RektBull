@@ -483,7 +483,8 @@ async function prepare(account, id, input = {}) {
   // Brought down to what this market allows here, as orders.open would (fitLeverage), so the stop-loss's room below is
   // worked out at the leverage the copy opens at (the #260 review).
   const settings = await chain.settings({ market: s.market });
-  const lev = orders.fitLeverageTo(settings, Math.max(1.1, Math.min(traderLev, Number(f.max_leverage))));
+  // At the tenth it's sent at, rounded down (never up past the room worked out here).
+  const lev = Math.max(1.1, Math.floor(orders.fitLeverageTo(settings, Math.max(1.1, Math.min(traderLev, Number(f.max_leverage)))) * 10) / 10);
   let sl = f.stop_loss_pct === null ? null : Number(f.stop_loss_pct);
   if (sl) {
     // Never past where GMX liquidates this copy first, in this market at this leverage (GX2-7): brought in to just before.
@@ -494,7 +495,7 @@ async function prepare(account, id, input = {}) {
     }
   }
   const body = {
-    market: s.market, side, collateral: String(input.collateral ?? f.collateral_usdc), leverage: Math.round(lev * 10) / 10,
+    market: s.market, side, collateral: String(input.collateral ?? f.collateral_usdc), leverage: lev,
     ...(sl ? { stop_loss: priceText(m.price * (s.is_long ? 1 - sl / 100 : 1 + sl / 100)) } : {}),
   };
   const out = await orders.open(account.wallet, body, { fitLeverage: true });

@@ -6,7 +6,13 @@
  *      collateral since) waits, holding new opens, rather than being given up;
  *   c) a position read at a block before the copy executed (a node behind the one that gave the receipt) counted no
  *      decrease against it: it now waits for a read that has the copy in it;
- *   d) a claimed row moved to the account's new grant kept the old key's nonce, holding up the new key's orders.
+ *   d) a claimed row moved to the account's new grant: its old key's request may still be signing (the trade service
+ *      stops waiting first), and under another key it could be signed twice; now it stays with the key it was claimed
+ *      on (second review);
+ *   e) an empty position read at a block before the copy executed failed the copy's stop-loss as not needed (second
+ *      review);
+ *   f) a Hyperliquid copy's earlier copy, open in a market other than the one chosen now (the terms' markets changed),
+ *      was marked closed without a close (second review).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -95,7 +101,7 @@ test('#260 review c: a position read before the copy executed waits for one that
   assert.equal(stop.status, 'sent', `placed once the read has the copy (${stop.error})`);
 });
 
-test('#260 review d: a claimed row moved to the account\'s new grant holds no nonce of the old key there', { skip }, async () => {
+test('#260 review d: a row claimed under a key stays with it when the account turns automatic trading on again', { skip }, async () => {
   const { auto, db, node, chainState, position, e30 } = T;
   const acct = await T.freshDb();
   const open = await copying(acct);
@@ -106,7 +112,7 @@ test('#260 review d: a claimed row moved to the account\'s new grant holds no no
   const head = node.head;
   try {
     // The stop-loss waits (the position read before the copy), and is claimed at the old key's nonce 7, its answer
-    // lost: the old key signed nothing for it.
+    // lost: the signing service hasn't recorded a signature for it (its request may still be signing).
     const done = await T.intent(open.id);
     node.head = Number(done.exec_block) - 1;
     const [stop] = (await T.intents('stop')).filter(s => s.close_of === open.id);
@@ -119,8 +125,65 @@ test('#260 review d: a claimed row moved to the account\'s new grant holds no no
     await T.ready();
     await auto.tick();
     const r = await T.intent(stop.id);
-    assert.equal(r.grant_id, now.id, 'moved to the grant now on');
+    assert.notEqual(r.grant_id, now.id, 'never moved to the new grant\'s key, where it could be signed a second time');
+    assert.equal(r.grant_id, stop.grant_id, 'kept with the key it was claimed on');
     assert.equal(r.status, 'queued');
-    assert.equal(r.nonce, null, 'the old key\'s nonce isn\'t held on the new key');
   } finally { node.head = head; }
+});
+
+test('#260 review e: an empty position read at a block before the copy executed doesn\'t fail its stop-loss', { skip }, async () => {
+  const { auto, node, chainState, position, e30 } = T;
+  const acct = await T.freshDb();
+  const open = await copying(acct);
+  await auto.tick();
+  T.mine({ key: '0x' + 'aa'.repeat(32) });
+  chainState.positions = [position({ sizeUsd: 500n * e30 })];
+  await auto.tick();
+  const head = node.head;
+  const [stop] = (await T.intents('stop')).filter(s => s.close_of === open.id);
+  try {
+    await T.db.query(`UPDATE gmx_auto_intents SET status = 'queued', nonce = NULL, tx_hash = NULL, sent_at = NULL WHERE id = $1`, [stop.id]);
+    T.signer.intents.delete(`gmx:${stop.id}`);
+    // A node behind the one that gave the receipt: no position there yet.
+    node.head = Number((await T.intent(open.id)).exec_block) - 1;
+    chainState.positions = [];
+    await T.ready();
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.equal(r.status, 'queued', `not failed as not needed (${r.error})`);
+    assert.match(r.error, /before the copy executed/);
+  } finally { node.head = head; chainState.positions = [position({ sizeUsd: 500n * e30 })]; }
+});
+
+test('#260 review f: a Hyperliquid copy still open in another market isn\'t forgotten when the terms\' markets change', { skip }, async () => {
+  const { db, held, hlPos, chainState, position, e30, ETH_MARKET } = T;
+  const acct = await T.freshDb();
+  const OTHER = '0x' + '77'.repeat(20);
+  const markets = require('../src/gmx/markets');
+  const read = markets.read;
+  markets.read = async (...a) => {
+    const list = await read.apply(markets, a);
+    const eth = list.find(m => m.market === ETH_MARKET);
+    return [...list, { ...eth, market: OTHER, name: 'ETH/USD [WSTETH-USDC]', liquidity_long_usd: eth.liquidity_long_usd * 10 }];
+  };
+  try {
+    await T.activeGrant(acct, { max_trade_usd: 400, markets: [ETH_MARKET, OTHER] });
+    const copy = require('../src/hyperliquid/copy');
+    const hlCopy = require('../src/gmx/hlCopy');
+    const { follow: f } = await copy.follow(acct, { leader: T.L, venue: 'gmx', trade_usd: 400, max_leverage: 5, stop_loss_pct: 5 });
+    held[T.L] = [hlPos('ETH', 2, 2000, 3)];
+    await copy.watch(T.L);
+    const { rows: [t] } = await db.query('SELECT * FROM hl_copy_trades WHERE follow_id = $1', [f.id]);
+    assert.equal((await T.intent(t.gmx_open_intent)).market, OTHER, 'copied into the deeper market');
+    // It executed there (as readBack records it): $400 in that market.
+    await db.query(`UPDATE gmx_auto_intents SET status = 'done', exec_block = 1, filled_usd = size_usd, finished_at = now() WHERE id = $1`, [t.gmx_open_intent]);
+    chainState.positions = [position({ market: OTHER, sizeUsd: 400n * e30 })];
+
+    // The terms now allow only the other ETH market, and the trader's ETH long is read as a new open.
+    await db.query(`UPDATE gmx_auto_grants SET markets = $2 WHERE account_id = $1 AND status = 'active'`, [acct.id, [ETH_MARKET]]);
+    const { rows: [watched] } = await db.query('SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.id = $1', [f.id]);
+    await hlCopy.copyOpen(watched, { coin: 'ETH', side: 'long', entry_px: 2000, leverage: 3 });
+    const { rows: [after] } = await db.query('SELECT * FROM hl_copy_trades WHERE id = $1', [t.id]);
+    assert.equal(after.status, 'open', `the copy still open in ${OTHER} is kept (${after.reason})`);
+  } finally { markets.read = read; chainState.positions = []; }
 });

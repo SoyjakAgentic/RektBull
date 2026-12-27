@@ -74,7 +74,7 @@ async function copyOpen(f, p, lease = UNFENCED) {
   }
   if (!m) return skip(`${p.coin} has no market on GMX with USDC collateral${grant?.markets?.length ? ' that your terms allow' : ''}, so nothing was opened.`);
   const { rows: [prev] } = await db.query(
-    `SELECT t.*, i.status AS open_status FROM hl_copy_trades t LEFT JOIN gmx_auto_intents i ON i.id = t.gmx_open_intent
+    `SELECT t.*, i.status AS open_status, i.market AS open_market FROM hl_copy_trades t LEFT JOIN gmx_auto_intents i ON i.id = t.gmx_open_intent
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (prev && ['queued', 'sending', 'sent'].includes(prev.open_status)) return;
   let held;
@@ -82,14 +82,23 @@ async function copyOpen(f, p, lease = UNFENCED) {
     return skip(`Your GMX positions couldn't be read (${err.message}), so nothing was opened.`);
   }
   const heldSide = held ? (held.is_long ? 'long' : 'short') : null;
-  if (prev && !held) {
+  if (prev) {
+    // The earlier copy is looked for in its own market: the one chosen now may differ (the terms' markets, or GMX's
+    // depth, changed since), and a copy still open there is never forgotten as closed (the #260 review).
+    let prevHeld = held;
+    if (prev.open_market && prev.open_market !== m.market) {
+      try { prevHeld = await heldIn(f.wallet, prev.open_market); } catch (err) {
+        return skip(`Your GMX positions couldn't be read (${err.message}), so nothing was opened.`);
+      }
+    }
+    if (prevHeld) return skip(`Your earlier copy of ${p.coin} on GMX is still open, so it wasn't added to.`);
     await closeCopy(lease, prev.id, 'Closed outside copying (by its stop-loss, or by you).');
-  } else if (prev) return skip(`Your earlier copy in ${m.symbol} on GMX is still open, so it wasn't added to.`);
+  }
   let flipping = false;
   if (held && heldSide !== p.side) {
     const { rows: [closing] } = await db.query(
       `SELECT 1 FROM hl_copy_trades t JOIN gmx_auto_intents i ON i.id = t.gmx_close_intent
-       WHERE t.follow_id = $1 AND t.coin = $2 AND t.side = $3 AND i.status IN ('queued', 'sending', 'sent') LIMIT 1`, [f.id, p.coin, heldSide]);
+       WHERE t.follow_id = $1 AND t.coin = $2 AND t.side = $3 AND i.market = $4 AND i.status IN ('queued', 'sending', 'sent') LIMIT 1`, [f.id, p.coin, heldSide, m.market]);
     flipping = !!closing;
   }
   if (held && !flipping) return skip(`You hold a ${heldSide} in ${m.symbol} on GMX that copying didn't open, so nothing was added to it.`);

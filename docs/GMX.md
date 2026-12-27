@@ -295,8 +295,10 @@ ended grant's key while it's kept (not shredded, its ETH not yet being sent back
 waiting on that key gives up after 30 minutes, so the key can be retired. A row claimed before (its nonce read) may
 already be signed and on its way: it's never failed as unsent by the grant ending, the trader closing or the follow
 stopping; the signing service is asked first (`/internal/signer/gmx/intent`). A close of a copy opened under an
-earlier grant is sent with the key of the grant now on; one claimed under the ended grant moves only once the signing
-service shows its old key signed nothing for it, and holds none of that key's nonces on the new one.
+earlier grant is sent with the key of the grant now on. A row claimed under the ended grant's key stays with that key
+(a close too, while it's kept and GMX lists it): the signing service signs one transaction per intent for each key,
+and a request on the old key may still be signing after the trade service stopped waiting for it, so under another key
+it could be signed twice.
 
 **Copies.** A follow of a GMX trader (`gmx/copy.js`) with `automatic: true` is copied under the account's active grant.
 Each pass that reads the trader queues, from their signals of the last hour (each once, so a pass that stops partway
@@ -388,7 +390,9 @@ watcher (`hyperliquid/copy.js`) with the others; what the trader held when follo
   `HL_COPY_MAX_DRIFT_BPS` against the user since the trader's entry, nor once Hyperliquid, read live just before it's
   signed, shows the trader no longer holding that side of that coin (unread, it waits); then its stop-loss, as for a
   GMX trader's copy. Nothing is added to a position the user holds in that market that copying didn't open (a copy
-  of the other side still being closed, as the trader flips, doesn't count).
+  of the other side still being closed in that same market, as the trader flips, doesn't count). An earlier copy of
+  the coin is looked for in the market it was opened in, which may not be the one chosen now (the terms' markets or
+  GMX's depth changed since): still open there, nothing is opened; never marked closed without a close.
 - **A close:** the trader's close closes the copy (sized as above, never the user's own position); a close seen while
   the open is still queued and never claimed cancels it; one seen while the open is claimed or in flight is kept
   (`close_wanted_at`) and queued the moment the open executes. That's decided under a lock on the open, which reading

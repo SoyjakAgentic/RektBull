@@ -274,7 +274,7 @@ async function stop(account) {
   await withAccount(account.id, () => end(g, 'stopped by the user'));
   return {
     stopped: true, remove: g.subaccount ? removal(g) : null,
-    note: 'No new copies are opened or closed for you. Copies already open stay open in your wallet, with their stop-losses on GMX: close them on the GMX page when you choose. A copy still being opened gets its stop-loss, and a copy still being closed has its stop-loss cancelled, while the key is kept. Send the removal to end the key on GMX at once (then those can\'t be placed). The key\'s leftover ETH is sent back to your wallet.',
+    note: 'No new copies are opened or closed for you. Copies already open stay open in your wallet, with their stop-losses on GMX: close them on the GMX page when you choose. A copy still being opened gets its stop-loss, and a copy still being closed has its stop-loss cancelled, while the key is kept (each tried for up to 30 minutes: if one can\'t be placed by then, you\'re told to set it on the GMX page). Send the removal to end the key on GMX at once (then those can\'t be placed). The key\'s leftover ETH is sent back to your wallet.',
   };
 }
 
@@ -560,6 +560,9 @@ async function leftOfCopy(row, g) {
   if (twin && twin.status !== 'done') return { wait: 'the copy is being closed', open };
   // The position and its reductions are read at one block, so neither can include a decrease the other misses.
   const head = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', [])));
+  // A node behind the one that gave the open's receipt: its read doesn't have the copy in it (not even an empty
+  // position means anything there), so it waits for one that does (#260 review).
+  if (!(head >= Number(open.exec_block))) return { wait: 'the node read the position at a block before the copy executed', open };
   const pos = (await chain.positions(g.wallet, { block: head })).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
   if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open };
   const { rows: others } = await db.query(
@@ -641,19 +644,26 @@ const GRANT_SQL = 'SELECT g.*, a.wallet AS account_wallet FROM gmx_auto_grants g
 async function grantFor(row, g) {
   if (g.status === 'active') return { row, g };
   if (row.kind === 'open') return { result: await fail(row, 'Not sent: automatic GMX trading isn\'t on.') };
-  const { rows: [now] } = await db.query(`${GRANT_SQL} WHERE g.account_id = $1 AND g.status = 'active'`, [row.account_id]);
-  if (now && now.wallet === g.wallet && now.subaccount && now.terms_issued_at) {
-    // Its old key signed nothing for it (recover asked just before), so a nonce it was claimed at there is dropped: on
-    // the new key it holds none until it's claimed there (#260 review).
-    const { rows: [moved] } = await db.query(`UPDATE gmx_auto_intents SET grant_id = $2, nonce = NULL WHERE id = $1 AND status = 'queued' RETURNING *`, [row.id, now.id]);
-    if (!moved) return { result: { id: row.id, status: 'skipped' } };
-    return { row: moved, g: now };
+  // A row claimed under this key (a nonce read for it) stays with it: the signing service signs one transaction per
+  // intent for each key, and a request of the old key's may still be signing after the trade service stopped waiting
+  // for it ("signed nothing" from recover isn't "never will"), so under another key it could be signed twice. Asked
+  // again on this key, it's answered with what it signed (#260 review).
+  const claimed = row.nonce !== null && row.nonce !== undefined;
+  if (!claimed) {
+    const { rows: [now] } = await db.query(`${GRANT_SQL} WHERE g.account_id = $1 AND g.status = 'active'`, [row.account_id]);
+    if (now && now.wallet === g.wallet && now.subaccount && now.terms_issued_at) {
+      const { rows: [moved] } = await db.query(`UPDATE gmx_auto_intents SET grant_id = $2 WHERE id = $1 AND status = 'queued' AND nonce IS NULL RETURNING *`, [row.id, now.id]);
+      if (!moved) return { result: { id: row.id, status: 'skipped' } };
+      return { row: moved, g: now };
+    }
+    if (row.kind === 'close') return { result: await fail(row, 'Not sent: automatic GMX trading isn\'t on.') };
   }
-  if (row.kind === 'close') return { result: await fail(row, 'Not sent: automatic GMX trading isn\'t on.') };
   if (g.shredded_at || g.sweep_tx || g.swept_at || !g.subaccount || !g.terms_issued_at) {
-    return { result: await fail(row, row.kind === 'stop'
-      ? 'Not placed: automatic GMX trading ended and its key was retired. Set a stop-loss on the GMX page.'
-      : 'Not sent: automatic GMX trading ended and its key was retired. Cancel the stop-loss on the GMX page.') };
+    return { result: await fail(row, {
+      stop: 'Not placed: automatic GMX trading ended and its key was retired. Set a stop-loss on the GMX page.',
+      cancel: 'Not sent: automatic GMX trading ended and its key was retired. Cancel the stop-loss on the GMX page.',
+      close: 'Not sent: automatic GMX trading ended and its key was retired. Close it on the GMX page.',
+    }[row.kind]) };
   }
   return { row, g };
 }
