@@ -44,8 +44,8 @@ jobs:
       - run: ~/go/bin/gitleaks git --no-banner --redact --config .gitleaks.toml .
 
   dependencies:
-    # Known vulnerabilities in every lockfile (npm, Cargo, pip), from OSV (GitHub's advisories, RustSec, PyPA), with
-    # the reviewed exceptions in each lockfile's own directory's osv-scanner.toml (contracts/, snap/, solana/). No
+    # Known vulnerabilities in every lockfile (npm, Cargo), from OSV (GitHub's advisories, RustSec, PyPA), with
+    # the reviewed exceptions in each lockfile's own directory's osv-scanner.toml (contracts/, solana/). No
     # --config: one would apply its exceptions to every lockfile in the repository.
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -62,7 +62,7 @@ jobs:
       - run: ~/go/bin/osv-scanner scan source -r .
 
   codeql:
-    # GitHub's CodeQL (free for public repositories): data-flow analysis of the JavaScript, the Python analyzer and
+    # GitHub's CodeQL (free for public repositories): data-flow analysis of the JavaScript, the Python fixture scripts in solana/scripts and
     # these workflows. Results go to the repository's Security tab, Code scanning.
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -1,8 +1,7 @@
 # Builds one image and deploys it as Cloud Run services:
 #   rektbull-api     SERVICE_ROLE=web     (scales with traffic; serves /v1 and the server-rendered pages; no KMS access)
-#   rektbull-worker  SERVICE_ROLE=worker  (one always-on instance: deposit watcher, risk monitor,
-#                                          alert delivery, data retention, the AI digest and picks,
-#                                          and paid runs that take minutes: the contract audit)
+#   rektbull-worker  SERVICE_ROLE=worker  (one always-on instance: deposit watcher, the AI agents,
+#                                          alert delivery, data retention, the AI digest and picks)
 #   rektbull-trade   SERVICE_ROLE=trade   (one always-on instance, its own service account:
 #                                          the only identity allowed to sign with RektBull's KMS keys)
 #                    Deployed only when _DEPLOY_TRADE=true: it runs automatic trading, which

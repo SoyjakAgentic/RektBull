@@ -18,7 +18,7 @@ const gt = require('../src/providers/geckoterminal');
 const goplus = require('../src/providers/goplus');
 const tokenSignals = require('../src/services/tokenSignals');
 const launchpads = require('../src/services/launchpads');
-const approvals = require('../src/services/approvals');
+const mc = require('../src/providers/multicall');
 const rpc = require('../src/providers/rpc');
 const tokenPage = require('../src/services/tokenPage');
 
@@ -29,10 +29,10 @@ const WETH = '0x4200000000000000000000000000000000000006';
 const LOCKER = '0x' + '1c'.repeat(20);
 
 test('the token page', async t => {
-  const saved = { market: dexscreener.market, gp: tokenSignals.goplusReport, id: launchpads.identify, phish: goplus.phishingSite, mc: approvals.multicall, get: axios.get, retry: gt.RETRY_MS };
+  const saved = { market: dexscreener.market, gp: tokenSignals.goplusReport, id: launchpads.identify, phish: goplus.phishingSite, mc: mc.multicall, get: axios.get, retry: gt.RETRY_MS };
   t.after(() => {
     dexscreener.market = saved.market; tokenSignals.goplusReport = saved.gp; launchpads.identify = saved.id;
-    goplus.phishingSite = saved.phish; approvals.multicall = saved.mc; axios.get = saved.get; gt.RETRY_MS = saved.retry;
+    goplus.phishingSite = saved.phish; mc.multicall = saved.mc; axios.get = saved.get; gt.RETRY_MS = saved.retry;
   });
   gt.RETRY_MS = 0;
   const fresh = () => { cache._memory.clear(); tokenPage._reset(); };
@@ -60,7 +60,7 @@ test('the token page', async t => {
     return { phishing: false };
   };
   let creatorBalance = 30n;
-  approvals.multicall = async (_chain, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? creatorBalance : 1000n] }));
+  mc.multicall = async (_chain, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? creatorBalance : 1000n] }));
 
   await t.test('facts, each with its source; holders marked; the creator\'s share read now; links checked', async () => {
     fresh();
@@ -113,7 +113,7 @@ test('the token page', async t => {
     fresh();
     const gp = tokenSignals.goplusReport;
     tokenSignals.goplusReport = async () => { throw new Error('GoPlus: 503'); };
-    approvals.multicall = async () => [{ ok: false }, { ok: true, value: [1000n] }];
+    mc.multicall = async () => [{ ok: false }, { ok: true, value: [1000n] }];
     const p = await tokenPage.page({ chain: 'base', token: TOKEN });
     assert.match(p.holders.not_checked, /GoPlus couldn't be read: GoPlus: 503/);
     assert.match(p.creator.not_checked, /doesn't name a creator|couldn't be read/);
@@ -124,7 +124,7 @@ test('the token page', async t => {
     const q = await tokenPage.page({ chain: 'base', token: TOKEN });
     assert.match(q.creator.not_checked, /couldn't be read from Base: the token didn't answer/);
     assert.equal(q.creator.address, CREATOR);
-    approvals.multicall = async (_c, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? creatorBalance : 1000n] }));
+    mc.multicall = async (_c, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? creatorBalance : 1000n] }));
   });
 
   await t.test('trades: buys and sells as seen from the token, though it is the pool\'s quote side; cached 15 seconds', async () => {

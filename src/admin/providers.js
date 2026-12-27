@@ -57,16 +57,7 @@ const KNOWN = {
     test: () => usage.track('merkl', () => axios.get('https://api.merkl.xyz/v4/chains', { timeout: 10000 })) },
   snapshot: { what: 'DAO votes, for the Channel Poster', keys: [], fallback: 'None',
     test: () => usage.track('snapshot', () => axios.post('https://hub.snapshot.org/graphql', { query: '{ spaces(first: 1) { id } }' }, { timeout: 10000 })) },
-  openchain: { what: 'Function and error names for the pre-sign check', keys: [], fallback: 'The raw selector is shown' },
-  'github-raw': { what: 'Solidity\'s known compiler bugs (Contract Audit)', keys: [], fallback: 'The audit says the bug list couldn\'t be read' },
-  analyzer: { what: 'Slither, in RektBull\'s own analyzer service (Contract Audit)', keys: ['ANALYZER_URL'], fallback: 'None: audits are refused, never charged',
-    test: async () => {
-      const ca = require('../services/contractAudit');
-      const url = ca.analyzerUrl();
-      if (!url) throw new Error('ANALYZER_URL is not set');
-      await usage.track('analyzer', async () => { const r = await axios.get(`${url}/healthz`, { headers: await ca.authHeaders(url), timeout: 15000, validateStatus: () => true }); if (r.status !== 200) throw new Error(`answered ${r.status}`); });
-    } },
-  telegram: { what: 'The bot: alerts, Group Guard, Channel Poster', keys: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET'], fallback: 'None; alerts are retried',
+  telegram: { what: 'The bot: alerts, Channel Poster, perps commands', keys: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET'], fallback: 'None; alerts are retried',
     test: () => require('../providers/telegramBot').call('getMe', {}) },
   resend: { what: 'Email alerts and the newsletter', keys: ['RESEND_API_KEY'], fallback: 'None; alerts are retried' },
   webpush: { what: 'Browser notifications', keys: ['VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY'], fallback: 'None; alerts are retried' },
