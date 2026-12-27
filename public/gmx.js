@@ -66,8 +66,10 @@
 
   /* ── sending what RektBull prepared, from the signed-in wallet ── */
 
-  async function send(body, msgId, path = '/v1/gmx/orders') {
+  async function send(body, msgId, path = '/v1/gmx/orders', usdc = body.collateral) {
     if (!RB.state.provider) throw new Error('Connect your wallet first (the button at the top right), so it can send.');
+    // The collateral you chose, for the signing guard: an approval to GMX's Router is held to it (audit GD-9).
+    window.RBGuard.expect('allowance', { venue: 'gmx', usdc: usdc ?? null });
     if (String(RB.state.address).toLowerCase() !== st.wallet) throw new Error(`Switch your wallet to ${short(st.wallet)}, the one you signed in with.`);
     say(msgId, 'Preparing…');
     const prep = await api('POST', path, body);
@@ -245,7 +247,7 @@
       : `Close your ${s.side} on ${s.symbol}, as the trader did? Your wallet shows the exact order before anything is sent.`;
     if (!confirm(sure)) return;
     try {
-      const prep = await send({}, 'c-msg', `/v1/gmx/copy/signals/${s.id}/order`);
+      const prep = await send({}, 'c-msg', `/v1/gmx/copy/signals/${s.id}/order`, s.kind === 'open' ? f?.collateral_usdc : null);
       say('c-msg', s.kind === 'open'
         ? `Sent: a ${prep.summary.leverage}× ${prep.summary.side} on ${prep.summary.symbol}, about ${usdFmt(prep.summary.size_usd)} (the price had moved ${prep.copy.moved_pct}% since the trader's entry). GMX's keepers fill it within seconds. ${prep.summary.fee.note}`
         : `Sent: closing your ${prep.summary.side} on ${prep.summary.symbol}. GMX's keepers close it within seconds; the USDC comes back to your wallet.`, 'ok');
