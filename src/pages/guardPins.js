@@ -62,9 +62,10 @@ function build(e = env) {
     contract(c.chainId, c.allowanceHolder, '0x AllowanceHolder', 'zeroex');
     spender(c.chainId, c.allowanceHolder, '0x AllowanceHolder');
   }
-  // Cross-chain: Relay's and LI.FI's own contracts (src/trade/crosschain.js), on every chain they run on.
+  // Cross-chain: Relay's Depository and LI.FI's Diamond, the only contracts a cross-chain quote may call (src/trade/crosschain.js), on every chain they run on.
   for (const id of everyChain) {
-    for (const a of crosschain.RELAY_EVM) { contract(id, a, 'Relay', 'relay'); spender(id, a, 'Relay'); }
+    contract(id, crosschain.RELAY_DEPOSITORY, 'Relay Depository', 'relay');
+    spender(id, crosschain.RELAY_DEPOSITORY, 'Relay Depository');
     contract(id, crosschain.LIFI_DIAMOND, 'LI.FI', 'lifi');
     spender(id, crosschain.LIFI_DIAMOND, 'LI.FI');
   }
@@ -185,6 +186,8 @@ function build(e = env) {
     // The user's own tip on a trade they sign (trade/privateSend.js userTips): only to Jito's and Helius Sender's fixed
     // tip accounts, each at most the cap, at most one per route, and only on a trade the Trade desk signs with your tip.
     tips: { routes: { jito: privateSend.JITO_TIP_ACCOUNTS, sender: privateSend.SENDER_TIP_ACCOUNTS }, maxLamports: privateSend.USER_TIP_MAX_LAMPORTS },
+    // The most priority fee (compute unit price × limit) a transaction the user signs may pay: RektBull's own cap.
+    priorityMaxLamports: String(require('../trade/solana').PRIORITY_CAP_LAMPORTS),
   };
 
   return {

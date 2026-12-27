@@ -28,7 +28,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', SWAP_FEE_WALL
   const wallet = ethers.Wallet.createRandom();
   const me = wallet.address.toLowerCase();
   const raw = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'crosschain', 'relay_base_usdc_to_arbitrum_eth.json'), 'utf8')
-    .split('0xd8da6bf26964af9d7eed9e03e53415d37aa96045').join(me);
+    .split('d8da6bf26964af9d7eed9e03e53415d37aa96045').join(me.slice(2)); // in the JSON and in the deposit's calldata
   let tamper = false;
   let delivered = false;
   require('../../src/providers/relay').setTransport(async (method, p) => {

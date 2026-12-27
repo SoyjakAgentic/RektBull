@@ -64,6 +64,7 @@ test('Soyjak swap checks, on RektBull', { skip: !DB && 'set TEST_DATABASE_URL' }
   };
   dd.quickCheck = async () => risk;
   require('../src/services/launches').forTrade = async () => ({ young: false, risk: 'ok', detail: 'an established token (stand-in)' });
+  require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
   zeroex.setTransport(async (path, params) => {
     seen.push({ path, params });
     const sellingToken = params.sellToken.toLowerCase() === TOKEN;

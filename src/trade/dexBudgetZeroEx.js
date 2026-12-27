@@ -57,7 +57,10 @@ async function quoteTrade({ chain, contract, side, coin, quote, amount, hold, pr
   const [sellToken, buyToken] = buy ? [quote, coin] : [coin, quote];
   const recipient = String(buy ? hold : contract).toLowerCase();
   // Funded during the trade: the contract holds the tokens only once the budget's buy (or the hold's coins) moved in.
-  const q = await zeroex.quote({ chainId: p.chainId, sellToken, buyToken, sellAmount: amount, taker: contract, recipient: buy ? hold : undefined, slippageBps, fundedInBatch: true });
+  // The Settler is read from 0x's registry on this chain's own provider, once, for 0x's read-back of the quote and this one.
+  const settlerNow = settlerOf(provider);
+  settlerNow.catch(() => {});
+  const q = await zeroex.quote({ chainId: p.chainId, sellToken, buyToken, sellAmount: amount, taker: contract, recipient: buy ? hold : undefined, slippageBps, fundedInBatch: true, settlers: async () => [await settlerNow] });
   // A coin that taxes transfers: the contract lends 0x only what reached it, less than the quote's amount, so a sale
   // through 0x could fail. It isn't bought through 0x (a sale still tries; each is simulated before it's sent).
   if (buy && q.taxBps > 0) throw new Error(`0x reports a ${q.taxBps / 100}% transfer tax on it, which a sale through 0x may not get past`);
@@ -66,7 +69,7 @@ async function quoteTrade({ chain, contract, side, coin, quote, amount, hold, pr
   if (BigInt(t.value || 0) !== 0n) throw new Error('0x asked for native coin with the trade');
   let e;
   try { e = AH.decodeFunctionData('exec', t.data); } catch { throw new Error('0x\'s transaction isn\'t an AllowanceHolder exec call'); }
-  const settler = await settlerOf(provider);
+  const settler = await settlerNow;
   if (String(e.operator).toLowerCase() !== settler || String(e.target).toLowerCase() !== settler) throw new Error('0x quoted another Settler than its registry names now (it is moving to a new one): tried again on the next pass');
   if (String(e.token).toLowerCase() !== String(sellToken).toLowerCase() || BigInt(e.amount) !== BigInt(amount)) throw new Error('0x\'s quote spends another token or amount than this trade');
   readSettlerCall(e.data, { buyToken: String(buyToken).toLowerCase(), recipient });

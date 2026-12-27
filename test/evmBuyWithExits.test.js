@@ -44,6 +44,7 @@ test('exits with a buy on Base: valued at the buy\'s price, approved in its batc
   });
   // 0x: $100 of USDC buys 1,000 BULL (at least 990); selling them straight back returns $97. tax: what 0x reports.
   let tax = '0';
+  require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
   zeroex.setTransport(async (path, params) => {
     if (params.buyToken.toLowerCase() === BULL) { // a buy, paid in USDC
       const out = BigInt(params.sellAmount) * 10n ** 13n; // 1,000 BULL per $100 (USDC has 6 decimals, BULL 18)
