@@ -473,6 +473,7 @@ test('fee proof review 3', { skip: !DB && 'set TEST_DATABASE_URL to run' }, asyn
 
   await t.test('(held) the fee token is always the base RektBull asked 0x for, whatever 0x\'s answer says; keys of different products never share a name, and both products name chains alike', async () => {
     const zeroex = require('../src/trade/zeroex');
+    require('./helpers/zeroexQuotes').install(); // 0x's firm quotes are read back (TD-1): placeholder transactions get 0x's real shape
     zeroex.setTransport(async () => ({
       buyAmount: '1000000', minBuyAmount: '990000', sellAmount: '1000000000000000000', transaction: { to: AH, data: '0x', value: '0' },
       fees: { integratorFee: { amount: '10000', token: '0x' + '66'.repeat(20) } },

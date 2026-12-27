@@ -106,6 +106,8 @@ const env = {
   cowAppCode: (process.env.COW_APP_CODE || 'RektBull').trim(),
   cowOrderValidSeconds: Math.min(3600, Math.max(120, int(process.env.COW_ORDER_VALID_SECONDS, 1200))), // 20 minutes
   cowDaoShareBps: Math.min(10000, Math.max(0, int(process.env.COW_DAO_SHARE_BPS, 2500))),
+  // The most a CoW quote may give below 0x's price for the same trade (trade/cow.js priceCheck, audit TD-7).
+  cowMaxPriceGapBps: Math.min(2000, Math.max(50, int(process.env.COW_MAX_PRICE_GAP_BPS, 300))),
   lifiApiKey: (process.env.LIFI_API_KEY || '').trim(),
   lifiIntegrator: (process.env.LIFI_INTEGRATOR || 'rektbull').trim(),
   // The bridges LI.FI may use (its tool keys, /v1/tools): reviewed ones only. A route through any other is refused.
