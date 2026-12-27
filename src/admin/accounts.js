@@ -34,14 +34,13 @@ async function find(query) {
 /** Everything the panel shows about one account. */
 async function lookup(query) {
   const a = await find(query);
-  const [balance, passRows, runs, ledger, watched, agents, channels, block] = await Promise.all([
+  const [balance, passRows, runs, ledger, agents, channels, block] = await Promise.all([
     credits.balance(a.id),
     db.query('SELECT id, product, starts_at, ends_at FROM passes WHERE account_id = $1 ORDER BY ends_at DESC LIMIT 10', [a.id]),
     db.query(`SELECT r.id, r.product, r.payment_method, r.price_cents, r.status, r.error, r.created_at,
                      EXISTS (SELECT 1 FROM credit_ledger l WHERE l.ref = 'refund:' || r.id) AS refunded
                 FROM runs r WHERE r.account_id = $1 ORDER BY r.created_at DESC LIMIT 25`, [a.id]),
     db.query('SELECT delta_cents, reason, ref, created_at FROM credit_ledger WHERE account_id = $1 ORDER BY created_at DESC LIMIT 25', [a.id]),
-    db.query('SELECT count(*)::int AS n FROM monitored_wallets WHERE account_id = $1', [a.id]),
     db.query('SELECT agent, enabled FROM agent_settings WHERE account_id = $1', [a.id]),
     db.query('SELECT kind, label, verified_at IS NOT NULL AS verified, disabled_at IS NOT NULL AS disabled FROM alert_channels WHERE account_id = $1', [a.id]),
     Promise.all([a.wallet, a.solana_wallet].filter(Boolean).map(w => settings.read(blockKey(w.toLowerCase())))).then(bs => bs.find(Boolean) || null),
@@ -49,7 +48,7 @@ async function lookup(query) {
   return {
     account: { ...a, credits_cents: balance, blocked: block ? { since: block.at, reason: block.reason } : null },
     passes: passRows.rows.map(p => ({ ...p, active: new Date(p.ends_at) > new Date() && new Date(p.starts_at) <= new Date() })),
-    runs: runs.rows, ledger: ledger.rows, watched_wallets: watched.rows[0].n,
+    runs: runs.rows, ledger: ledger.rows,
     agents: agents.rows, alert_channels: channels.rows,
   };
 }

@@ -15,11 +15,10 @@
  * Put into each page at <!--#meta--> and before </main> when the app starts.
  */
 const PAGES = {
-  '/': ['Crypto Safety and AI Agents: Free Wallet Checkup | RektBull', 'Paste a wallet for a free checkup, then let AI agents watch it: risky approvals, scam tokens and unclaimed rewards, every fact with its source.'],
-  '/safety': ['Token Scam Checker and Approval Cleanup | RektBull', 'Check a token before you buy: can it be sold, what it taxes, what its owner can do. Find and revoke risky approvals. Every finding sourced.'],
-  '/extension': ['Wallet Drainer Check Before You Sign | RektBull Extension', 'A browser extension that simulates what you\'re about to sign, checks every spender and the site, and warns you before your wallet does.'],
+  '/': ['Crypto Trading With Token Checks and AI Agents | RektBull', 'Check a token before you buy it, trade within limits you set, and let AI agents watch your coins and positions, every fact with its source.'],
+  '/safety': ['Token Scam Checker: Check Before You Buy | RektBull', 'Check a token before you buy: can it be sold, what it taxes, what its owner can do, who holds it. Every finding sourced.'],
   '/agents': ['AI Agents That Watch Your Wallets and Tokens | RektBull', 'Agents that watch your wallets, tokens, claims and positions and alert you with the reasons and their sources.'],
-  '/portfolio': ['Crypto Portfolio Tracker on Six Chains | RektBull', 'See what a wallet holds on six chains and what it\'s worth, with the facts on each token: scam airdrops, off-peg stablecoins, risky approvals.'],
+  '/portfolio': ['Crypto Portfolio Tracker on Six Chains | RektBull', 'See what a wallet holds on six chains and what it\'s worth, with the facts on each token: scam airdrops, look-alike tokens, off-peg stablecoins.'],
   '/research': ['Crypto Hack Tracker and Weekly Digest | RektBull', 'Every recorded crypto hack: what was lost, how, and what came back. Plus a weekly digest written only from sourced facts, free by email.'],
   '/find': ['Find Unclaimed Airdrops and Rewards | RektBull', 'Find rewards and airdrops your wallet can claim, verified onchain. Your wallet signs every claim.'],
   '/launches': ['New Meme Coins, Checked for Rugs and Bundles | RektBull', 'New tokens on Base, Ethereum, Arbitrum and BNB Chain with their warning signs. Buying runs a honeypot, tax and bundle check first; your wallet signs.'],
@@ -36,7 +35,7 @@ const PAGES = {
 
 /** Short names for breadcrumbs and llms.txt. */
 const NAMES = {
-  '/': 'Home', '/safety': 'Safety', '/extension': 'Extension', '/agents': 'AI agents',
+  '/': 'Home', '/safety': 'Safety', '/agents': 'AI agents',
   '/portfolio': 'Portfolio', '/research': 'Research', '/find': 'Find money',
   '/trade': 'Trade', '/perps': 'Perps', '/aster': 'Aster', '/gmx': 'GMX', '/predictions': 'Predictions', '/points': 'Points', '/launches': 'Launches', '/about': 'About', '/privacy': 'Privacy', '/terms': 'Terms of use',
 };
@@ -60,16 +59,10 @@ const FAQ = {
   '/safety': [
     ['What does the token check look at?', 'Whether the token can be sold after you buy it, what it taxes on buys and sells, what its owner can still change (minting, pausing, blocking wallets, changing taxes) and how concentrated its holders are. Each finding names its source, such as GoPlus, the block explorer or the chain itself.'],
     ['How much does it cost?', 'The quick check is {{points:token_quick_check}} free point or {{price:token_quick_check}}. Safety Pro ({{price:pro_30d}} for 30 days, {{price:pro_365d}} for a year) includes unlimited quick checks within fair use and an AI allowance every 30 days for its AI runs, such as proposal summaries. Bots and AI agents can pay per call with x402, in USDC on Base.'],
-    ['What is a token approval, and why revoke it?', 'An approval lets a contract spend a token from your wallet, often with no limit, until you take it back. Drainers use old or unlimited approvals to empty wallets long after you\'ve forgotten them. The free preview shows how many you have open on six chains and how much they put at risk; the cleanup ({{price:approval_cleanup}} or {{points:approval_cleanup}} points) rates each one with its sources and prepares the revokes for your wallet to sign.'],
     ['Does a clean result mean a token is safe?', 'No. A check finds known patterns; it can\'t prove that a token or its team is honest, or that nothing will change later. Treat a clean result as "nothing known was found", never as a guarantee.'],
   ],
-  '/extension': [
-    ['What does the extension check?', 'Before your wallet shows a transaction or a signature, it simulates what would leave your wallet, rates every spender and recipient, decodes permits, NFT listings and sign-in requests, and checks the site against phishing lists. A risky request stops with a warning that says why and where each fact came from.'],
-    ['What does it see and keep?', 'It reads a request only when a site asks your wallet to sign something. RektBull keeps the kind of request and the chain, never what you were signing or which site asked. See the <a href="/privacy">privacy page</a>.'],
-    ['Does it cost anything?', 'Each check is {{points:presign_check}} free point or {{price:presign_check}}, and checks are included in Safety Pro. A safe-looking request goes straight to your wallet; RektBull never signs anything for you.'],
-  ],
   '/agents': [
-    ['What do RektBull\'s AI agents do?', 'Each one runs a check a RektBull desk already has, on a schedule you pick, and sends what it finds by Telegram, email or browser notification, with the source of every fact. The Wallet Checkup and Claim Assistant are free; Wallet Guardian and Token Watch are part of Safety Pro.'],
+    ['What do RektBull\'s AI agents do?', 'Each one runs a check a RektBull desk already has, on a schedule you pick, and sends what it finds by Telegram, email or browser notification, with the source of every fact. Meme Watch, Graduation Watch, Perps Guard and the Wallet Tracker are free; Token Watch and Launch Safety are part of Safety Pro.'],
     ['Can an agent move my money?', 'No. The agents check and tell you; anything that moves money is prepared for your own wallet to sign. The one exception is the Trading Agent, which trades only inside limits your wallet signed onchain (a session key you can revoke), and can only send the result back to your wallet.'],
   ],
   '/portfolio': [
@@ -135,7 +128,7 @@ const text = html => String(html).replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').
 // JSON in a script tag: "<" escaped so no value can close the tag.
 const ldTag = data => `\n  <script type="application/ld+json">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
 
-const organization = base => ({ '@type': 'Organization', '@id': `${base}/#org`, name: 'RektBull', url: `${base}/`, logo: `${base}/icon-512.png`, description: 'Crypto safety checks and AI agents that watch your wallet, every fact with its source. Checks other AI agents can call too.', ...(SAME_AS().length ? { sameAs: SAME_AS() } : {}) });
+const organization = base => ({ '@type': 'Organization', '@id': `${base}/#org`, name: 'RektBull', url: `${base}/`, logo: `${base}/icon-512.png`, description: 'Crypto trading with checks first, and AI agents that watch your coins and positions, every fact with its source.', ...(SAME_AS().length ? { sameAs: SAME_AS() } : {}) });
 // Official profiles (e.g. the X account), from SAME_AS: they tie the brand together for search engines and AI answers.
 const SAME_AS = () => (process.env.SAME_AS || '').split(',').map(s => s.trim()).filter(s => /^https:\/\//.test(s));
 
@@ -250,16 +243,16 @@ function llms(base, digests = []) {
   return [
     '# RektBull',
     '',
-    '> Crypto safety and AI agents: free checks of what a wallet, token or approval is and what is risky about it, and AI agents that watch your wallets, tokens and claims and alert you, with the source of every fact. RektBull never holds funds or keys; it prepares transactions for the user\'s own wallet to sign. Nothing here is financial advice, and a clean check is never proof that something is safe.',
+    '> Crypto trading with checks first: what a token is and what is risky about it before you buy, trading within limits your wallet sets, and AI agents that watch your coins and positions and alert you, with the source of every fact. RektBull never holds funds or keys; it prepares transactions for the user\'s own wallet to sign. Nothing here is financial advice, and a clean check is never proof that something is safe.',
     '',
     'Key facts:',
-    '- Free wallet checkup on Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain: risky token approvals and unclaimed rewards.',
-    `- Paid runs (token quick check {{price:token_quick_check}}, ${require('../admin/services').hiddenNow('token_report') ? '' : 'full token report {{price:token_report}}, '}approval cleanup {{price:approval_cleanup}}, pre-sign check {{price:presign_check}}, launch check {{price:launch_check}}, contract audit {{price:contract_audit}}) take x402 (USDC on Base, no account), points, credits or Safety Pro ({{price:pro_30d}} for 30 days). Charged only when the run succeeds.`,
-    '- AI agents (sign in with a wallet, switch one on, alerts by Telegram, email or browser): Wallet Checkup, Claim Assistant and Meme Watch are free; Wallet Guardian and Token Watch are part of Safety Pro. They never sign or move money, and AI never decides a fact.',
+    '- Free checks of unclaimed airdrops and rewards on Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain.',
+    `- Paid runs (token quick check {{price:token_quick_check}}, ${require('../admin/services').hiddenNow('token_report') ? '' : 'full token report {{price:token_report}}, '}launch check {{price:launch_check}}) take x402 (USDC on Base, no account), points, credits or Safety Pro ({{price:pro_30d}} for 30 days). Charged only when the run succeeds.`,
+    '- AI agents (sign in with a wallet, switch one on, alerts by Telegram, email or browser): Meme Watch, Graduation Watch, Perps Guard and the Wallet Tracker are free; Token Watch and Launch Safety are part of Safety Pro. They never sign or move money, and AI never decides a fact.',
     '- Data sources include GoPlus, Etherscan and Blockscout, DefiLlama, Merkl, GeckoTerminal, CoinGecko and the chains themselves.',
     '',
     '## Checks and tools',
-    ...['/', '/safety', '/extension', '/portfolio', '/find', '/trade', '/perps', '/aster', '/gmx', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
+    ...['/', '/safety', '/portfolio', '/find', '/trade', '/perps', '/aster', '/gmx', '/predictions', '/points', '/launches'].filter(route => !require('../admin/services').pageHidden(route)).map(line),
     '',
     '## Data and research',
     ...['/research', '/agents'].map(line),

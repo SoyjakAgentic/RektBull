@@ -20,10 +20,10 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
     return {
       ...s,
       banner: { text: 'Maintenance <b>tonight</b>', level: 'warn', link: '/about' },
+      agents: { ...s.agents, channel_poster: 'off' },
       services: { ...s.services, token_report: 'on', token_quick_check: 'hidden', trade: 'hidden' },
       pages: { '/trade': { noindex: true, notice: 'Trade desk is paused for now. Still open here: Sells.' } },
-      agents: { ...s.agents, contract_audit: 'off' },
-      agent_links: [{ slug: 'wallet-checkup', name: 'Wallet <Checkup>' }],
+      agent_links: [{ slug: 'token-watch', name: 'Token <Watch>' }],
       fills: { ...s.fills, 'price:token_quick_check': '$0.40' },
     };
   };
@@ -69,9 +69,9 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
     console.log('✔ a hidden desk: its notice, out of search');
 
     await page.goto(url + '/agents');
-    await page.locator('[data-agent-links] a', { hasText: 'Wallet <Checkup>' }).waitFor();
+    await page.locator('[data-agent-links] a', { hasText: 'Token <Watch>' }).waitFor();
     assert.equal(await page.locator('[data-agent-links] a').count(), 1);
-    assert.ok(!(await page.getByText('On request:').isVisible()), 'the switched-off audit isn\'t offered');
+    assert.ok(!(await page.locator('a[href="/agents/channel-poster"]').isVisible()), 'the switched-off Channel Poster isn\'t offered');
 
     await page.goto(url + '/research');
     await page.locator('section.glance').waitFor();
@@ -85,7 +85,7 @@ Object.assign(process.env, { DATABASE_URL: '', JWT_SECRET: 'test', NEW_WALLET_CH
 
     await page.goto(url + '/');
     assert.ok(calls >= 1);
-    await page.goto(url + '/agents/wallet-checkup');
+    await page.goto(url + '/agents/token-watch');
     assert.ok(await page.evaluate(() => getComputedStyle(document.querySelector('.bar')).position === 'sticky'), 'a server-rendered page: the build\'s stylesheet');
     assert.ok(await page.evaluate(async () => { await document.fonts.ready; return document.fonts.check('800 40px "Bricolage Grotesque"'); }), 'and fonts, from a sandboxed page');
     assert.equal(await page.evaluate(() => typeof window.RB), 'undefined', 'no script runs there');

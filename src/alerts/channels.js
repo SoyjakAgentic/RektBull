@@ -100,15 +100,8 @@ async function telegramUpdate(headers, update) {
     return { ok: true, perps: true };
   }
   if (update?.channel_post || update?.callback_query) return { ok: true };
-  // Groups and their members go to Group Guard (src/services/groupGuard.js). Always 200, or Telegram retries.
-  const groupUpdate = update?.my_chat_member || update?.chat_member || ['group', 'supergroup'].includes((update?.message || update?.edited_message)?.chat?.type);
-  if (groupUpdate) {
-    if (!env.databaseUrl) return { ok: true };
-    try { return await require('../services/groupGuard').handle(update); } catch (err) {
-      require('../config/logger').error('group guard failed', { error: err.message });
-      return { ok: true };
-    }
-  }
+  // The bot does nothing in groups, or with membership changes. Always 200, or Telegram retries.
+  if (update?.my_chat_member || update?.chat_member) return { ok: true };
   const msg = update?.message;
   const chatId = msg?.chat?.id;
   const text = String(msg?.text || '').trim();
@@ -120,7 +113,7 @@ async function telegramUpdate(headers, update) {
     if (!row) { await reply('This link has expired or was already used. Open RektBull and press "Connect Telegram" again.'); return { ok: true }; }
     const who = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name || 'Telegram';
     await upsertVerified(row.account_id, 'telegram', String(chatId), who);
-    await reply('Linked. RektBull will send your alerts here (your AI agents and the risk monitor). Send /stop to turn them off.');
+    await reply('Linked. RektBull will send your alerts here (your agents, and RektBull about your account). Send /stop to turn them off.');
     return { ok: true, linked: true };
   }
   if (/^\/poster/i.test(text) && env.databaseUrl) {
@@ -138,7 +131,7 @@ async function telegramUpdate(headers, update) {
     return { ok: true, perps: true };
   }
   if (/^\/(start|help)(?:@\w+)?$/.test(text)) {
-    await reply('This is RektBull\'s bot. It does four things:\n\n1. Your alerts: link it from the AI agents or Safety page on rektbull.com. /app opens RektBull inside Telegram.\n2. Hyperliquid perps: with automatic trading on and "Trade from Telegram" switched on on the Perps page, /perps, /long BTC 100 3x sl 5 tp 10, /short, /close BTC and /stopauto.\n3. Group Guard: add it to your Telegram group as an admin to catch scam links, fake contracts and impersonators.\n4. Channel Poster: add it to your channel as an admin to get post drafts here, posted only when you approve them. /poster\n\nRektBull never asks for a seed phrase or private key, and never DMs first.');
+    await reply('This is RektBull\'s bot. It does three things:\n\n1. Your alerts: link it from the AI agents or Safety page on rektbull.com. /app opens RektBull inside Telegram.\n2. Hyperliquid perps: with automatic trading on and "Trade from Telegram" switched on on the Perps page, /perps, /long BTC 100 3x sl 5 tp 10, /short, /close BTC and /stopauto.\n3. Channel Poster: add it to your channel as an admin to get post drafts here, posted only when you approve them. /poster\n\nRektBull never asks for a seed phrase or private key, and never DMs first.');
     return { ok: true };
   }
   if (/^\/stop(?:@\w+)?$/.test(text)) {
@@ -164,8 +157,8 @@ async function startEmail(accountId, address) {
   const url = `${env.publicUrl}/v1/alerts/confirm-email?code=${c}`;
   await email.send({
     to, subject: 'Confirm your RektBull alerts',
-    text: `Confirm that RektBull may send your alerts (your AI agents and the risk monitor) to this address:\n${url}\n\nIf you didn't ask for this, ignore this email.`,
-    html: `<p>Confirm that RektBull may send your alerts (your AI agents and the risk monitor) to this address:</p><p><a href="${escapeHtml(url)}">Confirm my email</a></p><p style="color:#5d6673;font-size:12px">If you didn't ask for this, ignore this email.</p>`,
+    text: `Confirm that RektBull may send your alerts (your agents, and RektBull about your account) to this address:\n${url}\n\nIf you didn't ask for this, ignore this email.`,
+    html: `<p>Confirm that RektBull may send your alerts (your agents, and RektBull about your account) to this address:</p><p><a href="${escapeHtml(url)}">Confirm my email</a></p><p style="color:#5d6673;font-size:12px">If you didn't ask for this, ignore this email.</p>`,
   });
   return { sent: true, to };
 }

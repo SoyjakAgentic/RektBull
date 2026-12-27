@@ -111,11 +111,9 @@ TEST_DATABASE_URL=postgres://user:pass@localhost/rektbull_test npm run test:brow
 The autonomous end-to-end test (`TEST_DATABASE_URL=… node --test test/autonomous.e2e.js`,
 after `cd contracts && npm install && npx hardhat compile`) runs automatic
 trading on a local copy of Base Sepolia against MetaMask's real contracts.
-`test/approvals.e2e.js` (same setup) makes real approvals of every kind on that
-copy, runs approval cleanup on them, and sends the revokes it prepares.
 
 The browser tests (`test/browser/`) drive the pages in Playwright's Chromium with a
-stand-in wallet; `extension.js` loads the extension into Chromium. `npm run test:browser`
+stand-in wallet. `npm run test:browser`
 runs them one at a time (each rebuilds the schema) and prints a summary;
 `npm run test:browser -- safetyPage tradePage` runs only those. They aren't part of
 `npm test`, but CI runs them (the `browser` job). Locally they need Chromium for
@@ -149,8 +147,6 @@ docs/                  scope, payments, free tier, deploy, migration from Soyjak
 ## Docs
 
 - [/privacy](public/privacy.html): what RektBull keeps, why, who else sees it, for how long; download and delete (`src/privacy/`)
-- [snap/README.md](snap/README.md): the RektBull Snap for MetaMask: permissions, test in Flask, publish and allowlisting
-- [extension/README.md](extension/README.md): the RektBull browser extension (pre-sign checks): how it works, develop, publish
 - [docs/SCOPE.md](docs/SCOPE.md): what RektBull is, what it covers, roadmap
 - [docs/PAYMENTS.md](docs/PAYMENTS.md): how each payment rail works, and the keys it needs
 - [docs/FREE_TIER.md](docs/FREE_TIER.md): which free data plans each service runs on

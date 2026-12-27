@@ -27,9 +27,8 @@ function requirements(p, resource) {
     description: `RektBull: ${p.title}`,
     mimeType: 'application/json',
     payTo: env.x402PayTo,
-    // A run that takes minutes (the contract audit) gets a window long enough to settle after it: the signed
-    // authorization expires after this, and an expired one can't be settled (the run then isn't charged).
-    maxTimeoutSeconds: p.x402_timeout_seconds || TIMEOUT_SECONDS,
+    // The signed authorization expires after this, and an expired one can't be settled (the run then isn't charged).
+    maxTimeoutSeconds: TIMEOUT_SECONDS,
     asset: X402_ASSET.address,
     extra: { name: X402_ASSET.name, version: X402_ASSET.version },
   };
