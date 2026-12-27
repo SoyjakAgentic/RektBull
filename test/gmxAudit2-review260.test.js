@@ -16,7 +16,10 @@
  *   g) a close sized for the copy (what it closes counted against it) but waiting for its key's nonce, failed as unsent
  *      when the user stopped, still counted as closing the copy: the copy's stop-loss was then dropped as "already
  *      closed" (third review);
- *   h) the same for a close left mid-signing that the signing service never signed (third review).
+ *   h) the same for a close left mid-signing that the signing service never signed (third review);
+ *   i) the cancel of a closed copy's stop-loss, on the key of a grant that ended, that the signing service refuses
+ *      (GMX's permission for the key expired) kept trying for good, so the key's ETH was never sent back (fourth
+ *      review): it now gives up after 30 minutes, as a stop-loss there does, and the user is told to cancel it on GMX.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -240,4 +243,43 @@ test('#260 review h: a close left mid-signing and never signed doesn\'t drop the
   await auto.tick();
   const r = await T.intent(stop.id);
   assert.doesNotMatch(String(r.error), /already closed/, `the stop-loss isn't dropped (${r.status}, ${r.error})`);
+});
+
+test('#260 review i: an ended grant\'s cancel the signing service refuses gives up after 30 minutes', { skip }, async () => {
+  const { auto, db, signer, chainState, position, order, e30 } = T;
+  const acct = await T.freshDb();
+  const open = await copying(acct);
+  const s = (await db.query('SELECT * FROM gmx_copy_signals ORDER BY id DESC LIMIT 1')).rows[0];
+  await auto.tick();
+  T.mine({ key: '0x' + 'ad'.repeat(32) });
+  chainState.positions = [position({ sizeUsd: 500n * e30 })];
+  await auto.tick();
+  const STOP_KEY = '0x' + 'ae'.repeat(32);
+  T.mine({ key: STOP_KEY, executed: false });
+  await auto.tick();
+  // The trader closes, the copy's close is sent, and the user stops before it executes.
+  await T.signal('close', { openedAt: Number(s.opened_at) });
+  await auto.queueRecent([T.L]);
+  await T.ready();
+  await auto.tick();
+  await auto.stop(acct);
+  T.mine({ key: '0x' + 'af'.repeat(32) });
+  chainState.positions = [];
+  chainState.orders = [order(STOP_KEY)];
+  try {
+    // GMX's permission for the key has expired: the signing service refuses whatever the key would sign.
+    signer.refuse = 'Not signed: the key\'s permission on GMX has expired.';
+    await auto.tick();
+    await T.ready();
+    await auto.tick();
+    const [cancel] = await T.intents('cancel');
+    assert.ok(cancel, 'the closed copy\'s stop-loss is to be cancelled');
+    assert.equal(cancel.status, 'queued', `waits while it can still be sent (${cancel.error})`);
+    await db.query(`UPDATE gmx_auto_intents SET created_at = now() - interval '31 minutes' WHERE id = $1`, [cancel.id]);
+    await T.ready();
+    await auto.tick();
+    const r = await T.intent(cancel.id);
+    assert.equal(r.status, 'failed', `given up so the key can be retired (${r.error})`);
+    assert.match(r.error, /Cancel the stop-loss on the GMX page/);
+  } finally { signer.refuse = null; chainState.orders = []; }
 });

@@ -722,11 +722,13 @@ async function execute(row) {
       `SELECT 1 FROM gmx_auto_intents WHERE account_id = $1 AND kind = 'stop' AND status = 'queued' AND created_at < now() - ($2 || ' milliseconds')::interval LIMIT 1`,
       [row.account_id, String(STOP_HOLD_MS)]);
     if (unprotected) return fail(row, 'Not sent: an earlier copy\'s stop-loss couldn\'t be placed yet, so no new copy is opened until it is.');
-  } else if (age > CLOSE_WAIT_MS && (row.kind === 'close' || (row.kind === 'stop' && g.status !== 'active'))) {
+  } else if (age > CLOSE_WAIT_MS && (row.kind === 'close' || (['stop', 'cancel'].includes(row.kind) && g.status !== 'active'))) {
     // A copy's stop-loss keeps trying while its grant is on (it's never given up while the copy is open: once the
-    // position is closed, it's failed as not needed); with the key of a grant that ended, it gives up so the key can be
-    // retired (GX2-4).
-    return fail(row, `Not ${row.kind === 'stop' ? 'placed' : 'sent'}: it couldn't be sent within ${CLOSE_WAIT_MS / 60000} minutes (${row.error || 'see above'}). ${row.kind === 'stop' ? 'Set a stop-loss' : 'Close it'} on the GMX page.`);
+    // position is closed, it's failed as not needed); with the key of a grant that ended, a stop-loss or a cancel gives
+    // up so the key can be retired (GX2-4; a cancel the signing service refuses, GMX's permission for the key expired,
+    // would otherwise keep it for good: #260 review).
+    const todo = { stop: 'Set a stop-loss', cancel: 'Cancel the stop-loss', close: 'Close it' }[row.kind];
+    return fail(row, `Not ${row.kind === 'stop' ? 'placed' : 'sent'}: it couldn't be sent within ${CLOSE_WAIT_MS / 60000} minutes (${row.error || 'see above'}). ${todo} on the GMX page.`);
   }
 
   let built;

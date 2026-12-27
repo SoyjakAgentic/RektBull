@@ -293,7 +293,8 @@ the user's wallet with their stop-losses on GMX, which GMX's keepers execute wit
 order still in flight goes out all the same: a copy that executes after the grant ended gets its stop-loss, and a copy
 closed after it has its stop-loss cancelled, with the account's grant now on (in the same wallet), or else with the
 ended grant's key while it's kept (not shredded, its ETH not yet being sent back) and GMX still lists it; a stop-loss
-waiting on that key gives up after 30 minutes, so the key can be retired. A row claimed before (its nonce read) may
+waiting on that key, or the cancel of one, gives up after 30 minutes, so the key can be retired (the user is told to
+set or cancel it on the GMX page; GMX cancels a stop-loss itself once its position is closed). A row claimed before (its nonce read) may
 already be signed and on its way: it's never failed as unsent by the grant ending, the trader closing or the follow
 stopping; the signing service is asked first (`/internal/signer/gmx/intent`). A close of a copy opened under an
 earlier grant is sent with the key of the grant now on. A row claimed under the ended grant's key stays with that key
