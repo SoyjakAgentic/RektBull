@@ -53,7 +53,15 @@ const STOP_SLIP = 300n; // a stop-loss fills at most 3% past its trigger, in bas
 const OPEN_PUSH_MS = 10 * 60 * 1000; // an open is sent again only this long after it was signed
 // A request is signed only this long after the trade service claimed it (its requested_at, the database's own clock):
 // the trade service gives an unanswered claim back only well after that, so a request still working then can't sign.
-const SIGN_WITHIN_MS = 60 * 1000;
+const LIMITS = { signWithinMs: 60 * 1000, sendWithinMs: 2 * 60 * 1000 };
+const SIGN_WITHIN_MS = LIMITS.signWithinMs;
+// And sent only this long after its claim: a commit held up past it (then landing, unseen by the trade service's lookup
+// meanwhile) is kept but never sent by this request, so it can't reach the chain after the claim was given back.
+/** Whether it's over ms since a claim, by the database's clock (the one the trade service's claim time is on). */
+async function lateFor(at, ms, c = null) {
+  const { rows: [t] } = await (c || ledger).query(`SELECT clock_timestamp() > $1::timestamptz + ($2 || ' milliseconds')::interval AS late`, [new Date(at).toISOString(), String(ms)]);
+  return t.late;
+}
 const logger = require('../config/logger');
 const usd30 = v => C.toNumber(v, 30);
 
@@ -293,8 +301,7 @@ async function sign(req, { now = Date.now() } = {}) {
     // Kept (and so sent) only within SIGN_WITHIN_MS of its claim, by the database's clock, just before it's kept: later,
     // the trade service may have given the claim back, and the intent may be another key's to sign (#260 review).
     if (requestedAt !== null) {
-      const { rows: [t] } = await c.query(`SELECT clock_timestamp() > $1::timestamptz + ($2 || ' milliseconds')::interval AS late`, [new Date(requestedAt).toISOString(), String(SIGN_WITHIN_MS)]);
-      if (t.late) no(`This request was claimed over ${SIGN_WITHIN_MS / 1000} seconds ago, so it isn't signed: the trade service may have given it to another key since.`, 'request_expired', 409);
+      if (await lateFor(requestedAt, LIMITS.signWithinMs, c)) no(`This request was claimed over ${LIMITS.signWithinMs / 1000} seconds ago, so it isn't signed: the trade service may have given it to another key since.`, 'request_expired', 409);
     }
     await ledger.keptGmxSigned(c, id, signed, ethers.keccak256(signed));
     return signed;
@@ -314,7 +321,9 @@ async function sign(req, { now = Date.now() } = {}) {
     if (err.constraint === 'gmx_opens_pkey') no('This exact open was signed already, for another request: the same transaction isn\'t signed twice.', 'already_signed', 409);
     throw err;
   }
-  // Sent from here, once it's recorded: never handed back to be sent later.
+  // Sent from here, once it's recorded: never handed back to be sent later. Not if its commit was held up past
+  // sendWithinMs of its claim: kept (asked again for this intent, it's this transaction), but not sent by this request.
+  if (requestedAt !== null && await lateFor(requestedAt, LIMITS.sendWithinMs)) return { tx_hash: ethers.keccak256(raw), sent: false, checks };
   const sent = await broadcast(raw);
   return { tx_hash: ethers.keccak256(raw), sent, checks };
 }
@@ -469,4 +478,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: gmxTerms.present(v.terms), ...(replaced.length ? { replaced } : {}) };
 }
 
-module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS, SIGN_WITHIN_MS };
+module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS, SIGN_WITHIN_MS, LIMITS };
