@@ -56,7 +56,8 @@ async function claimStart(adminWallet, { chain_id: chainId, currency }) {
   const item = (r?.steps || [])[0]?.items?.[0];
   const sign = item?.data?.sign;
   const post = item?.data?.post;
-  if (!sign || sign.signatureKind !== 'eip191' || typeof sign.message !== 'string') throw new TradeBlocked('Relay\'s claim asked for a signature RektBull doesn\'t know: not starting it.');
+  // Only a 32-byte hash, signed as raw bytes: all the admin page's signing guard lets the fee wallet sign (audit GD-15).
+  if (!sign || sign.signatureKind !== 'eip191' || typeof sign.message !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(sign.message)) throw new TradeBlocked('Relay\'s claim asked for a signature RektBull doesn\'t know: not starting it.');
   if (post?.endpoint !== '/execute/permits') throw new TradeBlocked(`Relay's claim posts to ${post?.endpoint}, not /execute/permits: not starting it.`);
   const requestId = String(post.body?.requestId || sign.message);
   await db.query(
