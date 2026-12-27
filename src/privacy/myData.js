@@ -12,6 +12,7 @@
  * onchain is public and can't be deleted by anyone.
  */
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
 
 class DataRefused extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -46,7 +47,8 @@ const TABLES = {
   yield_moves: 'SELECT wallet, chain, asset, from_protocol, to_protocol, amount_raw, fee_raw, fee_bps, fee_wallet, status, tx_hashes, fee_paid_raw, created_at, confirmed_at FROM yield_moves WHERE account_id = $1 ORDER BY created_at',
   yield_permissions: 'SELECT wallet, chain_id, router, status, expires_at, created_at, revoked_at FROM yield_permissions WHERE account_id = $1',
   yield_auto_actions: 'SELECT a.kind, a.from_venue, a.to_venue, a.asset, a.amount_raw, a.reason, a.status, a.tx_hash, a.created_at FROM yield_auto_actions a JOIN yield_permissions p ON p.id = a.permission_id WHERE p.account_id = $1 ORDER BY a.created_at',
-  aster_auto_grants: 'SELECT wallet, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, opt_ins, status, created_at, ended_at FROM aster_auto_grants WHERE account_id = $1 ORDER BY created_at',
+  aster_auto_grants: 'SELECT g.wallet, g.agent_address, g.valid_until, g.max_trade_usd, g.max_day_usd, g.max_leverage, g.markets, g.opt_ins, g.terms, g.status, g.created_at, g.ended_at FROM aster_auto_grants g WHERE g.account_id = $1 ORDER BY g.created_at',
+  aster_agent_keys: 'SELECT address, status, created_at, ready_at, granted_at, ended_at, disabled_at FROM aster_agent_keys WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_follows: 'SELECT leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by, status, created_at, stopped_at FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY created_at',
   gmx_copy_follows: 'SELECT leader, label, alerts, collateral_usdc, max_leverage, stop_loss_pct, max_drift_pct, automatic, status, created_at, stopped_at FROM gmx_copy_follows WHERE account_id = $1 ORDER BY created_at',
   gmx_auto_grants: 'SELECT wallet, subaccount, valid_until, max_trade_usd, max_day_usd, max_leverage, markets, thin_markets, max_count, float_wei, top_up_wei, country, seen_at, terms, status, end_reason, created_at, activated_at, ended_at, swept_at, sweep_tx FROM gmx_auto_grants WHERE account_id = $1 ORDER BY created_at',
@@ -92,7 +94,7 @@ async function deleteMine(account, { confirm } = {}) {
     }
     // An order goes from prepared to open without touching the account row, so its rows are locked and read as they
     // are: one opened meanwhile is seen here; one opened after waits, and finds its row deleted.
-    const live = async table => (await c.query(`SELECT state FROM ${table} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
+    const live = async table => (await c.query(`SELECT state FROM ${ident(table, ['solana_orders', 'meme_orders'])} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
     if (await live('solana_orders')) throw new DataRefused('Cancel your Solana orders first (on the Trade page), so none is left for RektBull to fill.', 409);
     if (await live('meme_orders')) throw new DataRefused('Cancel your orders on BNB Chain and Base first (on the Trade page), so none is left for RektBull to fill.', 409);
     const removed = {};

@@ -3,7 +3,7 @@
  *
  *   node scripts/slither.mjs
  *
- * Needs slither-analyzer and solc 0.8.24 and 0.8.39 (solc-select; RektBullDexBudgets and RektBullMemeBudgets are built
+ * Needs slither-analyzer and solc 0.8.24 and 0.8.39 (solc-select; RektBullDexBudgets, RektBullMemeBudgets, the Trade Router and the Safe Module are built
  * with 0.8.39, as in hardhat.config.js) on the PATH, and `npm ci` here (for
  * OpenZeppelin). Prints every finding; fails on any Medium or High finding that isn't in
  * slither.triage.json with a reviewed reason. Low and informational findings are printed only.
@@ -18,7 +18,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CONTRACTS = ['RektBullTradeRouter', 'RektBullSafeModule', 'RektBullYieldRouter', 'RektBullMemeRouter', 'RektBullMemeBudgets', 'RektBullMemeHold', 'RektBullDexBudgets'];
 const FAILS = new Set(['High', 'Medium']);
 // The compiler each is built with, where it isn't 0.8.24 (hardhat.config.js's overrides). solc-select reads SOLC_VERSION.
-const SOLC = { RektBullDexBudgets: '0.8.39', RektBullMemeBudgets: '0.8.39' };
+const SOLC = { RektBullDexBudgets: '0.8.39', RektBullMemeBudgets: '0.8.39', RektBullTradeRouter: '0.8.39', RektBullSafeModule: '0.8.39' };
 const triage = JSON.parse(readFileSync(join(ROOT, 'slither.triage.json'), 'utf8')).accepted;
 const keyOf = (check, file, where) => `${check}|${file}|${where}`;
 const accepted = new Map(triage.map(t => [keyOf(t.check, t.file, t.where), t]));

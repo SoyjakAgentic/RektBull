@@ -53,8 +53,11 @@ async function copyOpen(f, p, lease = UNFENCED) {
     `SELECT t.*, i.status AS open_status FROM hl_copy_trades t LEFT JOIN aster_auto_intents i ON i.id = t.aster_open_intent
      WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
   if (prev && ['queued', 'sending'].includes(prev.open_status)) return;
+  // Read with the key of the account's grant that's on for this wallet (copying runs only on one).
+  const g = await auto.activeGrant(f.account_id);
+  if (!g || g.wallet !== String(f.wallet).toLowerCase()) return skip('Automatic trading on Aster isn\'t on for this wallet, so nothing was opened.');
   let held;
-  try { held = await auto.positionOf(f.wallet, symbol, `copy:${f.id}`); } catch (err) {
+  try { held = await auto.positionOf(g, symbol, `copy:${f.id}`); } catch (err) {
     return skip(`Your Aster positions couldn't be read (${err.message}), so nothing was opened.`);
   }
   const heldSide = held ? (Number(held.positionAmt) > 0 ? 'long' : 'short') : null;

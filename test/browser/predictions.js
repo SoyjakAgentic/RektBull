@@ -56,7 +56,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
   exchanges.coinbase = async () => ({ mid: 45151, source: 'Coinbase Exchange\'s BTC-USD ticker' });
   exchanges.coinbaseMinute = async (_b, at) => ({ open: 45000, at: new Date(at * 1000).toISOString(), source: 'Coinbase Exchange\'s BTC-USD 1-minute candles (the open of the minute)' });
   const bySlug = (params, list) => { const u = updownFor(params?.slug); return u ? (list === 'markets' ? [u.markets[0]] : [u]) : /updown/.test(params?.slug || '') ? [] : null; };
-  const routes = [['/deployed', () => ({ deployed: true })], ['/markets', p => bySlug(p, 'markets') || [m]], ['/book', () => fx('book.json')], ['/v2/positions', () => fx('positions.json')], ['/events', p => bySlug(p, 'events') || events]];
+  const routes = [['/deployed', () => ({ deployed: true })], ['/markets', p => bySlug(p, 'markets') || [m]], ['/book', p => ({ ...fx('book.json'), asset_id: p?.token_id ?? fx('book.json').asset_id })] /* Polymarket's CLOB answers with the book of the token asked for */, ['/v2/positions', () => fx('positions.json')], ['/events', p => bySlug(p, 'events') || events]];
   const answer = async (url, opts) => { for (const [k, fn] of routes) if (url.includes(k)) return { data: fn(opts?.params) }; throw Object.assign(new Error('Request failed with status code 404'), { response: { status: 404, data: {} } }); };
   pm.http.get = (url, opts) => answer(url, opts);
   pm.http.post = (url, _body, opts) => answer(url, opts);

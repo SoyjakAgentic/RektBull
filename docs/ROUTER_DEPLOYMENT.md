@@ -10,10 +10,13 @@ differ (its tokens, their price feeds, and the sequencer feed on L2s). The
 Yield Router is deployed separately (YIELD_ROUTER.md).
 
 **Not yet:** the Trade Router changed after its November 2026 audit (the
-H-1 fix) and the Safe Module was never audited, so both are listed under
-`awaitingAudit` in `config/<chain>.json` and the pre-flight refuses them
-(AUDIT_BRIEF.md section 8). After the next audit, set `auditedCommit` to the
-audited commit and remove those entries.
+fixes of H-1, M-1, L-2, I-2, I-3, N-3 and the second Opus audit's TS2-3,
+TS2-5 and TS2-6, among them the move to solc 0.8.39), and the Safe Module was
+never covered by an external audit (it had the AI audits and re-review of
+AUDIT_BRIEF.md section 8, and the second Opus audit), so both are listed under
+`awaitingAudit` in `config/<chain>.json` and the pre-flight refuses them.
+After the next external audit, set `auditedCommit` to the audited commit and
+remove those entries.
 
 Neither contract has an owner or admin. Once deployed, the wallet that
 deployed it has no power over it; it only pays the gas. The fee wallet only
@@ -30,7 +33,7 @@ check passes, and says where each answer came from:
 | Check | Source |
 |---|---|
 | The router and module sources are unchanged since the audited commit | git |
-| OpenZeppelin 5.6.1, solc 0.8.24, optimizer 200 runs, viaIR, cancun | node_modules, the compiler's build record |
+| OpenZeppelin 5.6.1, solc 0.8.39, optimizer 200 runs, viaIR, cancun | node_modules, the compiler's build record |
 | The chain id | the RPC |
 | Fee ≤ 1%, price bound between 0.01% and 5% | config/&lt;chain&gt;.json |
 | The fee wallet is a Safe on this chain, and how many owners must sign | onchain |
@@ -141,7 +144,7 @@ only WBTC / BTC, and the router takes one feed per token.
 5. **Verify.** `npm run verify:<chain>` reads everything back and writes
    `deployments/<chain>-source.json`. On the chain's explorer (basescan.org,
    etherscan.io, arbiscan.io), use "Verify and Publish" for each contract:
-   Solidity (Standard-Json-Input), compiler `v0.8.24+commit.e11b9ed9`, the
+   Solidity (Standard-Json-Input), compiler `v0.8.39+commit.ce47f2c8`, the
    `input` from that file, and its constructor arguments
    (`routerConstructorArgs`, `safeModuleConstructorArgs`). Commit
    `deployments/<chain>.json` and `deployments/<chain>-plan.json` in a pull

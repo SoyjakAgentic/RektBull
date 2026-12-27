@@ -81,7 +81,7 @@ export function checkSources(p, artifact) {
   add('OpenZeppelin Contracts', oz === p.openzeppelin, `${oz} installed, ${p.openzeppelin} audited (node_modules)`);
   const info = JSON.parse(fs.readFileSync(path.join(ROOT, 'artifacts', 'build-info', `${artifact.buildInfoId}.json`), 'utf8'));
   const s = info.input.settings;
-  add('compiler settings', info.solcVersion === '0.8.24' && s.optimizer?.enabled && s.optimizer.runs === 200 && s.viaIR === true && s.evmVersion === 'cancun',
+  add('compiler settings', info.solcVersion === '0.8.39' && s.optimizer?.enabled && s.optimizer.runs === 200 && s.viaIR === true && s.evmVersion === 'cancun',
     `solc ${info.solcLongVersion}, optimizer ${s.optimizer?.enabled ? `on (${s.optimizer.runs} runs)` : 'off'}, viaIR ${s.viaIR}, evm ${s.evmVersion} (build-info ${artifact.buildInfoId})`);
   return results;
 }

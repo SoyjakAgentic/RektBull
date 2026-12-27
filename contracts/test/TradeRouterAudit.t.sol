@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
 import {RektBullTradeRouter} from "../contracts/RektBullTradeRouter.sol";
@@ -8,6 +8,8 @@ import {MockERC20, MockFeed, MockVenue} from "../contracts/test/Mocks.sol";
 /// The second AI audit of the Trade Router (Fable 5.2, November 2026): its proofs, kept as regression tests.
 /// M-1, L-2 and I-2 are fixed: those attacks must now fail. L-1 (volume up to twice the limit per period) is
 /// disclosed, and its test checks the documented bound.
+/// The time is read with vm.getBlockTimestamp(), not block.timestamp: under via-IR (solc 0.8.39) the optimizer may keep
+/// one read of block.timestamp across a vm.warp, which is constant within a real transaction but not in a test.
 contract TradeRouterAuditTest is Test {
     RektBullTradeRouter router;
     MockERC20 usdc;
@@ -48,7 +50,7 @@ contract TradeRouterAuditTest is Test {
         uint256 toTrade = amountIn - amountIn / 100;
         RektBullTradeRouter.SwapParams memory p = RektBullTradeRouter.SwapParams({
             tokenIn: address(tin), tokenOut: address(tout), amountIn: amountIn, minAmountOut: 0,
-            venue: address(venue), spender: address(venue), deadline: block.timestamp + 60,
+            venue: address(venue), spender: address(venue), deadline: vm.getBlockTimestamp() + 60,
             venueCalldata: abi.encodeCall(MockVenue.swap, (address(tin), address(tout), toTrade, rate, address(router)))
         });
         vm.prank(user); // the session key acting through the user's account (delegation / Safe module)
@@ -60,27 +62,27 @@ contract TradeRouterAuditTest is Test {
     function test_M1_staleCreditsEndWithTheGrant() public {
         usdc.mint(user, 30_000e6);
         vm.prank(user);
-        router.setLimits(500e8, 1000e8, 1 days, uint64(block.timestamp + 30 days));
+        router.setLimits(500e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 30 days));
         for (uint256 d; d < 10; ++d) {
             _swap(usdc, weth, 500e6, BUY_RATE);
             uint256 bal = weth.balanceOf(user);
             vm.prank(user);
             weth.transfer(cold, bal); // moved out, not through the router
-            vm.warp(block.timestamp + 1 days);
+            vm.warp(vm.getBlockTimestamp() + 1 days);
         }
         assertGt(router.boughtByRouter(user, address(weth)), 1 ether, "a credit under the current grant");
         vm.prank(user);
         router.revoke();
         assertEq(router.boughtByRouter(user, address(weth)), 0, "revoke ends it");
 
-        wethFeed.set(3000e8, block.timestamp); usdcFeed.set(1e8, block.timestamp);
+        wethFeed.set(3000e8, vm.getBlockTimestamp()); usdcFeed.set(1e8, vm.getBlockTimestamp());
         weth.mint(user, 10 ether);
         vm.prank(user);
-        router.setLimits(10e8, 10e8, 1 days, uint64(block.timestamp + 7 days));
+        router.setLimits(10e8, 10e8, 1 days, uint64(vm.getBlockTimestamp() + 7 days));
         uint256 amountIn = 1.6 ether;
         RektBullTradeRouter.SwapParams memory p = RektBullTradeRouter.SwapParams({
             tokenIn: address(weth), tokenOut: address(usdc), amountIn: amountIn, minAmountOut: 0,
-            venue: address(venue), spender: address(venue), deadline: block.timestamp + 60,
+            venue: address(venue), spender: address(venue), deadline: vm.getBlockTimestamp() + 60,
             venueCalldata: abi.encodeCall(MockVenue.swap, (address(weth), address(usdc), amountIn - amountIn / 100, SELL_RATE * 98 / 100, address(router)))
         });
         uint256 usd = router.valueUsd(address(weth), amountIn);
@@ -95,17 +97,17 @@ contract TradeRouterAuditTest is Test {
     function test_M1_renewalKeepsCreditsANewGrantEndsThem() public {
         usdc.mint(user, 1_000e6);
         vm.prank(user);
-        router.setLimits(500e8, 1000e8, 1 days, uint64(block.timestamp + 30 days));
+        router.setLimits(500e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 30 days));
         _swap(usdc, weth, 500e6, BUY_RATE);
         uint256 credit = router.boughtByRouter(user, address(weth));
         assertGt(credit, 0);
-        vm.warp(block.timestamp + 10 days);
+        vm.warp(vm.getBlockTimestamp() + 10 days);
         vm.prank(user);
-        router.setLimits(500e8, 1000e8, 1 days, uint64(block.timestamp + 30 days)); // renewed early
+        router.setLimits(500e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 30 days)); // renewed early
         assertEq(router.boughtByRouter(user, address(weth)), credit, "an early renewal keeps the credit");
-        vm.warp(block.timestamp + 30 days + 1); // the renewed grant ends
+        vm.warp(vm.getBlockTimestamp() + 30 days + 1); // the renewed grant ends
         vm.prank(user);
-        router.setLimits(500e8, 1000e8, 1 days, uint64(block.timestamp + 30 days));
+        router.setLimits(500e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 30 days));
         assertEq(router.boughtByRouter(user, address(weth)), 0, "a grant after the last one ended starts afresh");
     }
 
@@ -125,12 +127,12 @@ contract TradeRouterAuditTest is Test {
     function test_L1_volumeBoundIsAsDisclosed() public {
         usdc.mint(user, 2_000e6);
         vm.prank(user);
-        router.setLimits(1000e8, 1000e8, 1 days, uint64(block.timestamp + 30 days));
+        router.setLimits(1000e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 30 days));
         uint256 start = usdc.balanceOf(user);
-        vm.warp(block.timestamp + 1 days - 1);
+        vm.warp(vm.getBlockTimestamp() + 1 days - 1);
         uint256 w = _swap(usdc, weth, 1000e6, BUY_RATE * 981 / 1000);
         _swap(weth, usdc, w, SELL_RATE * 981 / 1000);
-        vm.warp(block.timestamp + 1);
+        vm.warp(vm.getBlockTimestamp() + 1);
         w = _swap(usdc, weth, 1000e6, BUY_RATE * 981 / 1000);
         _swap(weth, usdc, w, SELL_RATE * 981 / 1000);
         uint256 lost = start - usdc.balanceOf(user);
@@ -143,10 +145,10 @@ contract TradeRouterAuditTest is Test {
         weth.mint(anyone, 1000);
         vm.startPrank(anyone);
         weth.approve(address(router), type(uint256).max);
-        router.setLimits(1, 1, 1, uint64(block.timestamp + 1));
+        router.setLimits(1, 1, 1, uint64(vm.getBlockTimestamp() + 1));
         RektBullTradeRouter.SwapParams memory p = RektBullTradeRouter.SwapParams({
             tokenIn: address(weth), tokenOut: address(usdc), amountIn: 1000, minAmountOut: 0,
-            venue: address(venue), spender: address(venue), deadline: block.timestamp + 60,
+            venue: address(venue), spender: address(venue), deadline: vm.getBlockTimestamp() + 60,
             venueCalldata: abi.encodeCall(MockVenue.swap, (address(weth), address(usdc), 990, 0, address(0xdead)))
         });
         vm.expectRevert(RektBullTradeRouter.NotAllowed.selector);
@@ -180,6 +182,6 @@ contract TradeRouterAuditTest is Test {
     function test_I3_grantsAreAtMost30Days() public {
         vm.prank(user);
         vm.expectRevert(RektBullTradeRouter.BadConfig.selector);
-        router.setLimits(500e8, 1000e8, 1 days, uint64(block.timestamp + 31 days));
+        router.setLimits(500e8, 1000e8, 1 days, uint64(vm.getBlockTimestamp() + 31 days));
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Made by scripts/medusa.mjs from test/SafeModule.invariant.t.sol: don't edit (node scripts/medusa.mjs write).
-pragma solidity 0.8.24;
+pragma solidity 0.8.39;
 
 import {SafeModuleInvariantTest} from "../test/SafeModule.invariant.t.sol";
 

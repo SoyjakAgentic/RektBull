@@ -232,7 +232,9 @@ land where you can't reach them.
 
 | Secret | Value | Used by |
 |---|---|---|
-| `rektbull-database-url` | Postgres URL with `sslmode=require` | api, worker |
+| `rektbull-database-url` | Postgres URL with `sslmode=require`, as the app's user `rektbull_app` (DEPLOY.md, "The database users") | api, worker |
+| `rektbull-migrations-database-url` | The same database as the migration user `rektbull_owner` | the `rektbull-migrate` job only |
+| `rektbull-kms-audit-database-url` | The same database as `rektbull_kms_audit`, the daily KMS check's read-only user | worker |
 | `rektbull-jwt-secret` | `openssl rand -hex 32` | api, worker |
 | `rektbull-anthropic-api-key` | Anthropic key | api, worker (the digest, meme picks, forecasts and contract audits run there) |
 | `rektbull-cdp-api-key-id`, `rektbull-cdp-api-key-secret` | CDP key | api, worker (it settles an x402-paid audit once it succeeds) |
@@ -303,7 +305,7 @@ gcloud run services update rektbull-api --region=$REGION \
    ```
 3. Service accounts, one per service, with only what each needs:
    ```bash
-   for s in api worker; do
+   for s in api worker migrate; do   # migrate: the deploy's migration job, the only one that holds the migration user
      gcloud iam service-accounts create rektbull-$s
    done
    # Each may read only its own secrets (repeat per secret in the table above):
@@ -314,9 +316,11 @@ gcloud run services update rektbull-api --region=$REGION \
    Neither gets any KMS role. `rektbull-trade` isn't created until the trade desk resumes.
 4. Let Cloud Build deploy as those accounts: grant the Cloud Build service
    account `roles/run.admin`, and `roles/iam.serviceAccountUser` on
-   `rektbull-api` and `rektbull-worker` only.
-5. Database: create it, put its URL in `rektbull-database-url`. Migrations
-   001–007 (and any added by section 1) run when the first service starts.
+   `rektbull-api`, `rektbull-worker` and `rektbull-migrate` only.
+5. Database: create it and its users (DEPLOY.md, "The database users"), and put their URLs in
+   `rektbull-migrations-database-url`, `rektbull-database-url` and `rektbull-kms-audit-database-url`. Every deploy runs
+   the migrations first, in the `rektbull-migrate` job, then grants each user its rights; the services only check that
+   they ran, and refuse to start if not.
    Turn on daily backups (Neon and Cloud SQL both have them) and test a restore once.
 6. Create every secret in section 4.
 

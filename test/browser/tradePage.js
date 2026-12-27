@@ -50,6 +50,30 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
   require('../../src/trade/fees').suggest = async (chain, speed) => (speed === 'standard' ? { speed, none: 'Your wallet chooses the fee.' } : chain === 'arbitrum'
     ? { speed, none: 'Arbitrum orders transactions as they arrive.' }
     : { speed, max_priority_fee_per_gas: speed === 'fast' ? '0x3b9aca00' : '0x77359400', max_fee_per_gas: '0x2cb417800', base_fee_per_gas: '0x12a05f200', source: 'stand-in' });
+  // "Stop all automatic trading": the plan permissions.stop gives, as a stand-in (it reads Base Sepolia), so the page's
+  // part is what's driven here: it sends each call from the wallet and lists what only a Safe can send (TS2-1, TS2-2).
+  const stops = [];
+  let ownerLeft = false; // the next plan: a Safe the wallet no longer owns, its session still live
+  const permissions = require('../../src/trade/permissions');
+  permissions.stop = async (account, chainId) => {
+    stops.push({ wallet: account.wallet, chainId });
+    const n = require('../../src/trade/networks').network(chainId);
+    const I = new ethers.Interface(['function revoke()', 'function incrementNonce(address)', 'function revokeFor(address)']);
+    const safe = '0x' + '42'.repeat(20);
+    if (ownerLeft) {
+      return { chain_id: chainId, other_chains: [], revoked: [], calls: [],
+        safe_calls: [{ safe, by: 'owner', to: n.safeModule, data: I.encodeFunctionData('revokeFor', [safe]), step: 'Your signed-in wallet is no longer an owner of this Safe, and its session is still live: one of its current owners sends this from their own wallet to end it', value: '0x0' }] };
+    }
+    return {
+      chain_id: chainId, other_chains: [8453], revoked: [],
+      calls: [
+        { to: n.router, data: I.encodeFunctionData('revoke', []), step: 'Clear your limits on the Trade Router', value: '0x0' },
+        { to: n.mm.NonceEnforcer, data: I.encodeFunctionData('incrementNonce', [n.delegationManager]), step: 'End every delegation you signed for automatic trading (MetaMask\'s nonce)', value: '0x0' },
+        { to: n.safeModule, data: I.encodeFunctionData('revokeFor', [safe]), step: 'End your Safe\'s session on the RektBull Safe Module', value: '0x0' },
+      ],
+      safe_calls: [{ safe, by: 'safe', to: n.router, data: I.encodeFunctionData('revoke', []), step: 'Submit from the Safe itself: clear its limits on the Trade Router', value: '0x0' }],
+    };
+  };
   const { createApp } = require('../../src/app');
   const server = createApp().listen(0);
   require('../helpers/feeWallet')(); // the fee wallet: an ordinary account (no RPC reads)
@@ -144,7 +168,55 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.equal(await page.locator('#t-chart .lvl').count(), 0, 'no lines where exits aren\'t offered');
     console.log('✔ chart: the token\'s candles from its main pool, with their source, once the address is in');
 
+    // Kept fresh (the fast click): while the page is in use, a preview 20 s old is checked again quietly, with no
+    // "Checking…", so the click trades on a fresh one at once. Here the preview the page gets says it's 21 s old.
+    let aged = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      if (aged++ === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      await route.fulfill({ response: res, json: body });
+    });
+    const isPreview = r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/preview';
+    const first21 = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await first21;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(5, 5); // the user is on the page
+    await page.waitForRequest(isPreview, { timeout: 5000 });
+    assert.notEqual(await page.textContent('#trade-msg'), 'Checking…', 'a quiet refresh says nothing');
+    for (let i = 0; aged < 2 && i < 50; i++) await page.waitForTimeout(100); // the refresh has been answered
+    await page.waitForTimeout(1500); // and stays the only one while that preview is fresh
+    assert.equal(aged, 2, 'one refresh, then no more while it\'s fresh');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ kept fresh: a preview 20 s old is checked again quietly while the page is in use');
+
+    // A quiet refresh still on its way when the click comes isn't what the click trades on: the click trades on the
+    // preview that was on screen when it was made (#249 review). Here that preview is 21 s old, and its refresh takes 1.5 s.
+    let shownSeen = null, refreshSeen = null, round = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const n = round++;
+      if (n === 0) { body.quoted_at = new Date(Date.now() - 21000).toISOString(); shownSeen = body.seen; }
+      if (n === 1) { refreshSeen = body.seen; await new Promise(r => setTimeout(r, 1500)); }
+      await route.fulfill({ response: res, json: body });
+    });
+    const shownRead = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await shownRead;
+    for (let i = 0; !shownSeen && i < 50; i++) await page.waitForTimeout(100);
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(8, 8);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // the quiet refresh is on its way
+    const traded = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/trades');
     await page.click('#go');
+    const seenTraded = (await traded).postDataJSON().seen;
+    assert.ok(refreshSeen && JSON.stringify(refreshSeen) !== JSON.stringify(shownSeen), 'the refresh brought other terms');
+    assert.deepEqual(seenTraded, shownSeen, 'the click traded on the preview on screen when it was made');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ a quiet refresh landing after the click: the click trades on the preview that was on screen');
+
     await sentNow(2);
     await page.locator('#trade-msg', { hasText: 'RektBull will confirm it onchain' }).waitFor();
     assert.equal(sent[0].to.toLowerCase(), '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913');
@@ -155,7 +227,155 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     assert.equal(first.plan.one_click, true);
     assert.equal(first.plan.timing.previewed, true);
     assert.ok(first.plan.timing.click_to_prompt_ms >= 0 && first.plan.timing.click_to_prompt_ms < 10000, JSON.stringify(first.plan.timing));
+    // The page's own times: the checks as it waited for them, and the signing guard (this wallet has no batched calls,
+    // so its prompt came after the guard checked again), both inside the click's time to the wallet.
+    const pt = first.plan.timing.page;
+    assert.ok(Number.isInteger(pt.checks_ms) && Number.isInteger(pt.guard_ms), JSON.stringify(first.plan.timing));
+    assert.ok(first.plan.timing.click_to_prompt_ms >= pt.checks_ms, JSON.stringify(first.plan.timing));
+    assert.ok(Number.isInteger(first.plan.timing.steps.quote), 'each check\'s own time');
     console.log(`✔ one click: straight to the wallet (approval of USDC to AllowanceHolder, then the swap) in ${first.plan.timing.click_to_prompt_ms} ms; the trade shows as submitted`);
+
+    // Only the terms on screen when the click began are traded on at once (#249 review, second pass). A preset clicked
+    // with no preview on screen, waiting on the one still coming, shows it and asks for another click; so does a click
+    // whose trade is edited while it waits, even with a fresh preview shown when it began.
+    const trades = [];
+    const onTrade = r => { if (r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/trades') trades.push(r); };
+    page.on('request', onTrade);
+    // A fresh preview first, so no quiet refresh starts during the case; then every preview takes 1.5 s.
+    const freshRead = page.waitForResponse(r => isPreview(r.request()));
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await freshRead;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      await new Promise(r => setTimeout(r, 1500));
+      await route.fulfill({ response: res, json: body });
+    });
+    const coming = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await coming; // no preview on screen, one on its way
+    // The main button waits for a preview of a buy; a preset doesn't.
+    assert.equal(await page.$eval('#go', b => b.disabled), true);
+    await page.locator('#presets button', { hasText: 'Buy $100' }).click();
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the preview that landed after the click is shown, not traded on');
+    await page.unroute('**/v1/trading/preview');
+    console.log('✔ a preset clicked with no preview on screen: the preview that lands is shown, and needs another click');
+
+    let edit = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const n = edit++;
+      if (n === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      if (n === 1) await new Promise(r => setTimeout(r, 1500));
+      await route.fulfill({ response: res, json: body });
+    });
+    const read0 = page.waitForRequest(isPreview);
+    await page.$eval('#amount', e => e.dispatchEvent(new Event('input', { bubbles: true })));
+    await read0;
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    await page.mouse.move(11, 11);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // a quiet refresh on its way, a fresh preview on screen
+    await page.click('#go');
+    await page.fill('#amount', '50'); // edited while the click waits
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    await page.locator('#plan', { hasText: /Buy \$50\.00 of 0x7a7a/ }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the click doesn\'t carry the edited trade on the earlier preview');
+    await page.unroute('**/v1/trading/preview');
+    page.off('request', onTrade);
+    await page.fill('#amount', '100');
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    console.log('✔ a trade edited while the click waits: shown again, and needs another click');
+
+    // A sale edited while the click waits, whose new check then fails, isn't sent either: a sale goes ahead without its
+    // check only as it was when the click began (#249 review, third pass). The page's background refresh says it's one.
+    let sale = 0, refreshBody = null;
+    await page.route('**/v1/trading/preview', async route => {
+      const n = sale++;
+      if (n >= 2) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
+      // The test wallet holds none of the token, so the sale's preview stands in: the buy's, as a sale.
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
+      if (n === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
+      if (n === 1) { refreshBody = route.request().postDataJSON(); await new Promise(r => setTimeout(r, 1500)); }
+      await route.fulfill({ response: res, json: body });
+    });
+    page.on('request', onTrade);
+    const saleRead = page.waitForResponse(r => isPreview(r.request()));
+    await page.selectOption('#side', 'sell');
+    assert.equal((await saleRead).status(), 200);
+    await page.waitForFunction(() => !document.getElementById('go').disabled);
+    await page.mouse.move(12, 12);
+    await page.waitForRequest(isPreview, { timeout: 5000 }); // the quiet refresh on its way
+    await page.click('#go');
+    await page.fill('#fraction', '10'); // edited while the click waits
+    await page.locator('#trade-msg', { hasText: 'You changed this sale while it was being checked' }).waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(trades.length, 0, 'the edited sale isn\'t sent without a check');
+    assert.equal(refreshBody?.refresh, true, 'the background refresh is marked, so it doesn\'t take the capacity kept for exits');
+    await page.unroute('**/v1/trading/preview');
+    // A preset picked while a click waits on its own check is an edit too: "Sell 50%" while a 100% sale is being checked,
+    // and that check fails, never sends the 100% (#249 review, fourth pass). The preview shown is too old to trade on and
+    // its quiet refresh fails (which stops refreshes until the trade changes), so the click checks the sale itself.
+    await page.fill('#fraction', '100');
+    sale = 0;
+    await page.route('**/v1/trading/preview', async route => {
+      const n = sale++;
+      if (n === 1) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
+      if (n >= 2) { await new Promise(r => setTimeout(r, 1500)); return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } }); }
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' }, quoted_at: new Date(Date.now() - 35000).toISOString() });
+      await route.fulfill({ response: res, json: body });
+    });
+    const quietFailed = page.waitForResponse(r => isPreview(r.request()) && r.status() === 502, { timeout: 10000 });
+    await page.selectOption('#side', 'buy');
+    await page.selectOption('#side', 'sell');
+    await quietFailed;
+    await page.waitForFunction(() => !document.getElementById('go').disabled);
+    const beforeSale = trades.length;
+    const ownCheck = page.waitForRequest(isPreview, { timeout: 5000 });
+    await page.click('#go');
+    await ownCheck; // the click's own check of the 100% sale, on its way
+    await page.locator('#presets button', { hasText: 'Sell 50%' }).click();
+    await page.waitForTimeout(4000);
+    const fractions = trades.slice(beforeSale).map(r => r.postDataJSON()?.sell_fraction);
+    assert.ok(!fractions.includes(1), `the waiting 100% sale isn't sent after "Sell 50%" (sent: ${JSON.stringify(fractions)})`);
+    // And a check of the earlier fraction, landing after a preset, isn't shown as this sale's: "Sell 100%" while a 50%
+    // sale is being checked checks the 100% sale itself, rather than showing the 50% check for a click to trade on.
+    await page.unroute('**/v1/trading/preview');
+    const checkedFractions = [];
+    await page.route('**/v1/trading/preview', async route => {
+      checkedFractions.push(route.request().postDataJSON()?.sell_fraction);
+      await new Promise(r => setTimeout(r, 1500));
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const body = await res.json();
+      Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
+      await route.fulfill({ response: res, json: body });
+    });
+    const halfCheck = page.waitForRequest(r => isPreview(r) && r.postDataJSON()?.sell_fraction === 0.5, { timeout: 5000 });
+    await page.fill('#fraction', '50');
+    await halfCheck; // the 50% sale's check, on its way
+    const before100 = trades.length;
+    const wholeCheck = page.waitForRequest(r => isPreview(r) && r.postDataJSON()?.sell_fraction === 1, { timeout: 6000 }).catch(() => null);
+    await page.locator('#presets button', { hasText: 'Sell 100%' }).click();
+    assert.ok(await wholeCheck, `"Sell 100%" checks the 100% sale, not the 50% check landing meanwhile (checked: ${JSON.stringify(checkedFractions)})`);
+    await page.locator('#trade-msg', { hasText: 'Click again to trade' }).waitFor();
+    assert.equal(trades.length, before100, 'nothing is sent before the 100% sale is shown');
+    await page.unroute('**/v1/trading/preview');
+    page.off('request', onTrade);
+    await page.fill('#fraction', '100');
+    await page.selectOption('#side', 'buy');
+    await page.locator('#ack').waitFor(); // the stand-in token check's high risk, confirmed again after the side switch
+    await confirmRisks();
+    await page.locator('#plan', { hasText: /Buy \$100\.00 of 0x7a7a/ }).waitFor();
+    console.log('✔ a sale edited while the click waits, its new check failing: not sent, and needs another click');
 
     // BNB Chain: its own base assets; a wallet that doesn't have the chain is asked to add it.
     await page.selectOption('#chain', 'bsc');
@@ -413,6 +633,29 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.getByRole('button', { name: 'Link my Safe' }).click();
     await page.locator('#limits-msg', { hasText: /not a Safe on this network|not an owner/ }).waitFor();
     console.log('✔ Safe: the setup transactions are listed; linking someone else\'s Safe is refused');
+
+    // "Stop all automatic trading": RektBull's plan, then each call from the wallet, and the Safe's own step listed,
+    // with MetaMask selected (the Safe's setup panel hidden).
+    await page.selectOption('#w-type', 'metamask');
+    const before = sent.length;
+    await page.getByRole('button', { name: 'Stop all automatic trading' }).click();
+    await page.locator('#limits-msg', { hasText: 'RektBull\'s key can\'t trade for you there any more' }).waitFor();
+    assert.deepEqual(stops, [{ wallet: wallet.address.toLowerCase(), chainId: 84532 }]);
+    const n84532 = require('../../src/trade/networks').network(84532);
+    assert.deepEqual(sent.slice(before).map(t => t.to.toLowerCase()), [n84532.router, n84532.mm.NonceEnforcer.toLowerCase(), n84532.safeModule], 'the router\'s revoke, MetaMask\'s nonce, the Safe\'s session: each from the wallet');
+    assert.ok(sent.slice(before).every(t => t.from.toLowerCase() === wallet.address.toLowerCase()));
+    await page.locator('#limits-msg', { hasText: 'submit the step listed below from the Safe itself' }).waitFor();
+    await page.locator('#limits-msg', { hasText: 'You also had automatic trading on network 8453' }).waitFor();
+    assert.ok(await page.locator('#stop-calls li', { hasText: 'Submit from the Safe itself' }).isVisible(), 'the Safe\'s step is shown with MetaMask selected');
+    console.log('✔ stop: RektBull stops, the wallet ends the delegations and the Safe\'s session onchain, the Safe\'s own step is shown, and the other network is named');
+    // A Safe the wallet no longer owns, its session still live: not finished, and a current owner sends the step.
+    ownerLeft = true;
+    await page.getByRole('button', { name: 'Stop all automatic trading' }).click();
+    await page.locator('#limits-msg.bad', { hasText: 'Not finished on' }).waitFor();
+    assert.match(await page.textContent('#limits-msg'), /One of its current owners must send the step listed below from their own wallet; until then RektBull's key can still trade for it\./);
+    assert.ok(await page.locator('#stop-calls li', { hasText: 'one of its current owners sends this from their own wallet' }).isVisible());
+    assert.doesNotMatch(await page.textContent('#limits-msg'), /can't trade for you there any more/);
+    console.log('✔ stop: a Safe whose session only another owner can end is shown as not finished');
 
     await page.setViewportSize({ width: 375, height: 800 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);

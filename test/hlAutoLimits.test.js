@@ -51,6 +51,7 @@ async function setup(t) {
   const s = {
     db, acct, wallet, sent: [], lost: [], loseTriggers: 0, held: { [wallet]: [] }, agentListed: true, slowReads: 0, orderStatus: () => ({ status: 'unknownOid' }), fills: [],
     onOrder: o => ({ filled: { totalSz: o.s, avgPx: o.p, oid: 1 } }),
+    cloids: new Map(), // Hyperliquid's order id -> the client id it was placed with (orderStatus shows it)
   };
   hl._reset();
   auto._resetNonce();
@@ -65,12 +66,21 @@ async function setup(t) {
         throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
       }
       s.sent.push(body);
-      if (body.action.type === 'order') return { status: 'ok', response: { type: 'order', data: { statuses: body.action.orders.map(o => s.onOrder(o)) } } };
+      if (body.action.type === 'order') {
+        const statuses = body.action.orders.map(o => s.onOrder(o));
+        statuses.forEach((st, i) => { const oid = st?.resting?.oid ?? st?.filled?.oid; if (oid !== undefined && body.action.orders[i].c) s.cloids.set(oid, body.action.orders[i].c); });
+        return { status: 'ok', response: { type: 'order', data: { statuses } } };
+      }
       if (body.action.type === 'cancel') return { status: 'ok', response: { type: 'cancel', data: { statuses: body.action.cancels.map(() => 'success') } } };
       return { status: 'ok', response: { type: 'default' } };
     }
     if (body.type === 'metaAndAssetCtxs' && s.slowReads) await new Promise(r => setTimeout(r, s.slowReads)); // a real network read takes a moment
-    if (body.type === 'orderStatus') return s.orderStatus(body);
+    if (body.type === 'orderStatus') {
+      // As Hyperliquid: an order placed with a client id shows it.
+      const r = s.orderStatus(body);
+      const c = typeof body.oid === 'number' ? s.cloids.get(body.oid) : body.oid;
+      return r?.order?.order && !('cloid' in r.order.order) && c ? { ...r, order: { ...r.order, order: { ...r.order.order, cloid: c } } } : r;
+    }
     if (body.type === 'userFills' || body.type === 'userFillsByTime') return typeof s.fills === 'function' ? s.fills() : s.fills;
     if (body.type === 'clearinghouseState' && s.onAccountRead) { // something happening while an order is being checked
       const f = s.onAccountRead;
@@ -291,9 +301,11 @@ test('a copy\'s close closes only what the copy filled; stopping a follow cancel
   s.onOrder = keep;
   let { rows: [lc] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close' ORDER BY created_at DESC LIMIT 1`);
   assert.equal(lc.status, 'unknown');
+  let unreadable = 1; // the trade service's read of the stop-loss fails; the signing service's own read (it checks the
+  // order is one it signed before it signs the cancel) goes through
   s.orderStatus = b => {
     if (b.oid === auto.cloidOf(lc)) return { status: 'order', order: { status: 'filled', order: { oid: 99, origSz: String(eth2), sz: '0', limitPx: '1800' } } };
-    if (b.oid === 2) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    if (b.oid === 2 && unreadable-- > 0) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
     return resting();
   };
   s.fills = [{ oid: 99, sz: String(eth2), px: '1832' }];
@@ -1004,7 +1016,8 @@ test('a copy\'s missing exits wait while its close is under way; its close cance
 
   // The lost stop-loss did land: the close finds it by its client id, though its order id was never recorded, and
   // cancels it, so it can't close part of the user's own ETH later.
-  s.orderStatus = b => (b.oid === auto.exitCloid(open, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 950, origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
+  // (Hyperliquid answers by either id, and shows the client id it was placed with.)
+  s.orderStatus = b => ([auto.exitCloid(open, 'sl'), 950].includes(b.oid) ? { status: 'order', order: { status: 'open', order: { oid: 950, cloid: auto.exitCloid(open, 'sl'), origSz: String(eth), sz: String(eth) } } } : { status: 'unknownOid' });
   n = s.sent.length;
   await auto.tick();
   const { rows: [cl] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'close'`);

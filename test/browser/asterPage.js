@@ -14,11 +14,11 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BUILDER = '0x' + 'b1'.repeat(20);
-const rektbullKey = ethers.Wallet.createRandom();
+const { fakeKms, WRAP_KEY } = require('../helpers/fakeKms');
 const IPS = '203.0.113.7';
 Object.assign(process.env, {
   DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ASTER_ENABLED: 'true', ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001',
-  ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_ADDRESS: rektbullKey.address, ASTER_AGENT_IP_WHITELIST: IPS, HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
+  ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_IP_WHITELIST: IPS, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
 });
 
 (async () => {
@@ -27,7 +27,13 @@ Object.assign(process.env, {
   await require('../../src/config/migrate').migrate();
   // The browser's requests carry no country, so Aster's own region list would refuse them: clear it here.
   for (const v of ['aster', 'aster_auto']) await require('../../src/compliance/regions').set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
-  require('../../src/aster/auto').setSignerForTests(rektbullKey);
+  // The account's own Aster key is made by the signing service (in-process, under a stand-in KMS) when the trade service
+  // passes by: here every half second.
+  const ledger = require('../../src/signer/ledger');
+  await ledger.resetForTests();
+  require('../../src/signer/keystore').setClientForTests(fakeKms());
+  const agentKeys = require('../../src/aster/agentKeys');
+  const making = setInterval(() => agentKeys.provision().catch(() => {}), 500);
   // The trader being copied, on the stand-in Hyperliquid: nothing open yet.
   require('../../src/providers/hyperliquid').setTransport(async (_p, b) => (b.type === 'clearinghouseState' ? { marginSummary: { accountValue: '1000' }, assetPositions: [] } : null));
   const A = require('../../public/aster-core.js');
@@ -57,11 +63,11 @@ Object.assign(process.env, {
     }
     const p = form(query || body);
     sent.push({ method, path, p, signed: query || body });
-    if (path === '/fapi/v3/approveAgent') { agents.push({ agentAddress: p.agentAddress, agentName: p.agentName, canWithdraw: false }); return ok({ code: 200, msg: 'success' }); }
+    if (path === '/fapi/v3/approveAgent') { agents.push({ agentAddress: p.agentAddress.toLowerCase(), agentName: p.agentName, ipWhitelist: p.ipWhitelist, canWithdraw: false }); return ok({ code: 200, msg: 'success' }); }
     if (path === '/fapi/v3/approveBuilder') { builders.push({ builderAddress: p.builder, maxFeeRate: p.maxFeeRate }); return ok({ code: 200, msg: 'success' }); }
     if (path === '/fapi/v3/updateBuilder') { builders.forEach(b => { if (b.builderAddress === p.builder) b.maxFeeRate = p.maxFeeRate; }); return ok({ code: 200, msg: 'success' }); }
-    if (path === '/fapi/v3/agent' && method === 'DELETE') { agents.splice(0, agents.length, ...agents.filter(a => a.agentAddress !== p.agentAddress)); return ok({ code: 200, msg: 'success' }); }
-    if (path === '/fapi/v3/agent') return agents.some(a => a.agentAddress === p.signer) ? ok(agents) : { status: 400, data: { code: -1000, msg: 'signer not authorized' } };
+    if (path === '/fapi/v3/agent' && method === 'DELETE') { agents.splice(0, agents.length, ...agents.filter(a => a.agentAddress !== String(p.agentAddress).toLowerCase())); return ok({ code: 200, msg: 'success' }); }
+    if (path === '/fapi/v3/agent') return agents.some(a => a.agentAddress === String(p.signer).toLowerCase()) ? ok(agents) : { status: 400, data: { code: -1000, msg: 'signer not authorized' } };
     if (path === '/fapi/v3/builder') return ok(builders);
     if (path === '/fapi/v3/balance') return ok([{ asset: 'USDT', balance: '500', availableBalance: '450', crossUnPnl: '0' }]);
     if (path === '/fapi/v3/positionRisk') return ok(position ? [position] : []);
@@ -183,7 +189,8 @@ Object.assign(process.env, {
     assert.deepEqual([closeOrder.p.side, closeOrder.p.reduceOnly, closeOrder.p.quantity], ['SELL', 'true', '0.003']);
     console.log('✔ position closed with a reduce-only order');
 
-    // Automatic trading: RektBull's key, approved with limits, locked to the trade service's address; what's enforced where.
+    // Automatic trading: the account's own key, made for it, approved with terms the wallet signs, locked to RektBull's
+    // address; what's enforced where.
     await page.locator('#auto-card').waitFor();
     assert.match(await page.textContent('#auto-terms'), /not onchain and not by Aster/);
     assert.match(await page.textContent('#auto-terms'), /margin in your Aster account/);
@@ -209,14 +216,18 @@ Object.assign(process.env, {
     await page.click('#a-risks-save');
     await page.locator('#a-status', { hasText: 'you chose: Thin markets' }).waitFor();
     assert.match((await page.evaluate(() => window.__asked)).join('\n'), /Thin markets: /);
+    const { rows: [ownKey] } = await db.query(`SELECT address FROM aster_agent_keys WHERE status = 'granted'`);
     const grantReq = sent.filter(s => s.path === '/fapi/v3/approveAgent').at(-1);
-    assert.deepEqual([grantReq.p.agentAddress, grantReq.p.agentName, grantReq.p.ipWhitelist, grantReq.p.canWithdraw], [rektbullKey.address.toLowerCase(), 'rektbull-auto', IPS, 'false']);
+    assert.deepEqual([grantReq.p.agentAddress.toLowerCase(), grantReq.p.agentName, grantReq.p.ipWhitelist, grantReq.p.canWithdraw], [ownKey.address, 'rektbull-auto', IPS, 'false']);
+    // The terms the wallet signed are with the signing service: the latest, thin markets on.
+    const { rows: [held] } = await db.query('SELECT terms FROM signer.aster_terms WHERE agent = $1', [ownKey.address]);
+    assert.deepEqual([held.terms.maxTradeUsd, held.terms.maxDayUsd, held.terms.maxLeverage, held.terms.thinMarkets], [100, 300, 3, true]);
     assert.equal(A.recoverUser('ApproveAgent', grantReq.p), wallet.address.toLowerCase(), 'the wallet signed it');
     // The fees on the trades RektBull decides: the earlier 0.01% approval raised to 0.10% (UpdateBuilder).
     await page.click('#a-fee');
     await page.locator('#a-msg', { hasText: 'Fees approved.' }).waitFor();
     assert.equal(sent.filter(s => s.path === '/fapi/v3/updateBuilder').at(-1).p.maxFeeRate, '0.001');
-    console.log('✔ automatic trading approved: RektBull\'s key, perps only, locked to the trade service\'s address; its fees approved');
+    console.log('✔ automatic trading approved: the account\'s own key and its signed terms, perps only, locked to RektBull\'s address; its fees approved');
 
     // Copying a Hyperliquid trader onto Aster.
     await page.locator('#copy-card').waitFor();
@@ -238,7 +249,7 @@ Object.assign(process.env, {
     await page.click('#a-revoke');
     await page.locator('#a-msg', { hasText: 'removed from your Aster account' }).waitFor();
     assert.equal(removals().length, before + 1, 'one removal sent');
-    assert.equal(removals().at(-1).p.agentAddress, rektbullKey.address.toLowerCase());
+    assert.equal(removals().at(-1).p.agentAddress.toLowerCase(), ownKey.address);
     console.log('✔ automatic trading stopped, RektBull\'s key removed');
 
     // Ended: revoked by the wallet, and gone from the browser.
@@ -247,7 +258,7 @@ Object.assign(process.env, {
     assert.equal(removals().length, before + 2, 'the trading key\'s removal sent too');
     const ended = removals().at(-1).p.agentAddress;
     assert.match(String(ended), /^0x[0-9a-f]{40}$/);
-    assert.notEqual(ended, rektbullKey.address.toLowerCase(), 'this time the browser\'s own key');
+    assert.notEqual(ended.toLowerCase(), ownKey.address, 'this time the browser\'s own key');
     assert.equal(await page.evaluate(k => localStorage.getItem(k), stored[0]), null);
     assert.equal(await page.isHidden('#order-card'), true);
     console.log('✔ trading key ended');
@@ -259,8 +270,10 @@ Object.assign(process.env, {
     assert.deepEqual(errors, []);
     console.log('all passed');
   } finally {
+    clearInterval(making);
     await browser.close();
     server.close();
+    await ledger.end();
     await db.getPool().end();
   }
 })().catch(err => { console.error(err); process.exit(1); });

@@ -50,13 +50,23 @@ require('../src/providers/gmx').setSquidTransport(async () => ({ status: 200, da
 
 /* The signing service. */
 const signerClient = require('../src/signer/client');
-const signer = { signed: [] };
+const signer = { signed: [], kept: new Map(), intents: new Map() };
 signerClient.gmxMakeKey = async () => ({ address: ethers.getAddress(SUB) });
 signerClient.gmxSendTerms = async () => ({ ok: true });
 signerClient.gmxSign = async req => {
+  if (req.intent && signer.intents.has(req.intent)) return { tx_hash: signer.intents.get(req.intent), sent: true };
   signer.signed.push(req);
+  // The signing service sends what it signs itself and keeps it; the trade service gets only its hash.
   const raw = ethers.hexlify(ethers.toUtf8Bytes(`signed ${signer.signed.length}`));
-  return { raw, tx_hash: ethers.keccak256(raw) };
+  signer.kept.set(ethers.keccak256(raw), raw);
+  if (req.intent) signer.intents.set(req.intent, ethers.keccak256(raw));
+  node.sent.push(raw);
+  return { tx_hash: ethers.keccak256(raw), sent: true };
+};
+signerClient.gmxRebroadcast = async ({ tx_hash: hash }) => { if (signer.kept.has(hash)) node.sent.push(signer.kept.get(hash)); return { sent: signer.kept.has(hash) }; };
+signerClient.gmxIntent = async ({ intent }) => {
+  if (!signer.intents.has(intent)) { const e = new Error('This service signed nothing for that intent.'); e.refused = true; e.code = 'unknown_intent'; e.status = 404; throw e; }
+  return { tx_hash: signer.intents.get(intent) };
 };
 signerClient.gmxShredKey = async () => ({ ok: true });
 const S = require('../src/gmx/subaccount');

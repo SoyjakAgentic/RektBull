@@ -458,6 +458,40 @@ graduated ones). A user's coins are only as transferable as the coin's own code
 lets them be. Withdrawing works whenever the coin allows the transfer; nothing in
 RektBull's contracts can stop it.
 
+**Virtuals' early warning** (`src/trade/virtualsControls.js`). The trade service
+reads those controls from the Virtuals coin's own contract (AgentTokenV3 and V4
+have the same functions): whether it refuses transfers to the user's wallet or to
+their hold (`blacklists`), whether the hold is one of its "liquidity pools"
+(`isLiquidityPool`), and its taxes (`projectBuyTaxBasisPoints`,
+`projectSellTaxBasisPoints`; 1% each way on every coin read):
+- before a budget buys a Virtuals coin: a tax above 1% fails the coin's checks
+  (the check `virtuals_controls`, naming the coin's contract as its source), and
+  each budget's buy reads its hold's controls again, then and there (never from the
+  cache): a blocked wallet or hold, a hold made a pool, or a tax above 1% stops that
+  budget's buy. A read that fails stops the buy too. A graduation every budget
+  skipped shows as skipped, never as bought (each budget's own reason is its
+  owner's, not shown in the public feed); one whose reads failed before any buy
+  was tried, or none bought because a provider's limit refused a budget's reads
+  (nothing sent), is taken again at the next pass, while its checks are fresh;
+- at every exit check of a Virtuals coin a budget holds (every pass, as the other
+  exits; each reading kept at most 30 seconds): any of them, read again then to
+  confirm it, sells the position now (`virtuals_controls`), while a sale still works
+  (a sale pays VIRTUAL, which the coin doesn't control), never below the floor. The
+  user is told what happened, once for each reading (a tax that changes again, back
+  to an earlier value too, is a new notice): the sale sent (only once the chain has
+  taken it, landed already or not), the sale refused (nothing sent) or failed after
+  it was sent (it reverted), or the sale held at the floor. Their wallet blocked in
+  the latest reading, they aren't told to withdraw, since they can't. A read that
+  fails leaves the usual exit rules. The sale is of the position that was read: one
+  changed since (a buy, another position in its place) is read again at the next
+  pass. Each notice is stored, then queued to the user's alert channels; one whose
+  queueing fails is queued again at the next pass, for a day. Reading positions back,
+  confirming trades and exits are never refused by a provider's daily limit.
+
+That watch is the trade service's rule, not the contract's, and the page says so:
+a blacklist emits no event and Virtuals can act within one block, so it lowers
+the risk, it doesn't remove it. Coins in the user's own wallet aren't watched.
+
 **Upgradeable venues.** four.meme's TokenManager2 and Virtuals' BondingV5 and
 FRouterV3 are proxies: their admins can change their code. The contract checks
 every buy's result: the coins that reached the hold, the minimum, and the

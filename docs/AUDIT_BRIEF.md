@@ -8,26 +8,27 @@ fixed or explicitly accepted.*
 
 | File | nSLOC | Lines |
 |---|---|---|
-| `contracts/contracts/RektBullTradeRouter.sol` | 227 | 327 |
-| `contracts/contracts/RektBullSafeModule.sol` | 46 | 81 |
+| `contracts/contracts/RektBullTradeRouter.sol` | 256 | 381 |
+| `contracts/contracts/RektBullSafeModule.sol` | 70 | 126 |
 | `contracts/contracts/RektBullYieldRouter.sol` (automatic yield rebalancing; [YIELD_ROUTER.md](YIELD_ROUTER.md) states its guarantees, `contracts/test/yieldRouter.test.js` tries to break them on a Base mainnet fork; the pre-audit fixes of 12 November 2026, the best-venue rule for deposits, the fee-free redeposit window and the Aave health-factor floor, and the accepted rate-manipulation risk are in YIELD_ROUTER.md) | — | ~310 |
 | `contracts/contracts/RektBullMemeRouter.sol` (automatic meme trades from orders the user signs; [MEME_ROUTER.md](MEME_ROUTER.md) states its guarantees, `contracts/test/memeRouter.test.js` tries to break them; added after this brief, for the same engagement) | ~190 | 267 |
 | `solana/programs/rektbull-orders/src/lib.rs` (Solana, Anchor 0.32: the Meme Router's twin for pump.fun, PumpSwap and Jupiter; [SOLANA_ORDERS.md](SOLANA_ORDERS.md) states its guarantees; `tests/orders.rs` and `tests/pump_fun.rs` try to break them, `tests/venues.rs` checks PumpSwap and Jupiter, `tests/js_client.rs` runs the trade service's own transactions; budgets, its automatic buys within limits it enforces, are in [BUDGET_ORDERS.md](BUDGET_ORDERS.md) and `tests/budgets.rs`; their trades on DEX pools and launchpads beyond pump.fun (Raydium AMM v4, CPMM, CLMM and LaunchLab, Orca Whirlpools, Meteora DLMM, DAMM v2 and DBC, with a second key's Ed25519 signature on every trade; added 3 December 2026) are in BUDGET_ORDERS.md "Solana DEX pools and launchpads" and `tests/dex.rs`; a Solana specialist may be a separate engagement. The trade service that fills orders, `src/trade/solanaOrders.js`, is for reading: the program doesn't trust it) | — | ~1,150 with tests in the file |
 | `contracts/contracts/RektBullMemeBudgets.sol` and `RektBullMemeHold.sol` (BNB Chain and Base budgets: automatic meme buys within limits the contract enforces, the coins in a hold per user, exits by a floor; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "BNB Chain and Base" states the guarantees, `contracts/test/memeBudgets.test.js` and `MemeBudgets.invariant.t.sol` try to break them, `contracts/scripts/memeBudgets{Bsc,Base}Check.js` run them against four.meme, PancakeSwap, Virtuals, Clanker and Uniswap v4 on copies of the chains; added 29 November 2026, for the same engagement) | ~570 | 754 |
 | `contracts/contracts/RektBullDexBudgets.sol` (automatic copy buys in ordinary DEX pools on Ethereum, Arbitrum, Base, BNB Chain and Robinhood Chain: Uniswap v2/v3/v4, SushiSwap, PancakeSwap v2/v3, Camelot v2/v3, Aerodrome classic and Slipstream; the same budget, hold and floor model as the Meme Budgets, plus a second key's EIP-712 signature on every buy and sale, a minimum pool depth and a price-impact bound; [BUDGET_ORDERS.md](BUDGET_ORDERS.md) "DEX pools" states the guarantees and the accepted risk, `contracts/test/dexBudgets.test.js` runs it against each venue's real pools on copies of the four chains and `DexBudgets.invariant.t.sol` tries to break them; added 3 December 2026, the owner's decision, for the same engagement) | ~620 | 780 |
-| **Total** | **273 + the Yield and Meme Routers** | |
+| **Total** | **326 + the Yield and Meme Routers** | |
 
 - **Commit:** `31c9c8c` on `main` of `SoyjakAgentic/RektBull` (or the commit we
   freeze when the audit is booked).
-- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. The budgets contracts, each
+- **Compiler:** solc 0.8.24, optimizer on (200 runs), `viaIR: true`, EVM target `cancun`. The Trade Router and the
+  Safe Module: solc 0.8.39 at the same settings (second Opus audit, TS2-6). The budgets contracts, each
   with the `RektBullMemeHold.sol` it creates: solc 0.8.39, `viaIR: true`, `cancun`; `RektBullDexBudgets.sol` optimized
   for 1 run (for size), `RektBullMemeBudgets.sol` for 200 (second Opus audits, DB2-3 and MB2-2).
 - **Dependencies:** OpenZeppelin Contracts 5.6.1 (`SafeERC20`, `ReentrancyGuard`,
   `IERC20Metadata`).
 - **Out of scope** (but their integration with ours is in scope):
   - MetaMask Delegation Framework v1.3.0: `DelegationManager`,
-    `EIP7702StatelessDeleGator` and the Redeemer, Timestamp, AllowedTargets and
-    AllowedMethods enforcers.
+    `EIP7702StatelessDeleGator` and the Redeemer, Timestamp, AllowedTargets,
+    AllowedMethods and Nonce enforcers.
   - Safe 1.4.1.
   - Coinbase Smart Wallet and Coinbase's Spend Permission Manager.
   - 0x's AllowanceHolder.
@@ -93,15 +94,19 @@ an allowlisted venue).
 | G2 | All output goes to the trading account, and any input the venue didn't use goes back to it. The router keeps nothing between transactions | `_trade` |
 | G3 | The fee is at most 1% (`MAX_FEE_BPS`, a constant), paid only to the immutable `FEE_WALLET` | constructor, `_trade` |
 | G4 | The output is at least the Chainlink fair value less `MAX_SLIPPAGE_BPS` (≤ 5%, deployed at 2%), and at least the caller's `minAmountOut`. Calldata that pays someone else, pays less, or takes more than approved must revert the whole trade | `_trade` |
-| G5 | Every trade fits the account's own limits: per-trade USD, per-period USD, expiry. Selling up to what this router bought for the account (with trades that counted) is exempt; everything else counts | `_check`, `_spend`, `_trade` |
+| G5 | Every trade fits the account's own limits: per-trade USD, per-period USD, expiry (after which nothing trades, exempt sales included). Selling up to what this router bought for the account (with trades that counted) under its current epoch is exempt from the per-trade and period limits; everything else counts. `revoke()`, new limits after the grant ended, and lower limits move the epoch on | `_check`, `_spend`, `_trade`, `setLimits` |
 | G6 | Prices are fresh (per-token max age), positive, and not used while the L2 sequencer is down or within an hour of restarting | `_price`, `_checkSequencer` |
 | G7 | No owner, admin, upgrade, pause or setter for the fee, fee wallet, venues, tokens or feeds. Every write function only changes the caller's own state, or trades for an account under G1 | whole contract |
-| G8 | Safe module: only the Safe's named session key, before its expiry (≤ 30 days), can make the Safe call exactly `router.swap(p)`, with value 0 and operation CALL. Only the Safe itself can set or revoke its session | `RektBullSafeModule` |
+| G8 | Safe module: only the Safe's named session key, before its expiry (≤ 30 days), can make the Safe call exactly `router.swap(p)`, with value 0 and operation CALL. Only the Safe itself can set its session; the Safe, any one of its owners (`revokeFor`) or the session key (`renounce`, `retire`) can end it | `RektBullSafeModule` |
 | G9 | Each venue approval is for exactly the trade amount and is reset to 0 after the call | `_trade` |
 
 **Accepted worst case when the session key is compromised:**
 - trades within the user's limits, each at up to the slippage bound (2%) below
   fair value, plus the 1% fee;
+- while the grant lasts, sales of what the router bought for the account (up to
+  its credit, not counted against the limits, so one sale can be larger than
+  them; credits add up across renewals at the same or higher limits), at the
+  same price bound;
 - buying a token that later loses value.
 
 **Never acceptable:** any transfer to an address other than the account, the
@@ -148,7 +153,7 @@ Please look hard at these:
    - What happens if the module is enabled on a Safe that never set a session.
    - Is a 30-day maximum session sensible?
 9. **The MetaMask path:**
-   - With only the four caveats above, can a redemption reach anything but
+   - With only the five caveats above, can a redemption reach anything but
      `router.swap` (for example through a batch execution mode)?
    - Our service only builds single-mode executions; please confirm the caveats
      themselves enforce this.
@@ -207,7 +212,7 @@ npm install
 npm test        # 53 tests on a fork of Base Sepolia
 ```
 
-- `test/breakIt.test.js`: 27 tests for the router and the MetaMask path,
+- `test/breakIt.test.js`: 28 tests for the router and the MetaMask path,
   against MetaMask's real deployed contracts.
 - `test/walletsBreakIt.test.js`: 19 tests for the Safe module, against real
   Safe 1.4.1, and the Coinbase path, against Coinbase's real factory and Spend
@@ -399,7 +404,7 @@ reproduced before anything was changed; each fix has a regression test.
 | | N-3, N-4, N-5 (Info) Unused input still consumes the order; native refunds on non-unwrap fills pay the fee; docs out of date | Documented in MEME_ROUTER.md | (docs) |
 | Safe Module | N-1 `revokeFor` forwarded through a nested owner-Safe's fallback let an outsider end another Safe's session | `revokeFor` and `renounce` take exact calldata | `safeModuleReReview.test.js` N-1 (real Safe 1.4.1) |
 | | N-2 `renounce` is one transaction per Safe, and a pending signed `setSession` could revive a key | `retire()`: the session key gives up every session at once, for good; a retired key can't trade or be named again | N-2 test |
-| | N-3 The documented stop (revoke with disabling) isn't in the app yet | NatSpec no longer claims it; the app's stop button must send `revoke()` (Stage 4, trade service integration) | (procedure) |
+| | N-3 The documented stop (revoke with disabling) isn't in the app yet | NatSpec no longer claims it; the app's stop button must send `revoke()` (Stage 4, trade service integration). Built after the second Opus audit (TS2-2): the stop sends `revokeFor(safe)` from the signed-in owner | `tradeRouterSafeAudit2.test.js` TS2-2 |
 | | N-4 `SessionRevoked` was emitted with no session | Emitted only when a session ended | N-4 test |
 | Solana orders | N-1 Per-owner transit stranded rent: users' volume accounts (about 0.0037 SOL) and the executor's token accounts (about 0.002 SOL per user and coin) | A fill closes transit's emptied token accounts, rent back to the executor who opened them (left open if Token-2022 withheld fees prevent closing); new `close_volume_account`, signed by the owner, closes their transit's pump.fun or PumpSwap volume account and returns its rent to them (only that instruction, never from a fill) | orders.rs; pump_fun.rs `the_owner_gets_their_volume_accounts_rent_back` (real pump.fun) |
 | | N-2 The input fee could silently be 0 when the venue used everything | A fill that leaves no room for the fee is refused (`NoRoomForFee`) | `a_fill_that_leaves_no_room_for_the_fee_is_refused` |
@@ -675,3 +680,38 @@ transit from outside the instruction.
 Not confirmed: SO2-1 against the real Jupiter, PumpSwap and DEX programs (whether a trader can name a receiving account
 outside transit; the repo has no saved copies of those programs), and SO2-5 on a live validator (proven on Agave 4.3.2
 in LiteSVM). Both fixes hold either way.
+
+### Second Opus audit: the Trade Router and Safe Module (25 December 2026)
+
+A second review of `RektBullTradeRouter.sol` and `RektBullSafeModule.sol` and of how the app uses them (the delegation
+template, the permissions registry, the setup calls, the exit watcher and the page's stop), assuming a stolen session
+key (with code, through EIP-7702), a hostile venue or 0x Settler behind 0x's real AllowanceHolder, and an outsider. 0
+Critical, 0 High, 0 Medium, 5 Low, 2 Info. Nothing found moves a user's funds to anyone but the account, the fee
+wallet or the exchange's counterparty (G1 to G9 held, with 14 attacks tried and refused). Each proof is now a
+regression test (`contracts/test/TradeRouterSafeAudit2.t.sol` and `contracts/test/tradeRouterSafeAudit2.test.js`,
+with `contracts/contracts/test/TradeSafeAudit2Mocks.sol`: on copies of Base Sepolia, against MetaMask's, Safe's and
+Coinbase's real contracts, and of Base, against 0x's real AllowanceHolder). Please review each fix.
+
+| Finding | What changed | Regression test |
+|---|---|---|
+| TS2-1 (Low) MetaMask: the page's stop sent only the router's `revoke()`. The delegation stayed valid, and the next `setLimits` revived every unexpired delegation the wallet had signed, including one to a key RektBull had rotated out | Every Trade Router delegation carries a fifth caveat, MetaMask's NonceEnforcer at the wallet's current nonce (the registry requires it and checks the nonce onchain); the stop moves the nonce on (`incrementNonce`), which ends them all for good | TS2-1 (real DelegationManager v1.3.0); `test/trading.test.js` (the registry) |
+| TS2-2 (Low) Safe: the stop sent the router's `revoke()` from the owner's own wallet, so the Safe's session and limits stayed live while the page said it had stopped (the re-review's N-3, still open) | `POST /v1/trading/auto/stop` (`permissions.stop`) gives the calls the signed-in wallet sends: the module's `revokeFor(safe)` for each Safe the account linked whose session is live. The Safe's own router limits can only be cleared from the Safe: listed for its owners | TS2-2 (real Safe 1.4.1); `test/autonomous.e2e.js` (the stop, end to end) |
+| TS2-3 (Low) Sell credits outlived a lowering of the limits and added up across renewals: a stolen key sold $4,800 of WETH the user got elsewhere, exempt, under a $10 limit | `setLimits` with a lower per-trade or period limit moves the epoch on, as an ended grant does; a live renewal at the same or higher limits still keeps the credits (N-3), which now add up across renewals by design, as the NatSpec and SESSION_KEYS.md say | TS2-3 (both) |
+| TS2-4 (Low) The wallet-side caps the app set up (a Coinbase spend permission of one day's limit at the setup price; ERC-20 approvals of the limits at the day's price) could refuse the stop-loss, which always sold the whole position and retried it forever | The exit watcher sells what the wallet allows now (its balance, and the allowance or what is left of the spend permission's period) and the rest at a later check, alerting the user when an approval is what's short (`exits.sellableNow`). A token the router buys gets twice the limits' worth (Coinbase: over the whole permission, a day) | TS2-4 (Coinbase, real Spend Permission Manager; ERC-20) |
+| TS2-5 (Low) The router's setters accepted calls forwarded by a Safe's fallback handler: a Safe that made the router its fallback handler let any outsider set its limits and trade it | `setLimits`, `setOperator` and `revoke` take exact calldata, as the module's setters do. `swap`'s calldata is dynamic, so a forwarded `swap` can't be told apart: it stays within the limits the owners set. SESSION_KEYS.md: never make the router or the module a Safe's fallback handler | TS2-5 (real Safe 1.4.1) |
+| TS2-6 (Info) Both were built with solc 0.8.24 via IR, which has two published 2026 optimizer bugs (SOL-2026-7, SOL-2026-10); no miscompilation was found | Built with 0.8.39 at the same settings; the deploy pre-flight requires it (`checkSources`). Re-check SOL-2026-10 when 0.9.1 ships | TS2-6 (the version, from the code's metadata) |
+| TS2-7 (Info) "An exit is never blocked by them" was false: once the grant ends nothing trades, exempt sales included | The NatSpec, SESSION_KEYS.md, `exits.js` and the permission screen state the rule (no grace period: a stolen key would keep selling after the grant) | TS2-7 |
+
+The audit also listed 20 statements in the NatSpec, this brief, SESSION_KEYS.md, ROUTER_DEPLOYMENT.md, `exits.js` and
+the page that weren't true (among them the line counts, G8's "only the Safe itself", the accepted worst case, "per
+token", the Smart Sessions module, the Safe Module's size and the stop button); all are corrected. Alongside it the two
+contracts got Halmos checks (`contracts/fuzz/halmos/SafeModule.halmos.sol`, 7, and `TradeRouter.halmos.sol`, 7, among
+them TS2-3's and TS2-5's rules; two pick the trade's size from fixed values, because the credit arithmetic is too much
+for the solver with a symbolic one). Each was run against the contract with its rule taken out (16 such changes), and
+failed each time. Their Medusa suites ran 30 minutes each with no failure, and Slither found nothing new. Moving to
+0.8.39 showed a test-harness quirk: its optimizer may keep one read of `block.timestamp` across a `vm.warp`, so
+`TradeRouterAudit.t.sol` now reads the time with `vm.getBlockTimestamp()` (the contracts aren't affected: the time
+is constant within a real transaction).
+
+`contracts/config/<chain>.json` still lists both contracts under `awaitingAudit`: this review doesn't replace the
+external audit, so the deploy pre-flight refuses them until that audit's commit replaces `auditedCommit`.

@@ -48,6 +48,7 @@
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { ident } = require('../lib/sqlText'); // a table or column name, only from a fixed list
 const coverage = require('../lib/feedCoverage');
 const env = require('../config/env');
 const logger = require('../config/logger');
@@ -238,15 +239,15 @@ async function follow(account, body, { before } = {}) {
   if (!markets.isAddress(body.leader)) no('The trader must be a Hyperliquid account address (0x and 40 hex characters).', 400, 'bad_request');
   const leader = body.leader.toLowerCase();
   if (leader === account.wallet.toLowerCase()) no('That\'s your own account.', 400, 'bad_request');
-  if (leader === relay.builder()?.b || leader === env.asterAgentAddress || await require('./agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
+  if (leader === relay.builder()?.b || await require('./agentKeys').isOurs(leader) || await require('../aster/agentKeys').isOurs(leader)) no('That address is RektBull\'s own.', 400, 'bad_request');
   const s = checkSettings(body, g);
   // GMX copies carry the follow's stop-loss (a StopLossDecrease GMX cancels when the position closes); not a take-profit.
   if (gmxAuto && s.tp !== null) no('Copies onto GMX carry your stop-loss only: leave take_profit_pct empty.', 400, 'bad_request');
   if (asterAuto && require('../aster/relay').builder()) {
-    // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with RektBull's key).
+    // Copies are trades RektBull decides: their fees must be approved on the Aster account (read with the grant's key).
     const r = require('../aster/relay').decidedRates();
     let approved = 0;
-    try { approved = await asterAuto.approvedRate(account.wallet, 'follow'); } catch (err) {
+    try { approved = await asterAuto.approvedRate(g, 'follow'); } catch (err) {
       no(`What's approved on your Aster account couldn't be read (${err.message}), so copying can't start yet.`, 503, 'aster_unavailable');
     }
     if (approved < Number(r.profitClose)) {
@@ -313,7 +314,7 @@ async function stop(account, id, { close = false } = {}) {
   }
   // Opens this follow queued and hasn't sent yet are cancelled with it (audit B, finding 9); closes go ahead.
   for (const table of ['hl_auto_intents', 'aster_auto_intents']) {
-    await db.query(`UPDATE ${table} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
+    await db.query(`UPDATE ${ident(table, ['hl_auto_intents', 'aster_auto_intents'])} SET status = 'cancelled', error = 'Cancelled: you stopped copying this trader. Nothing was sent.', finished_at = now()
       WHERE follow_id = $1 AND status = 'queued' AND side <> 'close'`, [id]);
   }
   // On GMX, an open not sent yet is cancelled the same way; one already on its way is left to the copy's record (a
@@ -360,7 +361,7 @@ const fenced = (lease, after) => ({ before: c => lease.fence(c), after });
 
 /** A close recorded with its order: only a copy still open, so two reads can't both close it. */
 async function closedBy(c, t, column, intentId, reason) {
-  const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', ${column} = $2, reason = $3, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, intentId, reason]);
+  const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', ${ident(column, ['close_intent'])} = $2, reason = $3, closed_at = now() WHERE id = $1 AND status = 'open'`, [t.id, intentId, reason]);
   if (!rowCount) throw new Error('this copy was closed meanwhile');
 }
 

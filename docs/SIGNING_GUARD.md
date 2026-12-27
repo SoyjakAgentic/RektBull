@@ -42,7 +42,7 @@ If the guard or its pins didn't load, nothing is signed.
 `cow.js`, `crosschain.js`, `src/gmx/constants.js`, `src/polymarket/contracts.js`, `src/yield/venues.js`,
 `src/services/launchpads.js`, `src/trade/networks.js`, `src/trade/solanaOrderProgram.js`) and from the address
 settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `YIELD_ROUTERS`, `MEME_BUDGETS_EXECUTOR`,
-`DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_AGENT_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
+`DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
 `POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `CRYPTO_DEPOSIT_XPUB`, `SIWE_DOMAIN`, `SIWE_URI`, the Solana order program, executor and
 checker, and the fee wallets and treasuries).
 
@@ -109,7 +109,8 @@ a Merkle claim for the user, a mint to the user, enabling RektBull's Safe module
 | Hyperliquid `ApproveAgent` | a key the page made itself, or an automatic grant's own key (named `rektbull-auto`) |
 | Hyperliquid `ApproveBuilderFee` | RektBull's builder, at most RektBull's highest rate |
 | Hyperliquid `SendAsset` | to the user; every other Hyperliquid transfer or withdrawal, and wallet-signed L1 actions, refused |
-| Aster `ApproveAgent` | RektBull's pinned agent or a key the page made; `ApproveBuilder`/`UpdateBuilder` RektBull's builder at most RektBull's rate; `DelAgent`, `DelBuilder` |
+| Aster `ApproveAgent` | a key the page made itself, or the account's own automatic-trading key the page was given; `ApproveBuilder`/`UpdateBuilder` RektBull's builder at most RektBull's rate; `DelAgent`, `DelBuilder` |
+| RektBull Aster automatic-trading terms (`AsterAutoTradingTerms`) | for the user's account, and the key the page was given for the approval |
 | RektBull automatic-trading terms, Snapshot `Vote` | for the user |
 | RektBull GMX automatic-trading terms (`GmxAutoTradingTerms`) | for the user's account, and the key the page was given for the approval |
 | MetaMask `Delegation` | MetaMask's Delegation Manager; to RektBull's session key; limited to the Trade Router, to that key as redeemer, and to listed methods |
@@ -139,6 +140,12 @@ A page may tell the guard about something it made itself, never something the AP
 for Hyperliquid or Aster, or the throwaway address it uses to revoke one (`RBGuard.expect('agent', address)`), and a
 deposit address, accepted only once it derives from the pinned xpub at the index the invoice names
 (`RBGuard.expectDeposit(address, index)`; `send.index` on an invoice).
+
+One exception, from the API: the account's own automatic-trading key on Aster, which the signing service made and only
+the API can name. The page tells the guard about it (the same `expect`) just before the terms and the approval are
+signed, and the guard holds every Aster approval, that one included, to perps only: never spot, never withdrawals.
+A lying API could still have the wallet approve a key RektBull doesn't hold (as with Hyperliquid's `rektbull-auto`
+keys); that key could trade the account's perps, never move its money out, until the user stops it.
 
 ## What it can't check
 

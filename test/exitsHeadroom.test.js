@@ -91,6 +91,7 @@ test('which requests are protective: sales, closes, stops, cancels, stops of aut
     req('POST', '/v1/solana/sniper/positions/1/withdraw'),
     req('PUT', '/v1/evm/budgets/1/exits'),
     req('POST', '/v1/trading/trades', { side: 'sell' }),
+    req('POST', '/v1/trading/preview', { side: 'sell' }),
     req('POST', '/v1/trading/permissions/1/revoke'),
     req('POST', '/v1/tg/perps/close'),
   ];
@@ -106,6 +107,7 @@ test('which requests are protective: sales, closes, stops, cancels, stops of aut
     req('POST', '/v1/hyperliquid/entries/4/bracket'),
     req('POST', '/v1/aster/relay', { action: 'order' }),
     req('POST', '/v1/trading/trades', { side: 'buy' }),
+    req('POST', '/v1/trading/preview', { side: 'sell', refresh: true }), // the page's background refresh (#249 review)
     req('POST', '/v1/admin/referrals/withdrawals/1/review'),
     req('POST', '/v1/admin/stops/1/cancel'),
     req('POST', '/mcp'),

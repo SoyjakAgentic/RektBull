@@ -1,7 +1,7 @@
-/* RektBull Aster page: automatic trading through RektBull's own Aster key, and copying Hyperliquid traders onto Aster
- * (docs/ASTER.md). The user's wallet approves the key (perps only, never withdrawals, locked to RektBull's trade
- * service's addresses, up to 30 days) and RektBull's fees on the trades it decides; the limits are enforced by
- * RektBull's trade service, not onchain, and the card says so. */
+/* RektBull Aster page: automatic trading through an Aster key RektBull makes for this account alone, and copying
+ * Hyperliquid traders onto Aster (docs/ASTER.md). The user's wallet signs terms for the key (public/aster-core.js) and
+ * approves it (perps only, never withdrawals, locked to RektBull's own outbound address, up to 30 days), and RektBull's
+ * fees on the trades it decides; the terms are enforced by RektBull's signing service, not onchain, and the card says so. */
 (function () {
   'use strict';
   const { AsterCore: A, RB } = window;
@@ -17,6 +17,32 @@
       el('input', { type: 'checkbox', id: `a-opt-${k}` }), el('strong', {}, ` ${o.label}. `), el('span', { class: 'small' }, o.notice))));
   }
   const chosenOptIns = () => Object.keys(s.ov.opt_ins || {}).filter(k => ($(`a-opt-${k}`) || {}).checked);
+
+  /**
+   * The user's wallet signs the terms (public/aster-core.js termsTypedData) on the chain it's on: what RektBull's
+   * signing service enforces for this key. It keeps only the latest the user signed.
+   */
+  async function signTerms({ agent, validUntil, limits, thin }) {
+    const chainId = Number(BigInt(await RB.request('eth_chainId')));
+    const td = A.termsTypedData({
+      venue: A.TERMS_VENUE, account: RB.state.address, agent, validUntil: Math.floor(validUntil), maxTradeUsd: limits.max_trade_usd,
+      maxDayUsd: limits.max_day_usd, maxLeverage: limits.max_leverage, markets: limits.markets || [], thinMarkets: !!thin, issuedAt: Date.now(),
+    }, chainId);
+    const typed = { domain: td.domain, primaryType: td.primaryType, message: td.message, types: { EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }], ...td.types } };
+    const signature = await RB.request('eth_signTypedData_v4', [RB.state.address, JSON.stringify(typed)]);
+    return { terms: td.message, chain_id: chainId, signature };
+  }
+  /** This account's own key, made by RektBull's signing service (a few seconds the first time). */
+  async function ownKey() {
+    say('a-msg', 'Getting your own Aster key from RektBull…');
+    let key = await api('POST', '/v1/aster/auto/agent-key', {});
+    for (let i = 0; key.status === 'requested' && i < 30; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      key = (await api('GET', '/v1/aster/auto/agent-key')).key || key;
+    }
+    if (key.status !== 'ready' || !key.agent_address) throw new Error(key.error || 'Your Aster key isn\'t ready yet. Try again in a minute.');
+    return key;
+  }
   function confirmRisks(on) {
     if (!on.length) return true;
     return window.confirm(`You're choosing to let automatic trading, copy trading included, open in:\n\n${on.map(k => `• ${s.ov.opt_ins[k].label}: ${s.ov.opt_ins[k].notice}`).join('\n\n')}\n\nThe most you can lose is still the margin in your Aster account. Go ahead?`);
@@ -49,6 +75,9 @@
     $('a-risks-save').hidden = !g;
     if (g) for (const k of Object.keys(o.opt_ins || {})) { const box = $(`a-opt-${k}`); if (box) box.checked = (g.opt_ins || []).includes(k); }
     $('a-revoke').hidden = !g;
+    // Until the signing service has the grant's latest terms, nothing new is opened (closing still works).
+    $('a-terms-note').hidden = !g || g.terms_delivered;
+    if (g && !g.terms_delivered) say('a-terms-note', 'RektBull\'s signing service doesn\'t have your latest terms, so nothing new is opened. Sign them again (Sign new terms, above).', 'bad');
     const needFee = g && o.fee && !o.fee_approval?.decided_approved;
     $('a-fee').hidden = !needFee;
     say('a-status', g
@@ -68,12 +97,16 @@
       const markets = $('a-markets').value.split(/[\s,]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
       const optIns = chosenOptIns();
       if (!confirmRisks(optIns)) return;
-      const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null,
-        opt_ins: optIns, ...(optIns.length ? { accept_risks: true } : {}) };
-      say('a-msg', `Your wallet will show the approval: RektBull's key ${short(o.agent_address)} for Aster perps only, never withdrawals, usable only from ${o.ip_whitelist}, for ${o.max_days} days.`);
-      const params = A.approveAgentParams({ agentAddress: o.agent_address, expired: Date.now() + o.max_days * 86400000 - 60000, name: o.agent_name, ipWhitelist: o.ip_whitelist });
+      const limits = { max_trade_usd: Number($('a-trade').value), max_day_usd: Number($('a-day').value), max_leverage: Number($('a-lev').value), markets: markets.length ? markets : null };
+      const key = await ownKey();
+      window.RBGuard.expect('agent', key.agent_address); // this account's own key: the signing guard accepts approving it
+      const expired = Date.now() + o.max_days * 86400000 - 10 * 60000; // the same end for the terms and the approval
+      say('a-msg', 'Your wallet will show your terms first: these limits and the market risks you chose, for RektBull\'s signing service.');
+      const terms = await signTerms({ agent: key.agent_address, validUntil: expired, limits, thin: optIns.includes('thin') });
+      say('a-msg', `Now the approval: your RektBull key ${short(key.agent_address)} for Aster perps only, never withdrawals, usable only from ${o.ip_whitelist}, for ${o.max_days} days.`);
+      const params = A.approveAgentParams({ agentAddress: key.agent_address, expired, name: o.agent_name, ipWhitelist: o.ip_whitelist });
       const signed = await signed_('ApproveAgent', params);
-      await api('POST', '/v1/aster/auto/grant', { limits, signed });
+      const out = await api('POST', '/v1/aster/auto/grant', { terms, signed });
       say('a-msg', 'Automatic trading is on.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
@@ -81,12 +114,18 @@
   async function saveRisks() {
     const btn = $('a-risks-save'); btn.disabled = true;
     try {
-      const had = s.ov.grant?.opt_ins || [];
+      const g = s.ov.grant;
+      const had = g.opt_ins || [];
       const on = chosenOptIns();
       const added = on.filter(k => !had.includes(k));
       if (!confirmRisks(added)) return;
-      await api('POST', '/v1/aster/auto/opt-ins', { grant_id: s.ov.grant.id, opt_ins: on, ...(added.length ? { accept_risks: true } : {}) });
-      say('a-msg', on.length ? `Saved: automatic trading may now open in ${on.map(k => s.ov.opt_ins[k].label.toLowerCase()).join(', ')}.` : 'Saved: automatic trading takes no market risks you can opt into.', 'ok');
+      // New terms for the same key, limits and end: only the market risks change (copy trading carries on).
+      const limits = { max_trade_usd: g.max_trade_usd, max_day_usd: g.max_day_usd, max_leverage: g.max_leverage, markets: g.markets };
+      window.RBGuard.expect('agent', g.agent_address);
+      const terms = await signTerms({ agent: g.agent_address, validUntil: new Date(g.valid_until).getTime(), limits, thin: on.includes('thin') });
+      const out = await api('POST', '/v1/aster/auto/terms', terms);
+      if (out.terms_error) say('a-msg', out.terms_error, 'bad');
+      else say('a-msg', on.length ? `Signed: automatic trading may now open in ${on.map(k => s.ov.opt_ins[k].label.toLowerCase()).join(', ')}.` : 'Signed: automatic trading takes no market risks you can opt into.', 'ok');
       await load();
     } catch (err) { say('a-msg', err.message, 'bad'); } finally { btn.disabled = false; }
   }
@@ -120,7 +159,7 @@
     try {
       let signed = null;
       if (confirm('Also remove RektBull\'s key from your Aster account? Your wallet will sign the removal. (Cancel stops RektBull using it now, without signing.)')) {
-        signed = await signed_('DelAgent', A.delAgentParams({ agentAddress: s.ov.agent_address }));
+        signed = await signed_('DelAgent', A.delAgentParams({ agentAddress: s.ov.grant.agent_address }));
       }
       const out = await api('POST', '/v1/aster/auto/revoke', signed ? { signed } : {});
       say('a-msg', `Automatic trading is off. ${out.on_aster}`, 'ok');

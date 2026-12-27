@@ -11,6 +11,7 @@ const env = require('../config/env');
 const policy = require('../signer/policy');
 const keystore = require('../signer/keystore');
 const gmx = require('../signer/gmx');
+const asterSigner = require('../signer/aster');
 const { claimsOf } = require('../lib/idToken');
 
 /**
@@ -38,7 +39,7 @@ const answer = fn => async (req, res) => {
   try {
     res.json(await fn(req.body || {}));
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message, code: err.code || null, checks: err.checks || [] });
+    res.status(err.status || 500).json({ error: err.message, code: err.code || null, checks: err.checks || [], ...(err.aster ? { aster: err.aster } : {}) });
   }
 };
 
@@ -50,11 +51,24 @@ function router() {
   // The trade service asks for a grant's agent key to be made (it gets the address) and shredded (signer/keystore.js).
   r.post('/internal/signer/hl/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'hyperliquid' })));
   r.post('/internal/signer/hl/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'hyperliquid' })));
+  // An HSM key's end, told before the trade service disables its version in KMS: it never signs again (SG2-7).
+  r.post('/internal/signer/hl/keys/end', caller(signers), answer(b => policy.endHsmKey(b)));
   // GMX automatic trading (signer/gmx.js): the same, for a grant's GMX subaccount key.
   r.post('/internal/signer/gmx/sign', caller(signers), answer(b => gmx.sign(b)));
+  // Sent again, as signed, by this service only (it keeps what it signs; SG2-6).
+  r.post('/internal/signer/gmx/rebroadcast', caller(signers), answer(b => gmx.rebroadcast(b)));
+  r.post('/internal/signer/gmx/intent', caller(signers), answer(b => gmx.signedIntent(b)));
   r.post('/internal/signer/gmx/terms', caller(termsSenders), answer(b => gmx.receiveTerms(b)));
   r.post('/internal/signer/gmx/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'gmx' })));
   r.post('/internal/signer/gmx/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'gmx' })));
+  // Aster automatic trading (signer/aster.js): signed AND sent here (Aster takes the key only from RektBull's outbound
+  // address), for a grant's own Aster key.
+  r.post('/internal/signer/aster/send', caller(signers), answer(b => asterSigner.send(b)));
+  r.post('/internal/signer/aster/send-held', caller(signers), answer(b => asterSigner.sendHeld(b)));
+  r.post('/internal/signer/aster/terms', caller(termsSenders), answer(b => asterSigner.receiveTerms(b)));
+  r.post('/internal/signer/aster/keys', caller(signers), answer(b => keystore.make({ ...b, venue: 'aster' })));
+  r.post('/internal/signer/aster/keys/shred', caller(signers), answer(b => keystore.shred({ ...b, venue: 'aster' })));
+  r.post('/internal/signer/aster/keys/end', caller(signers), answer(b => asterSigner.endKey(b)));
   return r;
 }
 

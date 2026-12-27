@@ -24,7 +24,13 @@ const routerChain = (name, chainId, url) => ({
 export default defineConfig({
   plugins: [hardhatEthers, hardhatNodeTestRunner],
   solidity: {
-    compilers: [{ version: '0.8.24', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } }],
+    // The Trade Router and the Safe Module (with their tests) are built with solc 0.8.39 at these same settings, past
+    // the two via-IR optimizer bugs below (second Opus audit, TS2-6): a file goes to the newest compiler its pragmas
+    // (and its imports') allow.
+    compilers: [
+      { version: '0.8.24', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } },
+      { version: '0.8.39', settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true, evmVersion: 'cancun' } },
+    ],
     // The budgets contracts are built with solc 0.8.39, past two via-IR optimizer bugs listed for 0.8.24 (SOL-2026-7,
     // fixed in 0.8.38; SOL-2026-10, fixed in 0.9.1: re-check them when that ships), each with the RektBullMemeHold it
     // creates (second Opus audits, DB2-3 and MB2-2). DEX Budgets is optimized for size: at 200 runs it is over the

@@ -14,7 +14,8 @@ One Docker image, five Cloud Run services (`cloudbuild.yaml`):
 | `rektbull-checks` | `SERVICE_ROLE=checks` | Private, its own service account: the only identity that may sign with the checks keys |
 | `rektbull-signer` | `SERVICE_ROLE=signer` | Private, its own service account and database role: the only identity that may use the agent keys |
 
-Migrations run on start.
+Migrations run once per deploy, before any service is updated, in the Cloud Run job `rektbull-migrate`
+(`SERVICE_ROLE=migrate`), as the migration user; the services only check that they ran (below, "The database users").
 
 ## Choosing the region
 
@@ -335,6 +336,61 @@ forwards `rektbull.com` there). Replace `$PROJECT_ID` and `$PROJECT_NUMBER`.
 About $18 a month: the forwarding rule and the bucket's storage and traffic (Cloud Armor, allowing only Cloudflare's
 addresses, is about $11 more and optional).
 
+## The database users
+
+Five Postgres users, one database. Only the migration user can change a table's shape or anyone's rights, and no
+running service holds it: a service whose code or credentials were taken can read and write only its own rows, never
+add a column, a trigger or a function, nor give itself more. Each user's rights are in `deploy/db-grants.sql`, which the
+migration job applies after every migration run (`test/dbRoles.test.js` checks the same file).
+
+| User | Who holds it (secret) | What it may do |
+|---|---|---|
+| `rektbull_owner` | the `rektbull-migrate` job only (`rektbull-migrations-database-url`) | owns every schema and table: runs both sets of migrations (`migrations/`, `migrations-signer/`) and applies the grants |
+| `rektbull_app` | the API, the worker and the trade service (`rektbull-database-url`) | the main schema's rows; not the checks service's record (`check_decisions`), the signing service's schema or the KMS check's results |
+| `rektbull_signer` | the signing service (`rektbull-signer-database-url`) | its own schema's rows (`signer.*`); in the main one, only adding to the signature log and its count of provider calls |
+| `rektbull_checks` | the checks service (`rektbull-checks-database-url`) | adding to and reading `check_decisions` (never changing a row), adding to the signature log, its count of provider calls |
+| `rektbull_kms_audit` | the worker's daily KMS check only (`rektbull-kms-audit-database-url`, as `KMS_AUDIT_DATABASE_URL`) | reading the signing service's two views of its signatures (`signer.key_uses`, `signer.key_start`), writing its own results (`kms_audit.runs`) |
+
+Make them once, before the first deploy, as the database's admin user (Cloud SQL's `postgres`, or Neon's owner), each
+with its own long random password, kept only in Secret Manager:
+
+```sql
+CREATE ROLE rektbull_owner LOGIN PASSWORD '…';
+CREATE ROLE rektbull_app LOGIN PASSWORD '…';
+CREATE ROLE rektbull_signer LOGIN PASSWORD '…';
+CREATE ROLE rektbull_checks LOGIN PASSWORD '…';
+CREATE ROLE rektbull_kms_audit LOGIN PASSWORD '…';
+-- The migration user owns the database and its main schema, so it makes (and owns) every table, and the signer and
+-- kms_audit schemas.
+ALTER DATABASE rektbull OWNER TO rektbull_owner;
+ALTER SCHEMA public OWNER TO rektbull_owner;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+```bash
+for u in migrations database signer-database checks-database kms-audit-database; do echo "rektbull-$u-url"; done
+# Create each secret with its user's URL (postgres://rektbull_<user>:…@/rektbull?host=/cloudsql/…), then let only its
+# holder read it:
+gcloud iam service-accounts create rektbull-migrate
+gcloud secrets add-iam-policy-binding rektbull-migrations-database-url \
+  --member=serviceAccount:rektbull-migrate@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+gcloud secrets add-iam-policy-binding rektbull-kms-audit-database-url \
+  --member=serviceAccount:rektbull-worker@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+# rektbull-database-url: rektbull-api, rektbull-worker and rektbull-trade; rektbull-signer-database-url: rektbull-signer;
+# rektbull-checks-database-url: rektbull-checks.
+# Cloud Build runs the job as rektbull-migrate: it needs roles/iam.serviceAccountUser on that account (as on the others).
+```
+
+- The migration job runs in every deploy (`cloudbuild.yaml`), after the image is pushed and before any service is
+  updated, and the deploy stops if it fails. Each service then checks, at start, that every migration in its image has
+  run, and refuses to start if not (`requireApplied`, `src/config/migrate.js`); none can run one itself.
+- None of the services' users may be a superuser, own anything, or hold `CREATEROLE` (before PostgreSQL 16,
+  `CREATEROLE` can grant itself any role). Check with `\du`: only `rektbull_owner` owns, and no user is a member of
+  another.
+- Only `rektbull_owner` (and the admin user) can change rights. Granting by hand is never needed: add the grant to
+  `deploy/db-grants.sql`, which every deploy applies.
+- One-process development and tests (`SERVICE_ROLE=all`) use one user for everything and migrate on start.
+
 ## RektBull's own keys in Google Cloud KMS
 
 Only RektBull's own key lives in KMS: the session key that uses users'
@@ -365,10 +421,9 @@ gcloud kms keys add-iam-policy-binding session-key --keyring=rektbull --location
   (digest and purpose), so any KMS signature without a matching row is an alarm.
 - Emergency stop: remove `rektbull-trade`'s binding on `session-key`. Automatic
   trading stops at once; no user funds are at risk either way.
-- The same for each venue key: `polymarket-session` (Polymarket) and **`aster-agent`**
-  (Aster, docs/ASTER.md): create it as above, grant `rektbull-trade` the signer role on it alone, set
-  `KMS_ASTER_AGENT_KEY_VERSION` on the trade service and its address as `ASTER_AGENT_ADDRESS`. Hyperliquid's agent
-  keys are one per grant, kept apart: next section.
+- The same for the Polymarket venue key, `polymarket-session`: create it as above, grant `rektbull-trade` the signer
+  role on it alone. Hyperliquid's and Aster's agent keys (and GMX's subaccount keys) are one per grant, made and kept
+  sealed by the signing service, never in KMS by hand: next sections.
 
 ## Hyperliquid agent keys (one per grant)
 
@@ -405,8 +460,10 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
 - **Rotation**: not needed (each sealed key lives about 31 days at most). If the key is rotated, keep each old version
   enabled for 32 days after it stops being the primary: keys sealed under it are opened with it.
 - Turn on **Data Access audit logs** for Cloud KMS (above). The worker matches the wrap key's successful Decrypts each
-  UTC day against the signatures logged (`key_signatures`) and alerts the owners (`kms_audit_runs`), including on a day
-  with signatures but no Decrypt in the log.
+  UTC day against the signatures the signing service recorded itself (`signer.key_uses`, through its own read-only user,
+  `KMS_AUDIT_DATABASE_URL`: no other service can add to those records) and alerts the owners, including on a day with
+  signatures but no Decrypt in the log. Its results are its own too (`kms_audit.runs`): no other service can mark a day
+  checked.
 - **No one gets `cloudkms.importJobs.create`** (nor `roles/cloudkms.admin` or `roles/cloudkms.importer`) on this
   project, so no key version is ever imported; the daily check alerts on any import on the wrap key's ring.
 - Emergency stop, every sealed key at once: remove `rektbull-signer`'s binding on `agent-wrap`, or disable the key's
@@ -421,7 +478,19 @@ gcloud resource-manager org-policies allow cloudkms.minimumDestroyScheduledDurat
   else pauses. A restore can bring
   back keys shredded since the point it restores to (the owner's own stops included) and lose keys made since; this
   shreds again every sealed key the trade service has ended, and marks each lost one shredded, so its grant ends on its
-  next signature and the account approves a new key.
+  next signature and the account approves a new key. It also puts back the Aster terms a restore lost (or rolled back)
+  for a live grant whose key it kept: the latest the user's wallet signed, as the trade service recorded them
+  delivered, each checked against that signature again (one that doesn't check out is listed and left out; that user
+  signs again on the Aster page). Without them the signing service signs nothing with that key, closes and cancels included.
+  **A known limit of that restore, for Aster:** the signing service's record of the automatic orders it placed
+  (`signer.aster_orders`) goes back to the restore point too, and it cancels only orders in that record. A stop-loss or
+  take-profit placed after the restore point can then no longer be cancelled by RektBull (closing the position still
+  works; reduce-only, it needs no record). Such an exit rests until it triggers or the user cancels it on the Aster
+  page; the owner tells affected users (those with automatic Aster orders placed since
+  the restore point, from the trade service's `aster_auto_intents`). Accepted for this disaster case only. Its record of
+  the opens it signed (`signer.aster_opens`) goes back too, so its 24-hour count would miss opens since the restore
+  point: keep the `aster` service paused in the admin panel (opens stop; closes and cancels still go) for 24 hours after such
+  a restore.
 
 ### The `hl-agents` ring (hsm storage, for the move)
 
@@ -446,14 +515,18 @@ gcloud kms keyrings add-iam-policy-binding hl-agents --location=$REGION \
 - Set `KMS_HL_AGENT_KEY_RING=projects/$PROJECT_ID/locations/$REGION/keyRings/hl-agents` on the signing service,
   the trade service, the API and the worker, then `HL_AGENT_KEY_STORAGE=hsm` on all four (the owner's go-ahead): new
   keys are made on the ring; sealed keys keep working until their grants end. `cloudkms.cryptoKeyVersions.update` also
-  lets the trade service re-enable a disabled key: it never does, and the daily check would see what such a key signed.
+  lets the trade service re-enable a disabled key. It never does: it tells the signing service a key has ended before it
+  disables it, and the signing service then never signs with that version again, enabled or not (`signer.hl_key_ends`,
+  also recorded when it finds one disabled in KMS). The daily check alerts the owners on any version enabled on the ring.
 - Emergency stop: remove `rektbull-signer`'s binding on the `hl-agents` ring. Every HSM agent key stops signing at
   once. One account: disable its key version in KMS.
 
-## The signing service (Hyperliquid automatic trading)
+## The signing service (automatic trading on Hyperliquid, Aster and GMX)
 
-The only service that can sign with a Hyperliquid agent key, and only what the user's signed terms and the market rules
-allow (docs/HYPERLIQUID.md, "The signing service"). It runs as `rektbull-signer`, its own Cloud Run service with its own
+The only service that can sign with a Hyperliquid or Aster agent key (or a GMX subaccount key), and only what the user's
+signed terms and the market rules allow (docs/HYPERLIQUID.md, "The signing service"; docs/ASTER.md; docs/GMX.md). For
+Aster it also sends the requests it signs, from RektBull's fixed outbound address (below), since Aster accepts the keys
+from nowhere else. It runs as `rektbull-signer`, its own Cloud Run service with its own
 service account and its own database role, deployed with the trade service (`_DEPLOY_TRADE=true`).
 
 ```bash
@@ -473,37 +546,30 @@ for sa in rektbull-trade rektbull-api; do
 done
 ```
 
-**Its database role.** Its records (the terms each user signed, the opens it signed for the 24-hour limit, every
-signature, and the sealed agent keys) live in the schema `signer`, owned by its own role, so the trade service's database role can neither read
-nor change them. Make the role as the database's owner account, then store its URL as a secret:
-
-```sql
-CREATE ROLE rektbull_signer LOGIN PASSWORD '…';            -- a long random password, kept only in Secret Manager
-CREATE SCHEMA signer AUTHORIZATION rektbull_signer;         -- its migrations (migrations-signer/) run as it
-GRANT USAGE ON SCHEMA public TO rektbull_signer;
-GRANT INSERT ON key_signatures TO rektbull_signer;          -- the signature log the daily KMS check reads
-GRANT USAGE ON SEQUENCE key_signatures_id_seq TO rektbull_signer;
-GRANT SELECT, INSERT, UPDATE ON provider_usage TO rektbull_signer; -- its count of Hyperliquid, Coinbase and Kraken calls
-```
+**Its database user.** Its records (the terms each user signed, the opens it signed for the 24-hour limit, the orders
+it signed, every signature, and the sealed agent keys) live in the schema `signer`, which only its own user,
+`rektbull_signer`, can write (above, "The database users"): the trade service's user can neither read nor change them.
+Store that user's URL as `rektbull-signer-database-url`, readable only by `rektbull-signer`:
 
 ```bash
-printf 'postgres://rektbull_signer:…@/rektbull?host=/cloudsql/…' | gcloud secrets create rektbull-signer-database-url --data-file=-
 gcloud secrets add-iam-policy-binding rektbull-signer-database-url \
   --member=serviceAccount:rektbull-signer@$PROJECT_ID.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
 ```
 
-- The app's own database user (`DATABASE_URL`, used by the API, the worker and the trade service) must not be able to
-  take the signer's role: it must not own the `signer` schema, be a superuser, or hold `CREATEROLE` (before
-  PostgreSQL 16, `CREATEROLE` can grant itself any role). Check: `\du` lists `rektbull_signer` as a member of nothing,
-  and the app's user without `Create role`.
-- The signing service gets `DATABASE_URL` and `SIGNER_DATABASE_URL`, both from `rektbull-signer-database-url`. It never
-  runs the main schema's migrations.
+- The signing service gets `DATABASE_URL` and `SIGNER_DATABASE_URL`, both from `rektbull-signer-database-url`. It runs
+  no migrations: the deploy's migration job runs its schema's.
 - On `rektbull-signer`: `KMS_AGENT_WRAP_KEY`, `HL_AGENT_KEY_STORAGE` and `HL_AGENT_KEYS_MAX` (the most sealed keys it
   makes in 24 hours), `KMS_HL_AGENT_KEY_RING` (for HSM keys), `HL_ENABLED`, `HL_NETWORK`, `HL_HIP3_DEXES`, `HL_AUTO_HIP3_DEXES`, and the
   market rules' settings (`HL_AUTO_*`, the same values as the trade service's: the signing service's are the ones that
   count), `SIGNER_CALLERS=rektbull-trade@$PROJECT_ID.iam.gserviceaccount.com` (the only account it signs for) and
   `SIGNER_TERMS_CALLERS=rektbull-api@$PROJECT_ID.iam.gserviceaccount.com` (it may only hand over terms). While
   `SIGNER_CALLERS` is empty it answers no one.
+- For Aster, on `rektbull-signer` too: `ASTER_ENABLED`, `ASTER_NETWORK`, `ASTER_AUTO_ENABLED`, `ASTER_AGENT_IP_WHITELIST`
+  (the reserved address, below), `ASTER_AUTO_PRICE_BAND_BPS`, `ASTER_AUTO_MAX_LEVERAGE`, `ASTER_AUTO_MIN_DAY_VOLUME_USD`
+  and the builder settings (`ASTER_BUILDER_ADDRESS`, `ASTER_BUILDER_FEE_RATE`, `ASTER_AUTO_FEE_RATE`,
+  `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE`), the same values as the trade service's: the signing service's are the ones
+  that count. It's deployed on the trade service's network (`_TRADE_NETWORK`, `_TRADE_SUBNET`), so it leaves from the
+  same address.
 - On `rektbull-trade` and `rektbull-api`: `SIGNER_SERVICE_URL` (the signing service's URL). Until it's set, nothing
   automatic is signed, and new terms wait (the page asks the user to sign them again).
 - Emergency stop: remove `rektbull-signer`'s binding on the wrap key and on the `hl-agents` ring (above), or the trade
@@ -549,26 +615,9 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=$REGION \
 - **Its provider switches and limits are its own:** the checks service ignores the admin panel's provider switches and
   daily limits (`admin_settings`, which every service can write) and reads only its own `PROVIDER_DAILY_LIMITS`. A
   sale's reads there are never refused by a daily limit. It doesn't run the main schema's migrations.
-- **Its database role (to set up; until then it uses `rektbull-database-url`).** Every service writes the database the
-  checks service keeps its record of what it signed in, so another service's database user could add a "signed 0x buy"
-  to it, or rewrite it (the checks audit, CK2-2 and CK2-6). Give it its own role, which needs only:
-
-  ```sql
-  CREATE ROLE rektbull_checks LOGIN PASSWORD '…';             -- a long random password, kept only in Secret Manager
-  GRANT USAGE ON SCHEMA public TO rektbull_checks;
-  GRANT SELECT, INSERT ON check_decisions TO rektbull_checks;  -- what it signed or refused; a 0x sale reads its 0x buy
-  GRANT USAGE ON SEQUENCE check_decisions_id_seq TO rektbull_checks;
-  GRANT INSERT ON key_signatures TO rektbull_checks;           -- the signature log the daily KMS check reads
-  GRANT USAGE ON SEQUENCE key_signatures_id_seq TO rektbull_checks;
-  GRANT SELECT, INSERT, UPDATE ON provider_usage TO rektbull_checks; -- its count of each provider's calls
-  ```
-
-  Store its URL as the secret `rektbull-checks-database-url` (readable only by `rektbull-checks`), and in
-  cloudbuild.yaml give rektbull-checks `DATABASE_URL=rektbull-checks-database-url:latest`. As for the signing service's
-  role, the app's user must not be able to take it. That keeps the trade service's key from using the checks service's
-  database access, but the app's user still owns `check_decisions` (its migrations made it), so it can still write
-  there. Making the record the checks service's alone means moving it to a schema the checks role owns, as the signing
-  service's records are: a change still to make.
+- **Its database user, `rektbull_checks`** (above, "The database users"; `rektbull-checks-database-url`, readable only
+  by `rektbull-checks`). Its record of what it signed or refused (`check_decisions`) is its own: the app's user can't
+  read it, add a "signed 0x buy" to it or rewrite it (the checks audit, CK2-2 and CK2-6), and it only adds rows itself.
 - On `rektbull-trade` (and the API, which shows them on the budget screen): `SOLANA_BUDGETS_CHECKER`,
   `DEX_BUDGETS_CHECKER`, and on the trade service `CHECKS_SERVICE_URL` (the checks service's URL).
 - Copy budgets in DEX pools (EVM): on `rektbull-trade` and the API, `DEX_BUDGETS_ENABLED=true` and `DEX_BUDGETS` (JSON,
@@ -577,11 +626,12 @@ gcloud run services add-iam-policy-binding rektbull-checks --region=$REGION \
 - Emergency stop: remove `rektbull-checks`' binding on the checker keys. DEX copies stop at once; pump.fun, PumpSwap
   and launchpad budgets, exits on them, and every withdrawal carry on.
 
-## A fixed outbound address for the trade service
+## A fixed outbound address for the trade and signing services
 
-Aster accepts RektBull's key only from the trade service's own addresses (the owner's condition, docs/ASTER.md). Cloud
-Run sends from a shared pool of addresses by default, so the trade service goes out through Cloud NAT with a reserved
-address (Google's way: Direct VPC egress, all traffic). About $5 a month: the address $0.005 an hour, the NAT gateway
+Aster accepts RektBull's keys only from RektBull's own outbound address (the owner's condition, docs/ASTER.md), which
+the trade service and the signing service share: the signing service sends Aster's requests, the trade service
+everything else it sends from there. Cloud Run sends from a shared pool of addresses by default, so both go out through
+Cloud NAT with one reserved address (Google's way: Direct VPC egress, all traffic). About $5 a month: the address $0.005 an hour, the NAT gateway
 $0.0014 an hour for the one instance, and $0.045 per GB through it (cloud.google.com/vpc/network-pricing, read
 1 December 2026).
 
@@ -596,6 +646,7 @@ gcloud compute addresses describe rektbull-trade-egress --region=$REGION --forma
 ```
 
 Then deploy the trade service with `_TRADE_NETWORK=rektbull-vpc` and `_TRADE_SUBNET=rektbull-trade`
-(`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic`). Private Google Access on the subnet
-keeps KMS and the other Google APIs reachable. Check: from the trade service, Aster sees the reserved address, and the
-address passes the check in "Choosing the region" before it goes into `ASTER_AGENT_IP_WHITELIST`.
+(`cloudbuild.yaml` adds `--network`, `--subnet` and `--vpc-egress=all-traffic` to the trade service and the signing
+service alike). Private Google Access on the subnet keeps KMS and the other Google APIs reachable. Check: from the trade
+service and from the signing service, Aster sees the reserved address, and the address passes the check in "Choosing
+the region" before it goes into `ASTER_AGENT_IP_WHITELIST`.
