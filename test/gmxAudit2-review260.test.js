@@ -19,7 +19,10 @@
  *   h) the same for a close left mid-signing that the signing service never signed (third review);
  *   i) the cancel of a closed copy's stop-loss, on the key of a grant that ended, that the signing service refuses
  *      (GMX's permission for the key expired) kept trying for good, so the key's ETH was never sent back (fourth
- *      review): it now gives up after 30 minutes, as a stop-loss there does, and the user is told to cancel it on GMX.
+ *      review): it now gives up after 30 minutes, as a stop-loss there does, and the user is told to cancel it on GMX;
+ *   j) a copy's stop-loss or close, sized on one read of the position, could land on a position the user closed and
+ *      opened again before it was signed: each now names the position's last increase it was sized on, and the signing
+ *      service signs it only on that same position (sixth review; its own test in gmxSignerPolicy.test.js).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -282,4 +285,36 @@ test('#260 review i: an ended grant\'s cancel the signing service refuses gives 
     assert.equal(r.status, 'failed', `given up so the key can be retired (${r.error})`);
     assert.match(r.error, /Cancel the stop-loss on the GMX page/);
   } finally { signer.refuse = null; chainState.orders = []; }
+});
+
+test('#260 review j: a stop-loss and a close name the position they were sized on, and are sized again when it changes', { skip }, async () => {
+  const { auto, db, signer, chainState, position, e30 } = T;
+  const acct = await T.freshDb();
+  signer.signed.length = 0;
+  const open = await copying(acct);
+  const s = (await db.query('SELECT * FROM gmx_copy_signals ORDER BY id DESC LIMIT 1')).rows[0];
+  await auto.tick();
+  T.mine({ key: '0x' + 'b1'.repeat(32) });
+  chainState.positions = [position({ sizeUsd: 500n * e30, at: 1764000100n })];
+  // The signing service finds the position opened again since (a later increase) the first time: nothing is signed, and
+  // the stop-loss waits to be sized again on a new read.
+  signer.refuse = 'The position changed since this stop-loss was sized.';
+  await auto.tick();
+  const [stop] = (await T.intents('stop')).filter(x => x.close_of === open.id);
+  assert.equal(stop.status, 'queued', `waits (${stop.error})`);
+  signer.refuse = null;
+  chainState.positions = [position({ sizeUsd: 500n * e30, at: 1764000200n })];
+  await T.ready();
+  await auto.tick();
+  const sentStop = signer.signed.filter(r => r.kind === 'stop').at(-1);
+  assert.equal(sentStop?.stop?.position_increased_at, 1764000200, 'the stop-loss names the position it was sized on, read again');
+  // The trader closes: the copy's close names it too.
+  T.mine({ key: '0x' + 'b2'.repeat(32), executed: false });
+  await auto.tick();
+  await T.signal('close', { openedAt: Number(s.opened_at) });
+  await auto.queueRecent([T.L]);
+  await T.ready();
+  await auto.tick();
+  const sentClose = signer.signed.filter(r => r.kind === 'close').at(-1);
+  assert.equal(sentClose?.close?.position_increased_at, 1764000200, 'the close names the position it was sized on');
 });

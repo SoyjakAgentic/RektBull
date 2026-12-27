@@ -288,7 +288,7 @@ async function gmxSetup(t) {
   keystore.setClientForTests(fakeKms());
   t.after(() => keystore.setClientForTests(null));
   const user = ethers.Wallet.createRandom();
-  const s = { user, account: user.address.toLowerCase(), positions: [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }], balance: 10n ** 16n, nonce: 0, sent: [] };
+  const s = { user, account: user.address.toLowerCase(), positions: [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: 1764000000 }], balance: 10n ** 16n, nonce: 0, sent: [] };
   S.status = async () => ({ listed: true, expires_at: Math.floor(Date.now() / 1000) + 20 * 86400, max_count: 100, count: 3, top_up: 0n, disabled: false });
   gmxMarkets.market = async a => (String(a).toLowerCase() === ETH ? { market: ETH, symbol: 'ETH', min_price: PX, max_price: PX + PX / 10000n, price_at: Date.now() - 1000, liquidity_long_usd: 30e6, liquidity_short_usd: 30e6 } : null);
   chain.settings = async () => ({ UI_FEE_FACTOR: 5n * 10n ** 26n, MAX_UI_FEE_FACTOR: 10n ** 27n });
@@ -318,7 +318,7 @@ async function gmxSetup(t) {
 test('SG2-5d: GMX: lowering GMX_AUTO_MAX_LEVERAGE never blocks a close or the sweep of the user\'s own ETH back to them', { skip }, async t => {
   const s = await gmxSetup(t);
   await s.sendTerms({ maxLeverage: 5 });
-  const close = () => s.gmx.sign(s.base('close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE) }));
+  const close = () => s.gmx.sign(s.base('close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE), position_increased_at: 1764000000 }));
   const sweep = () => s.gmx.sign(s.base('sweep', { value: String(s.balance - 21000n * 100000000n) }, { gas_limit: 21000 }));
   assert.ok((await close()).tx_hash);
   withEnv(t, { gmxAutoMaxLeverage: 3 }); // under the 5x the user signed

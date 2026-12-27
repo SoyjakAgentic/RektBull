@@ -528,7 +528,7 @@ async function request(row, g) {
   }
   if (row.kind === 'close') {
     const price = row.is_long ? m.min_price : m.max_price;
-    const o = { market: m.market, is_long: row.is_long, size_usd: Number(row.size_usd).toFixed(6), acceptable_price: orders.acceptable(price, !row.is_long, band).toString(), execution_fee: fee.toString() };
+    const o = { market: m.market, is_long: row.is_long, size_usd: Number(row.size_usd).toFixed(6), acceptable_price: orders.acceptable(price, !row.is_long, band).toString(), execution_fee: fee.toString(), position_increased_at: row.position_increased_at };
     return { m, req: { ...base, kind: 'close', close: o }, params: { increase: false, sizeUsd: units30(o.size_usd), collateral: 0n, acceptablePrice: BigInt(o.acceptable_price), fee } };
   }
   if (row.kind === 'stop') {
@@ -539,7 +539,7 @@ async function request(row, g) {
     const ref = row.is_long ? m.min_price : m.max_price;
     const trigger = row.is_long ? (ref * (10000n - pct)) / 10000n : (ref * (10000n + pct)) / 10000n;
     const acceptablePrice = orders.acceptable(trigger, !row.is_long, STOP_SLIP_BPS);
-    const o = { market: m.market, is_long: row.is_long, size_usd: Number(row.size_usd).toFixed(6), trigger_price: trigger.toString(), acceptable_price: acceptablePrice.toString(), execution_fee: fee.toString() };
+    const o = { market: m.market, is_long: row.is_long, size_usd: Number(row.size_usd).toFixed(6), trigger_price: trigger.toString(), acceptable_price: acceptablePrice.toString(), execution_fee: fee.toString(), position_increased_at: row.position_increased_at };
     return { m, req: { ...base, kind: 'stop', stop: o }, params: { increase: false, sizeUsd: units30(o.size_usd), collateral: 0n, acceptablePrice, fee, trigger } };
   }
   return { m, req: { ...base, kind: 'cancel', cancel: { order_key: row.order_key } }, params: null };
@@ -587,7 +587,7 @@ async function leftOfCopy(row, g) {
     if (take > 0) { charged.push({ key: c.id, usd: take }); left -= take; }
   }
   if (!(left > 0.01)) return { none: 'what the copy opened was already closed (by its stop-loss, by you, or by GMX), so what\'s held now is your own', open, charged };
-  return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open, charged };
+  return { size: Math.floor(Math.min(usd30(pos.size_usd), left) * 1e6) / 1e6, open, charged, increased_at: pos.increased_at };
 }
 
 /** Why the wallet can't fund an open's collateral (null when it can): its USDC, and what it approved to GMX's Router. */
@@ -790,7 +790,8 @@ async function execute(row) {
         return { id: row.id, status: 'failed', error: `Nothing to close: ${c.none}.` };
       }
       await db.query('UPDATE gmx_auto_intents SET size_usd = $2, charged = $3 WHERE id = $1', [row.id, c.size, row.kind === 'close' ? JSON.stringify(c.charged) : null]);
-      built = await request({ ...row, size_usd: c.size, leverage: c.open.leverage }, g);
+      // With the position's last increase it was sized on: the signing service signs it only on that same position.
+      built = await request({ ...row, size_usd: c.size, leverage: c.open.leverage, position_increased_at: c.increased_at }, g);
     } else if (row.kind === 'cancel') {
       // GMX cancels a stop-loss itself once the position is closed, and an executed one is gone too: nothing to do then.
       const live = (await chain.orders(g.wallet)).some(o => lower(o.key) === lower(row.order_key));

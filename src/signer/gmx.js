@@ -16,6 +16,8 @@
  *     blocked), within the band;
  *   - a stop-loss: a StopLossDecrease of at most the position, triggering only on its losing side, filling at most 3% past
  *     its trigger, cancelled by GMX once the position closes (needs no terms either: it only protects);
+ *   - either only on the position the trade service sized it against: the same last increase (GMX's increasedAtTime), so
+ *     never on one the user closed and opened again, or added to, since (the #260 review);
  *   - a cancel of one of the account's open automatic orders;
  *   - a sweep: the key's own ETH back to the account that signed its terms, and nowhere else.
  * Each with a capped execution fee, gas price and gas limit, at the key's next nonce (read here); an open only while GMX's
@@ -239,6 +241,14 @@ async function sign(req, { now = Date.now() } = {}) {
         .find(p => p.market === m.market && p.is_long === isLong && p.collateral_token === C.ADDRESSES.usdc);
       if (!pos || pos.size_usd <= 0n) no(`The account holds no ${isLong ? 'long' : 'short'} in ${m.symbol} with USDC collateral to close.`, 'no_position', 409);
       if (sizeUsd > pos.size_usd) no('A close can\'t be bigger than the position.', 'over_position');
+      // Only the position the trade service sized it against (the #260 review): one closed and opened again since, or
+      // added to, has a later increase, so a close or stop-loss sized for a copy never lands on a position opened after
+      // (GMX cancels a stop-loss when its position closes, but not one created after). Refused here; the trade service
+      // sizes it again on a new read.
+      const sizedAt = Number(o.position_increased_at);
+      if (!(Number.isSafeInteger(sizedAt) && sizedAt > 0)) no(`${kind}.position_increased_at must be the position's last increase (GMX's increasedAtTime) it was sized against.`, 'bad_request', 400);
+      if (pos.increased_at !== sizedAt) no(`The position changed since this ${kind === 'stop' ? 'stop-loss' : 'close'} was sized (last increased at ${pos.increased_at}, not ${sizedAt}): it's sized again on a new read.`, 'position_changed', 409);
+      checks.push({ check: 'position', ok: true, source: 'GMX Reader (getAccountPositions)', increased_at: pos.increased_at, size_usd: String(pos.size_usd) });
     }
     const params = orderParams({ account, receiverFee: fees.receiver, market: m.market, increase: kind === 'open', isLong, sizeUsd, collateral, acceptablePrice, fee, trigger });
     to = S.SUBACCOUNT_ROUTER; data = orderCall(account, params, fee); value = fee;

@@ -244,6 +244,11 @@ by the signing service, which builds every transaction itself from what the trad
 - a **stop-loss**: a `StopLossDecrease` of at most the position, with a trigger above zero, only on its losing side of
   GMX's price, filling at most 3% past its trigger, with `autoCancel` (GMX cancels it once the position closes, so it
   can never close a later one), needing no terms in force either;
+- a close or a stop-loss only on the position the trade service sized it against: the trade service names the
+  position's last increase (GMX's `increasedAtTime`) from the read it sized on, and the signing service refuses it
+  (`position_changed`) when the position it reads has a different one, as when the user closed it and opened it again
+  or added to it since. GMX cancels a stop-loss when its position closes, but not one created after it reopens. The
+  trade service then sizes it again on a new read;
 - a **cancel** of one of the account's open automatic orders (never the user's own);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
