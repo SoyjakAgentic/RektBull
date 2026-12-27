@@ -179,6 +179,34 @@ test('0x: the AllowanceHolder call must pay the user through the Settler it lend
   await refused(send(g, tx(AH, AHI.encodeFunctionData('exec', [settler, USDC_BASE, 5n, settler, '0xdeadbeef']))), /Settler/);
 });
 
+test('cross-chain: a Relay deposit only for the user, a LI.FI bridge only to the user with no call at the end (audit TD-3)', async () => {
+  const g = guard();
+  const crosschain = require('../src/trade/crosschain');
+  const DEP = crosschain.RELAY_DEPOSITORY;
+  const RI = new ethers.Interface(['function depositNative(address depositor, bytes32 id) payable', 'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)']);
+  const id = ethers.hexlify(ethers.randomBytes(32));
+  const send = call => g.evm('eth_sendTransaction', [call], { address: USER, chainId: 8453 });
+  await send(tx(DEP, RI.encodeFunctionData('depositErc20', [USER, USDC_BASE, 5n, id])));
+  await send({ ...tx(DEP, RI.encodeFunctionData('depositNative', [USER, id])), value: '0x5' });
+  await refused(send(tx(DEP, RI.encodeFunctionData('depositErc20', [EVIL, USDC_BASE, 5n, id]))), /made for 0x6666/);
+  await refused(send({ ...tx(DEP, RI.encodeFunctionData('depositErc20', [USER, USDC_BASE, 5n, id])), value: '0x1' }), /sends coins with it/);
+  await refused(send(tx(DEP, '0xdeadbeef00')), /doesn't use|don't use/);
+  // Relay's routers aren't pinned: their multicalls can send anywhere.
+  await refused(send(tx('0x0729e2a4716d9f7dd17858d5d504426d228697f7', '0xdeadbeef00')), /don't use/);
+  await refused(send(tx(USDC_BASE, new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', ['0x0729e2a4716d9f7dd17858d5d504426d228697f7', 5n]))), /approv/);
+
+  const q = require('./fixtures/crosschain/lifi_base_usdc_to_arbitrum_eth_nofee.json').transactionRequest;
+  const BD = 'tuple(bytes32 transactionId, string bridge, string integrator, address referrer, address sendingAssetId, address receiver, uint256 minAmount, uint256 destinationChainId, bool hasSourceSwaps, bool hasDestinationCall)';
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  // The saved quote's bridge data (its first argument), with the receiver swapped for the test's user, or for others.
+  const saved = coder.decode([BD], '0x' + q.data.slice(10), true)[0].toObject();
+  const lifi = (change = {}) => q.data.slice(0, 10) + coder.encode([BD], [{ ...saved, receiver: USER, ...change }]).slice(2);
+  await send(tx(crosschain.LIFI_DIAMOND, lifi()));
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ receiver: EVIL }))), /pays 0x6666/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, lifi({ hasDestinationCall: true }))), /contract call/);
+  await refused(send(tx(crosschain.LIFI_DIAMOND, q.data.slice(0, 10) + '00')), /bridge data/);
+});
+
 test('RektBull\'s budgets: opened only with the pinned executor and checker; the executor\'s calls refused', async () => {
   const g = guard();
   const limits = { quote: WETH_BASE, perTradeMax: 1n, periodMax: 2n, periodSecs: 3600, maxBuys: 3, totalMax: 5n, maxMcap: 10n ** 24n, validUntil: 2_000_000_000n, maxLossBps: 5000 };
@@ -434,6 +462,21 @@ test('Solana: transfers only to the user and RektBull\'s fee wallets; only pinne
   await refused(sendSol(g, wire([op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n })], sol())), /paid by another wallet/);
   await refused(sendSol(g, wire([op.closeAccount({ account: sol(), to: sol(), owner: SOL_USER })])), /another wallet/);
   await refused(sendSol(g, Uint8Array.from([1, 2, 3])), /can't be read/);
+});
+
+test('Solana: the priority fee (compute unit price × limit) at most RektBull\'s 0.005 SOL cap, set once (audit TD-2)', async () => {
+  const g = guard();
+  assert.equal(PINS.solana.priorityMaxLamports, String(require('../src/trade/solana').PRIORITY_CAP_LAMPORTS));
+  const CB = k.address('ComputeBudget111111111111111111111111111111');
+  const limit = units => ({ programAddress: CB, accounts: [], data: Uint8Array.from([2, ...Buffer.from(Uint32Array.of(units).buffer)]) });
+  const price = micro => { const b = Buffer.alloc(9); b[0] = 3; b.writeBigUInt64LE(BigInt(micro), 1); return { programAddress: CB, accounts: [], data: new Uint8Array(b) }; };
+  const pay = op.transfer({ from: SOL_USER, to: SOL_FEE, lamports: 5n });
+  await sendSol(g, wire([limit(200_000), price(25_000_000), pay])); // 0.005 SOL exactly
+  await sendSol(g, wire([limit(200_000), pay]));
+  await refused(sendSol(g, wire([limit(200_000), price(25_000_001), pay])), /priority fee, over the 0.005 SOL/);
+  await refused(sendSol(g, wire([price(5_000_000), pay])), /priority fee, over/, 'no limit: counted at 1,400,000 units');
+  await refused(sendSol(g, wire([limit(200_000), price(1), price(25_000_000_000), pay])), /compute unit price twice/);
+  await refused(sendSol(g, wire([limit(200_000), limit(1_400_000), price(1), pay])), /compute unit limit twice/);
 });
 
 test('Solana: your tip only on the Trade desk\'s tipped trade, as you saved it in this browser, to Jito\'s and Helius Sender\'s pinned tip accounts, at most 0.01 SOL each, one per route', async () => {

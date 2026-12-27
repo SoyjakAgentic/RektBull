@@ -120,6 +120,9 @@ async function checkInstructions(b, { wallet, inputMint, outputMint, amount, sli
   for (const ix of all) {
     if (!ALLOWED.has(ix.programId)) throw refuse(`a call to ${ix.programId}`);
     if (ix.programId === P.jupiter && ix !== b.swapInstruction) throw refuse('a second Jupiter instruction');
+    // The compute budget is RektBull's (compose sets it): one hidden in Jupiter's setup or other instructions would
+    // set the priority fee the user pays, unshown and uncapped (audit TD-2).
+    if (ix.programId === P.compute && !(b.computeBudgetInstructions || []).includes(ix)) throw refuse('a compute budget instruction outside Jupiter\'s own compute budget');
     for (const a of ix.accounts) if (a.isSigner && a.pubkey !== wallet) throw refuse(`a signer other than your wallet: ${a.pubkey}`);
     const data = Buffer.from(ix.data || '', 'base64');
     const acc = i => ix.accounts[i]?.pubkey;
@@ -217,8 +220,10 @@ function transferIx(from, to, lamports) {
  * setup, swap and cleanup (its own compute budget left out), then the fee.
  */
 function compose({ wallet, b, fee, units, microLamports, extra = [], tables: ownTables = {}, shown = [] }) {
+  // Only RektBull's compute budget, whatever Jupiter sent (checkInstructions refuses one anywhere else): TD-2.
+  const theirs = ix => (ix.programId === P.compute ? [] : [toIx(ix)]);
   const ixs = [cuLimitIx(units), ...(microLamports > 0 ? [cuPriceIx(microLamports)] : []),
-    ...(b.setupInstructions || []).map(toIx), toIx(b.swapInstruction), ...(b.cleanupInstruction ? [toIx(b.cleanupInstruction)] : []), ...(b.otherInstructions || []).map(toIx),
+    ...(b.setupInstructions || []).flatMap(theirs), toIx(b.swapInstruction), ...(b.cleanupInstruction ? theirs(b.cleanupInstruction) : []), ...(b.otherInstructions || []).flatMap(theirs),
     ...(fee && fee.lamports > 0n ? [transferIx(wallet, fee.wallet, fee.lamports)] : []), ...extra];
   const blockhash = k.getBase58Decoder().decode(Uint8Array.from(b.blockhashWithMetadata.blockhash));
   // Jupiter's lookup tables, and with exits, RektBull's own (the order program's fixed accounts: read from the chain).
@@ -251,9 +256,11 @@ async function priorityPrice(speed, b, units) {
   if (!fees.length) return 0;
   const price = fees[Math.min(fees.length - 1, Math.floor(fees.length * SPEEDS[speed] / 100))];
   // Never more than the cap in total: price × units / 1e6 lamports.
-  return Math.min(price, Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units)));
+  return capped(price, units);
 }
-/** Jupiter's own compute unit price, if it set one. */
+/** A compute unit price held to the cap in total: price × units / 1e6 lamports, at most PRIORITY_CAP_LAMPORTS. */
+const capped = (price, units) => Math.min(price, Number(PRIORITY_CAP_LAMPORTS * 1_000_000n / BigInt(units)));
+/** Jupiter's own compute unit price, if it set one (held to the cap where it's used: audit TD-2). */
 function jupiterPrice(b) {
   for (const ix of b.computeBudgetInstructions || []) {
     const d = Buffer.from(ix.data || '', 'base64');
@@ -290,7 +297,7 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
   const withTips = { extra: [...extra, ...tips.map(t => transferIx(wallet, t.account, t.lamports))], shown: [...shown, ...tips.map(t => t.account)] };
   let first;
   try {
-    first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), tables, ...withTips });
+    first = compose({ wallet, b, fee, units: CU_MAX, microLamports: capped(jupiterPrice(b), CU_MAX), tables, ...withTips });
   } catch (err) {
     if (!(err.tooBig && tips.length)) throw err;
     return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown, baseline, recheck }), tipsLeftOut: true };
@@ -307,7 +314,8 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
   // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
   const least = tips.some(t => t.route === 'sender') ? 1 : 0;
-  const microLamports = Math.max(least, chosen === null ? jupiterPrice(b) : chosen);
+  // Jupiter's suggestion (Standard, or when the recent fees couldn't be read) is held to the same cap as RektBull's own.
+  const microLamports = Math.max(least, chosen === null ? capped(jupiterPrice(b), units) : chosen);
   let tx;
   try {
     tx = compose({ wallet, b, fee, units, microLamports, tables, ...withTips });
@@ -396,17 +404,13 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     const dd = require('../services/dueDiligence');
     const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
     const sellBack = amount => jupiter.quote({ inputMint: token, outputMint: WSOL, amount }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
-    // Snipe now needs the user's word first: refused before any read or quote is spent on it (#249 review).
-    if (snipe && !acknowledgeRisks) {
-      const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
-      err.needsAcknowledgement = true;
-      err.risks = [{
-        id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
-        evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
-        source: 'RektBull',
-      }];
-      throw err;
-    }
+    // Snipe now needs the user's word first: refused before any read or quote is spent on it (#249 review). A list of
+    // risk ids confirmed when the trade was proposed counts only if it names this one (audit TD-5).
+    const snipeAcked = snipe ? rules.acknowledge(acknowledgeRisks, [{
+      id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
+      evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
+      source: 'RektBull',
+    }], () => 'Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.') : null;
     // Read with the checks: the wallet's SOL.
     const [walletR, ...checksR] = await Promise.allSettled([
       timer.time('balances', accounts([wallet])),
@@ -433,7 +437,7 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 
     if (snipe) {
       // Snipe now: no waiting for the risk checks, once the user has read what that means (asked above).
-      checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull' });
+      checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull', acknowledged: snipeAcked });
       module.exports.checkAfterSnipe({ accountId, wallet, token }); // not awaited: the buy doesn't wait for it
     }
     const [riskR, launchR, buildR] = checksR;
@@ -448,13 +452,8 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
     ];
-    if (high.length && !acknowledgeRisks) {
-      const err = new TradeBlocked(`RektBull's checks found ${high.length} high risk${high.length > 1 ? 's' : ''}: ${high.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
-      err.needsAcknowledgement = true;
-      err.risks = high;
-      throw err;
-    }
-    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: high.length ? high.map(f => f.id) : [] });
+    const acked = rules.acknowledge(acknowledgeRisks, high);
+    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });
     if (launch.young) {
       checks.push(launch.risk === 'unknown'
         ? { check: 'bundle', ok: false, detail: `the bundle check couldn't run (${launch.detail}); you confirmed going ahead without it`, flags: [] }
@@ -679,4 +678,4 @@ function checkAfterSnipe({ accountId, wallet, token }) {
   })().catch(err => { logger.warn('snipe now: the checks after it failed', { token, error: err.message }); return null; });
 }
 
-module.exports = { checkAfterSnipe, prepare, checkSigned, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };
+module.exports = { PRIORITY_CAP_LAMPORTS, checkAfterSnipe, prepare, checkSigned, checkInstructions, checkLookupTables, compose, simulate, ata, moved, isSignature, solanaFee, WSOL, P, ROUTE_V2, SHARED_ROUTE_V2 };
