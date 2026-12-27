@@ -503,19 +503,53 @@ test('trading', async t => {
     assert.deepEqual(pv.plan.checks.map(c => c.check), ['per_trade_amount', 'token_risk', 'tax', 'sell_back']);
     assert.deepEqual({ ...pv.seen, quoted_at: undefined }, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', sell_amount: '100000000', buy_amount: '1000000', min_buy_amount: '990000', quoted_at: undefined });
 
-    // The trade on that preview: approved at once, with its wallet calls. The sale back was priced on
-    // the preview's amount, alongside the token check and the firm quote, not after them.
+    // The trade on that preview: approved at once, with its wallet calls. Its firm quote gets a little less than the
+    // preview did (still within what was shown).
     seen.length = 0;
+    buyOut = 995000n;
     const one = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv.seen });
+    buyOut = 1000000n;
     assert.equal(one.status, 'approved');
     assert.deepEqual(one.calls.calls.map(c => c.step), ['approve', 'swap']);
     assert.equal(one.plan.one_click, true);
     assert.equal(one.plan.timing.previewed, true);
-    assert.ok(one.plan.timing.prepare_ms >= 0);
-    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1000000'], ['quote', '100000000']]);
-    // The page says how long the click took to reach the wallet.
-    await proposals.submitted(account, one.id, '0x' + 'c1'.repeat(32), 840);
-    assert.equal((await proposals.get(account, one.id)).plan.timing.click_to_prompt_ms, 840);
+    assert.ok(one.plan.timing.total_ms >= 0);
+    // The sale back is priced on exactly what this quote gets (995,000), not on an estimate from the preview's amount:
+    // no estimate stands for every token (#249 review, a sale with a fixed cost).
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '995000'], ['quote', '100000000']]);
+    // Each check's own time is kept with the trade (the admin's click speed), the reads side by side included.
+    for (const step of ['settings', 'base_price', 'fee_wallet', 'launchpad', 'token_check', 'bundle_check', 'quote', 'sell_back', 'network_fee']) {
+      assert.ok(Number.isInteger(one.plan.timing.steps[step]) && one.plan.timing.steps[step] >= 0, `${step}: ${JSON.stringify(one.plan.timing.steps)}`);
+    }
+    // The page says how long the click took to reach the wallet, and its own times: only known keys, as numbers.
+    await proposals.submitted(account, one.id, '0x' + 'c1'.repeat(32), 840, null, { checks_ms: 610.4, guard_ms: 95, extra: 5, bad: 'x' });
+    const sent = (await proposals.get(account, one.id)).plan.timing;
+    assert.equal(sent.click_to_prompt_ms, 840);
+    assert.deepEqual(sent.page, { checks_ms: 610, guard_ms: 95 });
+    // Times that aren't times are dropped (none over 10 minutes, none below 0).
+    const pv2 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    const t2 = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv2.seen });
+    // An object that can't be turned into a number (toString isn't a function) is dropped too: a measurement never
+    // stops the submission from being recorded (#249 review).
+    await proposals.submitted(account, t2.id, '0x' + 'c2'.repeat(32), { toString: 1 }, null, { checks_ms: -1, guard_ms: 11 * 60 * 1000, extra: { valueOf: 2 } });
+    const t2r = await proposals.get(account, t2.id);
+    const t2t = t2r.plan.timing;
+    assert.equal(t2r.status, 'submitted', 'recorded as sent');
+    assert.equal(t2t.click_to_prompt_ms, undefined);
+    assert.deepEqual(t2t.page, {});
+    const pv3 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    const t3 = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv3.seen });
+    await proposals.submitted(account, t3.id, '0x' + 'c3'.repeat(32), '512', null, { checks_ms: { toString: 1 }, guard_ms: [1, 2] });
+    const t3r = await proposals.get(account, t3.id);
+    assert.deepEqual([t3r.status, t3r.plan.timing.click_to_prompt_ms, t3r.plan.timing.page], ['submitted', 512, {}], 'a string of digits counts; objects and arrays are dropped');
+    // The admin dashboard's click speed: by chain, medians and the 95th percentile, and each check's own.
+    const speed = await require('../src/admin/dashboard').clickSpeed(1);
+    const base = speed.chains.find(c => c.chain === 'base');
+    assert.ok(base.trades >= 2 && base.on_a_preview >= 2, JSON.stringify(base));
+    assert.equal(base.click_to_wallet_p50, 676, 'the median of the two trades that said how long they took (840 and 512)');
+    assert.equal(base.guard_p50, 95);
+    assert.ok(base.steps.some(x => x.step === 'quote' && x.n >= 2), JSON.stringify(base.steps));
+    assert.match(speed.source, /trade_proposals\.plan\.timing/);
 
     // A preview over 30 seconds old isn't traded on; nor one of another trade; nor a garbled one.
     const old = { ...pv.seen, quoted_at: new Date(Date.now() - 31000).toISOString() };
@@ -532,6 +566,23 @@ test('trading', async t => {
     // Within it, the trade goes ahead; a preview of another amount counts by its rate.
     buyOut = 995000n;
     assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 50, seen: fresh })).status, 'approved');
+    // With a preview or without, the sale back is priced on exactly what this quote gets, never on an estimate from
+    // the preview's amount (#249 review, a sale with a fixed cost): more tokens than the preview, and its answer is the
+    // check's. A sale back that can't be priced (0x timing out on it) stops the trade: the check couldn't run.
+    const early3 = await proposals.preview(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    buyOut = 1030000n;
+    seen.length = 0;
+    assert.equal((await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen })).status, 'approved');
+    assert.deepEqual(seen.map(s => [s.path.split('/').pop(), s.params.sellAmount]).sort(), [['price', '1030000'], ['quote', '100000000']]);
+    const realZx = zeroex.setTransport(async (path, params) => {
+      if (params.sellToken.toLowerCase() !== USDC) throw new Error('0x timed out (test)');
+      return realZx(path, params);
+    });
+    const before3 = await count();
+    await assert.rejects(proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: early3.seen }), /timed out/);
+    assert.equal(await count(), before3, 'nothing stored');
+    zeroex.setTransport(realZx);
+    buyOut = 995000n;
     // No preview at all: every check still runs, in order, and the sale back is priced after the quote.
     seen.length = 0;
     const blind = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });

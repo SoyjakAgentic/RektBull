@@ -50,6 +50,7 @@ const k = require('@solana/kit');
 const env = require('../config/env');
 const logger = require('../config/logger');
 const { cached } = require('../lib/cache');
+const { untimed } = require('../lib/steps');
 const { isSolanaAddress, decode: b58decode, encode: b58encode } = require('../lib/base58');
 const rpc = require('../providers/rpc');
 const jupiter = require('../providers/jupiter');
@@ -261,16 +262,19 @@ function jupiterPrice(b) {
   return 0;
 }
 
-/** Runs the transaction in a simulation. Returns { units, accounts } or throws TradeBlocked saying why it would fail. */
-async function simulate(transaction, addresses) {
-  const r = await rpc.solanaRpc('simulateTransaction', [transaction, { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'processed', accounts: { encoding: 'base64', addresses } }]);
+/**
+ * Runs the transaction in a simulation. Returns { units, accounts } or throws TradeBlocked saying why it would fail.
+ * `minSlot`: the simulation runs on the chain as of at least that slot (a balance read there is its baseline).
+ */
+async function simulate(transaction, addresses, minSlot) {
+  const r = await rpc.solanaRpc('simulateTransaction', [transaction, { encoding: 'base64', sigVerify: false, replaceRecentBlockhash: true, commitment: 'processed', ...(Number.isSafeInteger(minSlot) ? { minContextSlot: minSlot } : {}), accounts: { encoding: 'base64', addresses } }]);
   const v = r?.value;
   if (!v) throw new TradeBlocked('The trade couldn\'t be simulated just now. Nothing was sent; try again.');
   if (v.err) {
     const logs = (v.logs || []).filter(l => /Error|failed|insufficient|slippage/i.test(l)).slice(-3).join(' · ');
     throw new TradeBlocked(`In a simulation this trade fails${logs ? `: ${logs}` : ` (${JSON.stringify(v.err)})`}. Nothing was sent.`);
   }
-  return { units: Number(v.unitsConsumed || 0), accounts: v.accounts || [] };
+  return { units: Number(v.unitsConsumed || 0), accounts: v.accounts || [], slot: Number.isSafeInteger(r?.context?.slot) ? r.context.slot : null };
 }
 /** A token account's amount from its raw data (base64), 0 when it doesn't exist. */
 const tokenAmount = acct => (acct?.data?.[0] ? Buffer.from(acct.data[0], 'base64').readBigUInt64LE(64) : 0n);
@@ -281,7 +285,7 @@ const tokenAmount = acct => (acct?.data?.[0] ? Buffer.from(acct.data[0], 'base64
  * tip account at the end, never through a lookup table (Jito's rule, and the guard must read it). When they make the
  * transaction too big, it's built without them (`tips` in the result says what went in).
  */
-async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [], tips = [] }) {
+async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {}, shown = [], tips = [], baseline = null, recheck = null }) {
   await checkLookupTables(b);
   const withTips = { extra: [...extra, ...tips.map(t => transferIx(wallet, t.account, t.lamports))], shown: [...shown, ...tips.map(t => t.account)] };
   let first;
@@ -289,9 +293,16 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
     first = compose({ wallet, b, fee, units: CU_MAX, microLamports: jupiterPrice(b), tables, ...withTips });
   } catch (err) {
     if (!(err.tooBig && tips.length)) throw err;
-    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown, baseline, recheck }), tipsLeftOut: true };
   }
-  const sim = await simulate(first.transaction, watch);
+  // A baseline read of what the simulation measures (a buy's token account) completes first, and the simulation runs on
+  // the chain as of at least its slot (#249 review); the read again after it (`recheck`) catches anything in between.
+  const at = baseline ? await baseline : null;
+  const sim = await simulate(first.transaction, watch, at?.slot);
+  // The simulation may run at a later slot than the baseline: the same account read again as of at least the
+  // simulation's slot, alongside the priority fee, says whether anything moved in between (#249 review, second pass).
+  const after = recheck ? recheck(sim.slot ?? at?.slot) : null;
+  after?.catch(() => {}); // awaited by the caller; a failure there is the simulation's
   const units = Math.min(CU_MAX, Math.ceil(Math.max(sim.units, 50_000) * CU_HEADROOM));
   const chosen = await priorityPrice(speed, b, units).catch(() => null);
   // Helius Sender takes only a transaction with a compute unit price (privateSend.leastPriorityPrice).
@@ -304,10 +315,10 @@ async function assemble({ wallet, b, fee, speed, watch, extra = [], tables = {},
     // The price instruction Sender needs (or a larger price) can tip it over the size: without the tips, as above
     // (#207 review).
     if (!(err.tooBig && tips.length)) throw err;
-    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown }), tipsLeftOut: true };
+    return { ...await assemble({ wallet, b, fee, speed, watch, extra, tables, shown, baseline, recheck }), tipsLeftOut: true };
   }
   const priorityLamports = BigInt(Math.ceil(units * microLamports / 1e6));
-  return { ...tx, sim, units, microLamports, tips, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
+  return { ...tx, sim, after, units, microLamports, tips, priority: { speed, lamports: priorityLamports.toString(), sol: fmtSol(priorityLamports), source: chosen === null ? 'Jupiter\'s suggested priority fee' : `the ${SPEEDS[speed]}th percentile of what the swap's accounts paid in recent blocks (getRecentPrioritizationFees)` } };
 }
 
 /**
@@ -337,8 +348,12 @@ function tipView(asked, built, price) {
 /* ── The trade ─────────────────────────────────────────────────────────── */
 
 async function accounts(addresses) {
-  const r = await rpc.solanaRpc('getMultipleAccounts', [addresses, { encoding: 'base64' }]);
-  return r?.value || [];
+  return (await accountsAt(addresses)).value;
+}
+/** The accounts and the slot they were read at (null when the node doesn't say); `commitment` as the node's default. */
+async function accountsAt(addresses, commitment, minSlot) {
+  const r = await rpc.solanaRpc('getMultipleAccounts', [addresses, { encoding: 'base64', ...(commitment ? { commitment } : {}), ...(Number.isSafeInteger(minSlot) ? { minContextSlot: minSlot } : {}) }]);
+  return { value: r?.value || [], slot: Number.isSafeInteger(r?.context?.slot) ? r.context.slot : null };
 }
 
 /** The mint's token program, from who owns the mint account. */
@@ -352,7 +367,7 @@ async function mintProgram(mint) {
  * Every check, a firm route, and the transaction for the wallet to sign.
  * Throws TradeBlocked saying which check failed.
  */
-async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null, snipe = false, signOnly = false }) {
+async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFraction, acknowledgeRisks = false, exits = null, snipe = false, signOnly = false, timer = untimed }) {
   const rules = require('./rules');
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   if (!wallet) throw new TradeBlocked('Link a Solana wallet to your account to trade on Solana.');
@@ -360,8 +375,10 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
   if (!isSolanaAddress(String(token || ''))) throw new TradeBlocked('token must be a Solana mint address.');
   if (token === WSOL) throw new TradeBlocked('That is SOL itself; name the token to buy or sell.');
   if (base && String(base).toUpperCase() !== 'SOL') throw new TradeBlocked('On Solana, RektBull trades against SOL: base must be SOL.');
-  const settings = await rules.settingsFor(accountId);
-  const [price, fee, program] = await Promise.all([prices.basePrice(SOL), solanaFee(), mintProgram(token)]);
+  const [settings, price, fee, program] = await Promise.all([
+    timer.time('settings', rules.settingsFor(accountId)),
+    timer.time('base_price', prices.basePrice(SOL)), timer.time('fee_wallet', solanaFee()), timer.time('mint', mintProgram(token)),
+  ]);
   const slippageBps = settings.slippage_bps;
   const tipping = tipsOf(settings, signOnly);
   const tipLamports = tipping.tips.reduce((t, x) => t + BigInt(x.lamports), 0n);
@@ -376,32 +393,50 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     const total = BigInt(Math.round(usd / price * 1e9));
     const feeLamports = fee ? total * BigInt(fee.bps) / 10000n : 0n;
     const swapIn = total - feeLamports;
-    const [own] = await accounts([wallet]);
+    const dd = require('../services/dueDiligence');
+    const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
+    const sellBack = amount => jupiter.quote({ inputMint: token, outputMint: WSOL, amount }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
+    // Snipe now needs the user's word first: refused before any read or quote is spent on it (#249 review).
+    if (snipe && !acknowledgeRisks) {
+      const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
+      err.needsAcknowledgement = true;
+      err.risks = [{
+        id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
+        evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
+        source: 'RektBull',
+      }];
+      throw err;
+    }
+    // Read with the checks: the wallet's SOL.
+    const [walletR, ...checksR] = await Promise.allSettled([
+      timer.time('balances', accounts([wallet])),
+      snipe ? Promise.resolve(null) : timer.time('token_check', dd.quickCheck({ chain: 'solana', token })),
+      snipe ? Promise.resolve(null) : timer.time('bundle_check', require('../services/launches').forTrade({ chain: 'solana', token })),
+      timer.time('quote', jupiter.build({ inputMint: WSOL, outputMint: token, amount: swapIn, slippageBps, taker: wallet })),
+    ]);
+    const [own] = take(walletR);
+    // The token account the simulation's delivery is measured against: read while the transaction is put together, and
+    // finished before the simulation starts, which runs as of at least that read's slot (assemble, #249 review).
+    const simulated = async opts => {
+      const baseline = accountsAt([tokenAta], 'processed'); // the simulation's own commitment
+      baseline.catch(() => {}); // awaited in assemble; a failure there is the simulation's
+      const sim = await timer.time('simulate', assemble({ ...opts, baseline, recheck: slot => accountsAt([tokenAta], 'processed', slot) }));
+      const pre = (await baseline).value[0];
+      // Delivery is the simulation's balance less the baseline's: only if nothing else moved the account in between.
+      if (sim.after && tokenAmount((await sim.after).value[0]) !== tokenAmount(pre)) {
+        throw new TradeBlocked('Your token account changed while this buy was being checked, so the simulation can\'t say what the buy delivers. Nothing was sent; try again.');
+      }
+      return { ...sim, pre };
+    };
     const have = BigInt(own?.lamports || 0);
     if (have < total + tipLamports + RESERVE_LAMPORTS) throw new TradeBlocked(`Your wallet holds ${fmtSol(have)} SOL of the ${fmtSol(total)} SOL this buy needs, plus ${tipLamports ? `your ${fmtSol(tipLamports)} SOL tip and ` : ''}about 0.01 SOL for the network fee and new token accounts.`);
 
-    const dd = require('../services/dueDiligence');
-    const take = r => { if (r.status === 'rejected') throw r.reason.isJupiter ? new TradeBlocked(r.reason.message) : r.reason; return r.value; };
     if (snipe) {
-      // Snipe now: no waiting for the risk checks, once the user has read what that means.
-      if (!acknowledgeRisks) {
-        const err = new TradeBlocked('Snipe now buys before RektBull\'s checks finish. Read what that means, then confirm to go ahead.');
-        err.needsAcknowledgement = true;
-        err.risks = [{
-          id: 'unchecked', severity: 'high', title: 'Bought before RektBull\'s checks: no token check, no bundle or insider check, no check that it can be sold back',
-          evidence: 'Most new coins go to zero, many are scams, and some can\'t be sold at all. The checks run right after, and RektBull tells you what they found; by then you may already hold the coin.',
-          source: 'RektBull',
-        }];
-        throw err;
-      }
+      // Snipe now: no waiting for the risk checks, once the user has read what that means (asked above).
       checks.push({ check: 'unchecked', ok: false, detail: 'Snipe now: bought before RektBull\'s checks, at your request (you confirmed it). The token check and the bundle check run now; their result comes to you as an alert', source: 'RektBull' });
       module.exports.checkAfterSnipe({ accountId, wallet, token }); // not awaited: the buy doesn't wait for it
     }
-    const [riskR, launchR, buildR] = await Promise.allSettled([
-      snipe ? Promise.resolve(null) : dd.quickCheck({ chain: 'solana', token }),
-      snipe ? Promise.resolve(null) : require('../services/launches').forTrade({ chain: 'solana', token }),
-      jupiter.build({ inputMint: WSOL, outputMint: token, amount: swapIn, slippageBps, taker: wallet }),
-    ]);
+    const [riskR, launchR, buildR] = checksR;
     if (!snipe) {
     const risk = take(riskR);
     if (risk.incomplete) throw new TradeBlocked(`RektBull couldn't check whether this token can be sold (${risk.incomplete}) Not buying.`);
@@ -432,17 +467,19 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     const routeCheck = { check: 'route', ok: true, detail: `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`, source: 'Jupiter Swap API v2' };
     checks.push(routeCheck);
 
-    // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included). Skipped by a snipe.
-    if (!snipe) {
-      const back = await jupiter.quote({ inputMint: token, outputMint: WSOL, amount: terms.quotedOut }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
+    // Selling straight back what this buy gets, at Jupiter's price, against everything spent (fee included): priced on
+    // exactly what it gets, while the transaction is simulated (#249 review). Skipped by a snipe.
+    const backP = snipe ? null : timer.time('sell_back', sellBack(terms.quotedOut));
+    backP?.catch(() => {}); // awaited once the transaction is built; a failure there is the check's
+    const sellBackCheck = async () => {
+      const back = await backP;
       if (back === null) throw new TradeBlocked('There is no route to sell this token back: it may be a honeypot. Not buying.');
       const lossPct = Number((total - back) * 10000n / total) / 100;
       if (lossPct > settings.max_round_trip_loss_pct) throw new TradeBlocked(`Selling straight back would lose ${lossPct.toFixed(1)}%, above your ${settings.max_round_trip_loss_pct}% limit: the token may tax transfers, or its pool is thin.`);
       checks.push({ check: 'sell_back', ok: true, detail: `selling straight back loses ${lossPct.toFixed(1)}% (fees included; limit ${settings.max_round_trip_loss_pct}%)`, source: 'Jupiter quote' });
-    }
+    };
 
     const feeView = fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null;
-    const [pre] = await accounts([tokenAta]);
     // Exits asked for: placed in the same transaction, for what the buy is sure to bring. Solana's 1,232 bytes fit a
     // pump.fun route and one order (about 1,050 bytes on a recorded mainnet route), not always more. So, largest
     // first, until one fits: every order asked with pump.fun's volume accounts for the user's order address (once
@@ -457,11 +494,11 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
       ...(asked.length > 1 ? [{ kinds: ['stop_loss'], volumes: false }] : []),
     ] : [];
     for (const v of tries) {
-      const plan = await require('./solanaOrders').exitsForBuy({ accountId, owner: wallet, token, tokenProgram: program, tokenAta, minOut: terms.minOut, quotedOut: terms.quotedOut, swapIn, exits, settings, kinds: v.kinds, volumes: v.volumes });
+      const plan = await timer.time('exits', require('./solanaOrders').exitsForBuy({ accountId, owner: wallet, token, tokenProgram: program, tokenAta, minOut: terms.minOut, quotedOut: terms.quotedOut, swapIn, exits, settings, kinds: v.kinds, volumes: v.volumes }));
       if (plan?.off) { exitNote = `No exits were added: ${plan.off}`; break; }
       if (!v.volumes && !plan.volumesWanted && tries.indexOf(v) === 1) continue; // nothing to leave out: the same as the try before
       try {
-        built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown, tips: tipping.tips });
+        built = await simulated({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta, ...plan.addresses], extra: plan.instructions, tables: plan.tables, shown: plan.shown, tips: tipping.tips });
         exitPlan = plan;
         if (v.kinds.length < asked.length) exitNote = 'Only the stop-loss fitted in the buy\'s transaction: place the take-profit from Orders on Solana once the buy has landed.';
         break;
@@ -471,10 +508,11 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
     }
     if (!built) {
       if (asked.length && !exitNote) exitNote = 'No exits were added: with them, this buy\'s transaction is over Solana\'s 1,232 bytes. Place them from Orders on Solana once the buy has landed.';
-      built = await assemble({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
+      built = await simulated({ wallet, b, fee: feeView, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
     }
+    if (backP) await sellBackCheck();
     routeCheck.detail = `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`;
-    const received = tokenAmount(built.sim.accounts[0]) - tokenAmount(pre);
+    const received = tokenAmount(built.sim.accounts[0]) - tokenAmount(built.pre);
     if (received < terms.minOut) throw new TradeBlocked('In a simulation this buy delivers less than its minimum. Nothing was sent.');
     checks.push({ check: 'simulation', ok: true, detail: `the whole transaction ran in a simulation and delivered ${received} of the token (at least ${terms.minOut} guaranteed)`, source: 'Solana RPC simulateTransaction' });
     if (exitPlan) {
@@ -497,18 +535,18 @@ async function prepare({ accountId, wallet, side, token, base, amountUsd, sellFr
 
   const fraction = Number(sellFraction ?? 1);
   if (!(fraction > 0 && fraction <= 1)) throw new TradeBlocked('sell_fraction must be above 0 and at most 1 (1 sells everything).');
-  const [held] = await accounts([tokenAta]);
+  const [held] = await timer.time('balances', accounts([tokenAta]));
   const balance = tokenAmount(held);
   if (balance === 0n) throw new TradeBlocked('Your wallet holds none of this token (in its main token account for it).');
   const amount = balance * BigInt(Math.round(fraction * 10000)) / 10000n;
   if (amount === 0n) throw new TradeBlocked('That fraction of your holding rounds to nothing.');
-  const b = await jupiter.build({ inputMint: token, outputMint: WSOL, amount, slippageBps, taker: wallet }).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
+  const b = await timer.time('quote', jupiter.build({ inputMint: token, outputMint: WSOL, amount, slippageBps, taker: wallet })).catch(err => { if (err.isJupiter) throw new TradeBlocked(err.message); throw err; });
   const terms = await checkInstructions(b, { wallet, inputMint: token, outputMint: WSOL, amount, slippageBps });
   checks.push({ check: 'sell', ok: true, detail: 'Sells skip the buy checks: a sale is how you get out.' });
   checks.push({ check: 'route', ok: true, detail: `${b.routePlan.map(p => p.swapInfo.label).join(' → ')}, through Jupiter's Router (no Jupiter fee); every instruction checked`, source: 'Jupiter Swap API v2' });
   // The fee: a share of the least the sale is sure to bring, paid from it after it, in the same transaction.
   const feeLamports = fee ? terms.minOut * BigInt(fee.bps) / 10000n : 0n;
-  const built = await assemble({ wallet, b, fee: fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips });
+  const built = await timer.time('simulate', assemble({ wallet, b, fee: fee && feeLamports > 0n ? { wallet: fee.wallet, lamports: feeLamports } : null, speed: settings.send_speed, watch: [tokenAta], tips: tipping.tips }));
   checks.push({ check: 'simulation', ok: true, detail: 'the whole transaction ran in a simulation without an error', source: 'Solana RPC simulateTransaction' });
   return planOf({ side, token, wallet, price, amount, terms, fee, feeLamports, built, checks, b, slippageBps, fraction, tipping });
 }
