@@ -29,7 +29,7 @@
     $('eb-any').hidden = $('eb-loss').value !== '100';
     $('eb-pads').textContent = $('eb-chain').value === 'bsc'
       ? 'Before a coin graduates, four.meme controls how it can be transferred, for every holder, yours included: coins on its curve move only as four.meme allows.'
-      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. Clanker coins have no such control.";
+      : "Virtuals coins' own code lets Virtuals, at any time, before and after graduation, block an address from receiving the coin and tax a contract's transfers of it at any rate. Your hold is a contract that sends only to you, so Virtuals coins in it could be frozen there or taken by that tax: a coin in your own wallet is less exposed. This is what the coin's code allows, not a claim that Virtuals has done it or would. RektBull reads these controls from the coin before each buy and while it holds one: if Virtuals blocks your wallet or your hold, makes your hold a \"liquidity pool\", or raises the tax above its usual 1%, budgets stop buying that coin and sell what your hold has of it, never below your floor, and you're told. That watch is RektBull's service, not the contract, and it can't stop Virtuals acting faster than a sale lands. Clanker coins have no such control.";
   }
 
   async function refresh() {

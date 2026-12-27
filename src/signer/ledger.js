@@ -4,7 +4,10 @@
  * limit) and every signature. No other service holds that role, so a trade service that's been taken over can't loosen
  * a user's terms or forget what was spent.
  *
- * In one-process development and tests (SERVICE_ROLE=all, no SIGNER_DATABASE_URL), the schema lives in DATABASE_URL.
+ * In one-process development and tests (SERVICE_ROLE=all, no SIGNER_DATABASE_URL), the schema lives in DATABASE_URL,
+ * and its migrations are applied on first use. Otherwise only the migration job applies them (SERVICE_ROLE=migrate,
+ * under the migration user, which owns the schema; docs/DEPLOY.md "The database users"): this service's own role can
+ * read and write its rows, never change a table, and it only checks that every migration ran before it signs.
  */
 const fs = require('fs');
 const path = require('path');
@@ -22,7 +25,7 @@ class LedgerUnavailable extends Error {
 
 function url() {
   if (env.signerDatabaseUrl) return env.signerDatabaseUrl;
-  if (env.serviceRole === 'all' && env.databaseUrl) return env.databaseUrl;
+  if ((env.serviceRole === 'all' || env.serviceRole === 'migrate') && env.databaseUrl) return env.databaseUrl;
   throw new LedgerUnavailable('The signing service has no database of its own (SIGNER_DATABASE_URL), so it signs nothing.');
 }
 
@@ -48,7 +51,13 @@ async function migrate() {
   }
 }
 
-const ensure = () => { ready = ready || migrate().catch(err => { ready = null; throw err; }); return ready; };
+const DIR = path.join(__dirname, '..', '..', 'migrations-signer');
+/** Refuses to sign on a schema the migration job hasn't brought up to this build's. */
+async function requireApplied() {
+  const left = await require('../config/migrate').pendingIn((t, p) => getPool().query(t, p), 'signer.schema_migrations', DIR);
+  if (left.length) throw new LedgerUnavailable(`The signing service's records are missing this build's migrations (${left.join(', ')}): the migration job applies them (docs/DEPLOY.md, "The database users").`);
+}
+const ensure = () => { ready = ready || (env.serviceRole === 'all' ? migrate() : requireApplied()).catch(err => { ready = null; throw err; }); return ready; };
 
 async function query(text, params) {
   await ensure();
@@ -136,10 +145,10 @@ async function settle(cloid, filledUsd) {
   await query('UPDATE signer.hl_opens SET filled_usd = $2, settled_at = now() WHERE cloid = $1 AND settled_at IS NULL', [cloid, filledUsd]);
 }
 
-async function logSignature(c, { agent, account, digest, kind, action, checks }) {
+async function logSignature(c, { agent, account, digest, kind, action, checks, keyVersion = null }) {
   await (c || { query }).query(
-    'INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, checks) VALUES ($1, $2, $3, $4, $5, $6)',
-    [agent, account, digest, kind, JSON.stringify(action), checks ? JSON.stringify(checks) : null]);
+    'INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, checks, key_version) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    [agent, account, digest, kind, JSON.stringify(action), checks ? JSON.stringify(checks) : null, keyVersion]);
 }
 
 /* ── GMX (signer/gmx.js) ── */
@@ -174,10 +183,19 @@ async function gmxUsedToday(c, account) {
   return Number(r.used);
 }
 
-async function logGmxSignature(c, { subaccount, account, txHash, kind, tx, checks }) {
-  await (c || { query }).query(
-    'INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, checks) VALUES ($1, $2, $3, $4, $5, $6)',
-    [subaccount, account, txHash, kind, JSON.stringify(tx, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)), checks ? JSON.stringify(checks) : null]);
+/** Logs a GMX signature before it's made; returns its row's id (the signed transaction is added to it, keptGmxSigned). */
+async function logGmxSignature(c, { subaccount, account, txHash, kind, tx, checks, termsIssuedAt = null, intent = null }) {
+  const { rows: [r] } = await (c || { query }).query(
+    `INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, checks, nonce, terms_issued_at, intent) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     RETURNING id`,
+    [subaccount, account, txHash, kind, JSON.stringify(tx, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)), checks ? JSON.stringify(checks) : null,
+      Number(tx.nonce), termsIssuedAt, intent]);
+  return r.id;
+}
+
+/** The signed transaction, kept with its log row: this service alone sends it (signer/gmx.js). */
+async function keptGmxSigned(c, id, raw, sentHash) {
+  await c.query('UPDATE signer.gmx_signatures SET raw = $2, sent_hash = $3 WHERE id = $1', [id, raw, sentHash]);
 }
 
 /** Tests: drops the schema, so the next call applies the migrations again. */
@@ -187,4 +205,4 @@ async function resetForTests() {
 }
 async function end() { if (pool) await pool.end(); pool = null; ready = null; }
 
-module.exports = { query, tx, migrate, terms, storeTerms, termsStill, usedToday, withAccount, unsettled, settle, logSignature, gmxTerms, storeGmxTerms, gmxTermsStill, gmxUsedToday, logGmxSignature, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };
+module.exports = { query, tx, migrate, requireApplied, terms, storeTerms, termsStill, usedToday, withAccount, unsettled, settle, logSignature, gmxTerms, storeGmxTerms, gmxTermsStill, gmxUsedToday, logGmxSignature, keptGmxSigned, resetForTests, end, LedgerUnavailable, ACCOUNT_LOCK_ID };

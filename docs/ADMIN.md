@@ -112,7 +112,10 @@ Each service is in one of three states:
 
 - **Automatic trading:** no automatic trades or stop-loss / take-profit exits are
   sent, and trades waiting to be sent are cancelled (not kept for later at a
-  stale price). Trades already sent are still confirmed.
+  stale price). Trades already sent are still confirmed. On Polymarket it holds
+  every buy RektBull's key makes (the AI's entries and automatic copies); a copied
+  sale of what copying bought still goes out, as it does under a pause
+  (docs/POLYMARKET.md, "Copy trading").
 - **Automatic yield moves:** no automatic deposits or moves are sent.
 
 A stop is read from the database on every pass of the trade service, so it

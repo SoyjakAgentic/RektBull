@@ -1092,6 +1092,51 @@ test('budgets on BNB Chain and Base, end to end: opened, copy buys, exits by the
   assert.equal(BigInt(sniped.mcap_at_graduation), 18n * E18 * 10n ** 27n / (200_000_000n * E18), 'the pool\'s price times the supply');
   assert.ok(sniped.recheck.checks.find(c => c.check === 'liquidity').ok);
   assert.deepEqual(await budgets.fire('bsc', GRAD), { skipped: 'not a passed candidate that graduated, or already taken' }, 'once');
+  // A graduation every budget skipped is shown as skipped, with why, never as "Bought at graduation" (sniped).
+  const GRAD2 = '0x' + '8b'.repeat(20);
+  await db.query(`INSERT INTO meme_snipe_candidates (chain, token, symbol, launchpad, state, checks, checked_at, graduated_at) VALUES ('bsc', $1, 'GRAD2', 'fourmeme', 'passed', '[]', now(), now())`, [GRAD2]);
+  pads.set(GRAD2, 'graduated');
+  chain.hold(GRAD2, '0x' + '0'.repeat(40), 0n);
+  chain.pairs.set(`${GRAD2}:${WBNB}`, { pair: '0x' + '9b'.repeat(20), coinReserve: 200_000_000n * E18, quoteReserve: 18n * E18 });
+  chain.setBudget('bsc', 8n, { ...openedS, owner: ethers.ZeroAddress });
+  const none = await budgets.fire('bsc', GRAD2);
+  chain.setBudget('bsc', 8n, openedS);
+  assert.equal(none.sent, 0, JSON.stringify(none));
+  const { rows: [skipped] } = await db.query('SELECT state, reason FROM meme_snipe_candidates WHERE token = $1', [GRAD2]);
+  assert.deepEqual([skipped.state, skipped.reason], ['skipped', 'No budget bought it.']);
+  // Each budget's own reason is its owner's: the public feed says only that no budget bought it (#251 review).
+  // A read that fails before any buy is tried (here the coin's supply): the graduation is taken again, not lost.
+  const GRAD3 = '0x' + '8c'.repeat(20);
+  await db.query(`INSERT INTO meme_snipe_candidates (chain, token, symbol, launchpad, state, checks, checked_at, graduated_at) VALUES ('bsc', $1, 'GRAD3', 'fourmeme', 'passed', '[]', now(), now())`, [GRAD3]);
+  pads.set(GRAD3, 'graduated');
+  chain.pairs.set(`${GRAD3}:${WBNB}`, { pair: '0x' + '9c'.repeat(20), coinReserve: 200_000_000n * E18, quoteReserve: 18n * E18 });
+  await assert.rejects(budgets.fire('bsc', GRAD3));
+  const { rows: [again] } = await db.query('SELECT state, fired_at FROM meme_snipe_candidates WHERE token = $1', [GRAD3]);
+  assert.deepEqual([again.state, again.fired_at], ['passed', null], 'released for the next pass');
+  // Every budget's read refused by a provider's limit (a refusal before the call is made, the node healthy): taken again
+  // at the next pass, not marked skipped (#251 review). A budget's own reason, as GRAD2's above, is still a skip.
+  const GRAD4 = '0x' + '8d'.repeat(20);
+  await db.query(`INSERT INTO meme_snipe_candidates (chain, token, symbol, launchpad, state, checks, checked_at, graduated_at) VALUES ('bsc', $1, 'GRAD4', 'fourmeme', 'passed', '[]', now(), now())`, [GRAD4]);
+  pads.set(GRAD4, 'graduated');
+  chain.hold(GRAD4, '0x' + '0'.repeat(40), 0n);
+  chain.pairs.set(`${GRAD4}:${WBNB}`, { pair: '0x' + '9d'.repeat(20), coinReserve: 200_000_000n * E18, quoteReserve: 18n * E18 });
+  const { ProviderLimitError } = require('../src/providers/usage');
+  const sentAtGrad4 = chain.sent.length;
+  budgets._setProvider(name => {
+    const real = chain.provider({ bsc: 56, base: 8453 }[name]);
+    return { ...real, call: async c => {
+      if (String(c.to).toLowerCase() === CONTRACT.bsc.toLowerCase() && tx.BUDGETS.parseTransaction({ data: c.data })?.name === 'budgets') throw new ProviderLimitError('rpc:bsc-test');
+      return real.call(c);
+    } };
+  });
+  let limitedFire;
+  try { limitedFire = await budgets.fire('bsc', GRAD4); } finally { budgets._setProvider(name => chain.provider({ bsc: 56, base: 8453 }[name])); }
+  assert.equal(limitedFire.sent, 0, JSON.stringify(limitedFire));
+  assert.ok(limitedFire.results.some(x => x.limited), JSON.stringify(limitedFire.results));
+  assert.equal(chain.sent.length, sentAtGrad4, 'nothing sent');
+  const { rows: [retake] } = await db.query('SELECT state, fired_at FROM meme_snipe_candidates WHERE token = $1', [GRAD4]);
+  assert.deepEqual([retake.state, retake.fired_at], ['passed', null], 'taken again at the next pass, not skipped');
+  await db.query(`UPDATE meme_snipe_candidates SET state = 'skipped', reason = 'test: done' WHERE token = $1`, [GRAD4]);
 
   // ── 6. Cancelling and withdrawing: the user's own calls; a cancelled budget read back ──
   const cancel = await budgets.cancel(account, bid);

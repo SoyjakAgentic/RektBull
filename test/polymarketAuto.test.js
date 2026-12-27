@@ -126,7 +126,7 @@ test('turning it on and off, and an automated entry', { skip: !DB && 'set TEST_D
   pm.http.get = async url => (url.endsWith('/auth/derive-api-key') ? { status: 200, data: { apiKey: 'rk-key', secret: Buffer.from('s3cret').toString('base64'), passphrase: 'pp' } } : { status: 404, data: {} });
   pm.http.post = async (url, body, opts) => {
     sent.push({ url, body: JSON.parse(body), headers: opts.headers });
-    return { status: 200, data: { success: true, orderID: `0xorder${sent.length}`, status: matched ? 'matched' : 'unmatched', makingAmount: String(matched) } };
+    return { status: 200, data: { success: true, orderID: `0xorder${sent.length}`, status: matched ? 'matched' : 'unmatched', makingAmount: String(matched), takingAmount: String(Math.floor(matched / 0.52)) } }; // both amounts, as Polymarket answers a match
   };
   const forecast = id => ({ id, market: 'alpha', question: 'Will alpha happen?' });
   const addForecast = async () => (await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)

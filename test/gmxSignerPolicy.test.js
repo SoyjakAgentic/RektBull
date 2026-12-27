@@ -50,9 +50,11 @@ function stub(s) {
   chain.settings = async () => ({ UI_FEE_FACTOR: s.uiFee, MAX_UI_FEE_FACTOR: 10n ** 27n });
   chain.positions = async () => s.positions;
   chain.orders = async () => s.orders;
-  rpc.evmRpc = async (_c, method) => {
+  rpc.evmRpc = async (_c, method, params) => {
     if (method === 'eth_getBalance') return '0x' + s.balance.toString(16);
-    if (method === 'eth_getTransactionCount') return '0x' + s.nonce.toString(16);
+    if (method === 'eth_getTransactionCount') return '0x' + (params?.[1] === 'latest' && s.mined !== undefined ? s.mined : s.nonce).toString(16);
+    if (method === 'eth_estimateGas') return '0x7a120';
+    if (method === 'eth_sendRawTransaction') { s.sent.push(params[0]); return ethers.keccak256(params[0]); } // sent by the signing service itself
     throw new Error(`unexpected ${method}`);
   };
 }
@@ -70,7 +72,7 @@ async function setup(t) {
   keystore.setClientForTests(fakeKms());
   t.after(() => keystore.setClientForTests(null));
   const user = ethers.Wallet.createRandom();
-  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0 };
+  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0, sent: [] };
   stub(s);
   s.keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
   s.sub = (await keystore.make({ venue: 'gmx', key_id: s.keyId, account_id: '41' })).address;
@@ -93,7 +95,8 @@ async function sendTerms(s, o) {
   return r;
 }
 
-const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', [kind]: body });
+let intents = 0;
+const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, [kind]: body });
 const openReq = (s, o = {}) => base(s, 'open', {
   market: o.market || ETH, is_long: o.is_long ?? true, size_usd: String(o.size ?? 400), collateral_usdc: String(USDC(o.collateral ?? 100)),
   acceptable_price: String(o.acceptable ?? (PX * 10030n) / 10000n), execution_fee: String(o.fee ?? FEE),
@@ -105,6 +108,8 @@ const refused = (code, why) => err => {
   return true;
 };
 
+/** What the signing service sent for an answer (it sends what it signs, and hands back only the hash). */
+const rawOf = (s, r) => { assert.equal(r.raw, undefined, 'never handed back'); const x = s.sent.find(t => ethers.keccak256(t) === r.tx_hash); assert.ok(x, 'sent'); return x; };
 /** The signed transaction, decoded: who signed it, where it goes, and the order inside it. */
 function decode(raw) {
   const tx = ethers.Transaction.from(raw);
@@ -139,8 +144,8 @@ test('an open: built here, to the SubaccountRouter, paying only the account, und
   await sendTerms(s, { markets: [ETH] });
 
   const r = await gmx.sign(openReq(s));
-  const d = decode(r.raw);
-  assert.equal(r.tx_hash, ethers.keccak256(r.raw));
+  const d = decode(rawOf(s, r));
+  assert.equal(r.sent, true);
   assert.equal(d.from, s.sub, 'signed by the grant\'s own key');
   assert.equal(d.to, S.SUBACCOUNT_ROUTER.toLowerCase());
   assert.equal(d.chainId, 42161);
@@ -189,10 +194,10 @@ test('an open: built here, to the SubaccountRouter, paying only the account, und
   s.liquidity = 100000;
   await assert.rejects(gmx.sign(openReq(s, { size: 100 })), refused('needs_opt_in'), 'a thin market without the opt-in');
   await sendTerms(s, { markets: [ETH], thinMarkets: true, issuedAt: Date.now() + 1 });
-  assert.ok((await gmx.sign(openReq(s, { size: 100 }))).raw, 'with the opt-in');
+  assert.ok((await gmx.sign(openReq(s, { size: 100 }))).tx_hash, 'with the opt-in');
   s.nonce = 1;
   await assert.rejects(gmx.sign(openReq(s, { size: 10, collateral: 10 })), refused('wrong_nonce'), 'only at the key\'s next nonce');
-  assert.ok((await gmx.sign(openReq(s, { size: 10, collateral: 10, gas: { nonce: 1 } }))).raw);
+  assert.ok((await gmx.sign(openReq(s, { size: 10, collateral: 10, gas: { nonce: 1 } }))).tx_hash);
   s.expiresAt = Math.floor(Date.now() / 1000) + 25 * 86400; // GMX lets the key trade past the terms' 20 days
   await assert.rejects(gmx.sign(openReq(s, { size: 10, collateral: 10, gas: { nonce: 1 } })), refused('expiry_past_terms'));
 });
@@ -206,7 +211,7 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   await assert.rejects(gmx.sign(closeReq(100), { now: later }), refused('no_position'));
   s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }];
   await assert.rejects(gmx.sign(closeReq(300), { now: later }), refused('over_position'));
-  const d = decode((await gmx.sign(closeReq(250), { now: later })).raw);
+  const d = decode(rawOf(s, await gmx.sign(closeReq(250), { now: later })));
   const p = d.calls[1].args[1];
   assert.equal(Number(p.orderType), C.ORDER_TYPE.MarketDecrease);
   assert.equal(p.addresses.receiver.toLowerCase(), s.account, 'what the close frees goes to the account');
@@ -214,7 +219,7 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
 
   // A stop-loss: on the losing side only, at most 3% past its trigger, never over the position; ended terms don't stop it.
   const stopReq = (o = {}) => base(s, 'stop', { market: ETH, is_long: true, size_usd: String(o.size ?? 250), trigger_price: String(o.trigger ?? (PX * 95n) / 100n), acceptable_price: String(o.acceptable ?? (PX * 95n * 99n) / 10000n), execution_fee: String(FEE) });
-  const st = decode((await gmx.sign(stopReq(), { now: later })).raw).calls[1].args[1];
+  const st = decode(rawOf(s, await gmx.sign(stopReq(), { now: later }))).calls[1].args[1];
   assert.equal(Number(st.orderType), C.ORDER_TYPE.StopLossDecrease);
   assert.equal(st.numbers.triggerPrice, (PX * 95n) / 100n);
   assert.equal(st.autoCancel, true, 'GMX cancels it once the position closes');
@@ -229,7 +234,7 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   s.orders = [{ key, ui_fee_receiver: '0x' + '11'.repeat(20) }];
   await assert.rejects(gmx.sign(cancel), refused('no_order'), 'the user\'s own order is never cancelled by the key');
   s.orders = [{ key, ui_fee_receiver: AUTO_FEE }];
-  const c = decode((await gmx.sign(cancel)).raw);
+  const c = decode(rawOf(s, await gmx.sign(cancel)));
   assert.equal(c.fn, 'cancelOrder');
   assert.equal(c.value, 0n);
 });
@@ -240,7 +245,7 @@ test('a sweep goes only to the account, only what the key holds less its gas; a 
   const sweep = value => base(s, 'sweep', { value: String(value) }, { gas: { gas_limit: 21000 } });
   const gasCost = 21000n * 100000000n;
   await assert.rejects(gmx.sign(sweep(s.balance)), refused('over_balance'));
-  const d = decode((await gmx.sign(sweep(s.balance - gasCost))).raw);
+  const d = decode(rawOf(s, await gmx.sign(sweep(s.balance - gasCost))));
   assert.equal(d.to, s.account, 'only to the account that signed the terms');
   assert.equal(d.data, '0x');
   assert.equal(d.value, s.balance - gasCost);
@@ -249,11 +254,188 @@ test('a sweep goes only to the account, only what the key holds less its gas; a 
   const arb = 32000n;
   const big = { ...sweep(s.balance - 21000n * 100000000n), gas: { ...sweep(0).gas, gas_limit: Number(arb) } };
   await assert.rejects(gmx.sign(big), refused('over_balance'), 'the gas still comes out of what the key holds');
-  const d2 = decode((await gmx.sign({ ...big, sweep: { value: String(s.balance - arb * 100000000n) } })).raw);
+  const d2 = decode(rawOf(s, await gmx.sign({ ...big, sweep: { value: String(s.balance - arb * 100000000n) } })));
   assert.equal(d2.to, s.account);
   assert.equal(d2.value, s.balance - arb * 100000000n);
+
+  // An open stuck unmined at nonce 0 (the key's next is 1): the sweep may take its nonce, replacing it, and no other.
+  s.mined = 0; s.nonce = 1;
+  assert.equal(ethers.Transaction.from(rawOf(s, await gmx.sign({ ...sweep(1000), gas: { ...sweep(0).gas, nonce: 0 } }))).nonce, 0, 'at the last mined nonce');
+  assert.equal(ethers.Transaction.from(rawOf(s, await gmx.sign({ ...sweep(1000), gas: { ...sweep(0).gas, nonce: 1 } }))).nonce, 1, 'or the next');
+  await assert.rejects(gmx.sign({ ...sweep(1000), gas: { ...sweep(0).gas, nonce: 2 } }), refused('wrong_nonce'));
+  await assert.rejects(gmx.sign(openReq(s, { gas: { nonce: 0 } })), refused('wrong_nonce'), 'only a sweep replaces');
+  s.mined = undefined; s.nonce = 0;
 
   await keystore.shred({ venue: 'gmx', key_id: s.keyId, account_id: '41', reason: 'test' });
   await assert.rejects(gmx.sign(sweep(1000)), refused('agent_key_disabled'));
   await assert.rejects(keystore.live(s.keyId, s.sub, 'hyperliquid'), /agent key RektBull made|another venue/, 'a GMX key never signs for Hyperliquid');
+});
+
+test('it sends what it signs itself; sent again only as signed, and an open only for minutes, under its own terms', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }];
+  const open = await gmx.sign(openReq(s));
+  const close = await gmx.sign(base(s, 'close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE) }));
+  assert.equal(s.sent.length, 2, 'each sent once, by the signing service');
+  // Sent again on the trade service's asking: exactly as signed.
+  for (const r of [open, close]) {
+    await gmx.rebroadcast({ subaccount: s.sub, tx_hash: r.tx_hash });
+    assert.equal(ethers.keccak256(s.sent.at(-1)), r.tx_hash);
+  }
+  await assert.rejects(gmx.rebroadcast({ subaccount: s.sub, tx_hash: '0x' + '12'.repeat(32) }), refused('unknown_tx'));
+  await assert.rejects(gmx.rebroadcast({ subaccount: ethers.Wallet.createRandom().address.toLowerCase(), tx_hash: open.tx_hash }), refused('unknown_tx'), 'only for its own key');
+  // An open past OPEN_PUSH_MS, or once the terms have ended: left to land or be replaced, never pushed. A close always.
+  const later = { now: Date.now() + gmx.OPEN_PUSH_MS + 1000 };
+  await assert.rejects(gmx.rebroadcast({ subaccount: s.sub, tx_hash: open.tx_hash }, later), refused('stale_open'));
+  await assert.rejects(gmx.rebroadcast({ subaccount: s.sub, tx_hash: open.tx_hash }, { now: Date.now() + 21 * DAY }), refused('stale_open'));
+  assert.equal((await gmx.rebroadcast({ subaccount: s.sub, tx_hash: close.tx_hash }, later)).sent, true);
+  // Newer terms: the unmined open is replaced at its nonce (a transfer of nothing to the account, at a higher fee), and
+  // never sent again.
+  const before = s.sent.length;
+  const r = await sendTerms(s, { issuedAt: Date.now() + 1000 });
+  assert.equal(r.replaced?.length, 1, JSON.stringify(r.replaced));
+  const rep = ethers.Transaction.from(s.sent.at(-1));
+  const was = ethers.Transaction.from(s.sent.find(x => ethers.keccak256(x) === open.tx_hash));
+  assert.equal(s.sent.length, before + 1);
+  assert.deepEqual([rep.nonce, rep.to.toLowerCase(), rep.value, rep.data, rep.from.toLowerCase()], [was.nonce, s.account, 0n, '0x', s.sub]);
+  assert.ok(rep.maxFeePerGas > was.maxFeePerGas && rep.maxPriorityFeePerGas > was.maxPriorityFeePerGas, 'at a higher fee, so nodes take it in its place');
+  await assert.rejects(gmx.rebroadcast({ subaccount: s.sub, tx_hash: open.tx_hash }), refused('stale_open'));
+  // Each replacement is a signature like any other: logged first (the daily KMS check counts it).
+  const { rows } = await s.ledger.query(`SELECT kind FROM signer.gmx_signatures WHERE kind = 'replace'`);
+  assert.equal(rows.length, 1);
+});
+
+test('#255 review: one transaction per intent: asked again (its answer lost), the same one, never a second at the next nonce', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  await assert.rejects(gmx.sign({ ...openReq(s), intent: undefined }), refused('bad_request'), 'an order names its intent');
+  const ask = openReq(s, { intent: 'gmx:intent-1' });
+  const first = await gmx.sign(ask);
+  const sent = s.sent.length;
+  const { rows: [{ n: rows0 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_signatures');
+  // Asked again, at the key's next nonce (the first is on its way): the first transaction, sent again as signed.
+  const again = await gmx.sign({ ...ask, gas: { ...ask.gas, nonce: ask.gas.nonce + 1 } });
+  assert.equal(again.tx_hash, first.tx_hash, 'the transaction signed for it');
+  assert.equal(again.sent, true);
+  assert.ok(again.checks.some(c => c.check === 'intent' && c.signed_before));
+  assert.equal(ethers.keccak256(s.sent.at(-1)), first.tx_hash, 'sent again exactly as signed');
+  assert.equal(s.sent.length, sent + 1);
+  const { rows: [{ n: rows1 }] } = await s.ledger.query('SELECT count(*)::int AS n FROM signer.gmx_signatures');
+  assert.equal(rows1, rows0, 'nothing new signed');
+  // An open asked again after OPEN_PUSH_MS: its hash, not pushed again.
+  const late = await gmx.sign(ask, { now: Date.now() + gmx.OPEN_PUSH_MS + 1000 });
+  assert.deepEqual([late.tx_hash, late.sent], [first.tx_hash, false]);
+  // The same intent for another kind of order, or another account: refused.
+  await assert.rejects(gmx.sign({ ...base(s, 'cancel', { order_key: '0x' + 'ab'.repeat(32) }), intent: 'gmx:intent-1' }), refused('intent_reused'));
+  // What it signed for an intent, for the trade service to read back; nothing for one it never signed.
+  assert.deepEqual(await gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:intent-1' }), { tx_hash: first.tx_hash, kind: 'open' });
+  await assert.rejects(gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:intent-2' }), refused('unknown_intent'));
+  await assert.rejects(gmx.signedIntent({ subaccount: ethers.Wallet.createRandom().address.toLowerCase(), intent: 'gmx:intent-1' }), refused('unknown_intent'), 'only for its own key');
+  // The database holds one per intent, whatever asks at the same moment.
+  await assert.rejects(s.ledger.query(`INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, intent) VALUES ($1, $2, '0x00', 'open', '{}', 'gmx:intent-1')`, [s.sub, s.account]), /duplicate key/);
+});
+
+test('#255 review: a retry waiting on the account\'s lock while the first signs its intent gets that transaction, never over_day_limit', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s, { maxDayUsd: 500 }); // room for one $400 open a day, not two
+  const ask = openReq(s, { intent: 'gmx:intent-race' });
+  // The first held at the lock until the second has asked too: both miss the lookup before the lock.
+  const real = s.ledger.withAccount;
+  let calls = 0;
+  let letGo;
+  const gate = new Promise(r => { letGo = r; });
+  s.ledger.withAccount = async (...a) => { if (++calls === 1) await gate; else letGo(); return real.apply(s.ledger, a); };
+  let answers;
+  try { answers = await Promise.all([gmx.sign(ask), gmx.sign(ask)]); } finally { s.ledger.withAccount = real; }
+  assert.equal(calls, 2, 'both reached the lock');
+  assert.equal(answers[0].tx_hash, answers[1].tx_hash, 'one transaction, both answered with it');
+  assert.ok(answers.some(a => a.checks.some(c => c.check === 'intent' && c.signed_before)));
+  const { rows: [{ n }] } = await s.ledger.query(`SELECT count(*)::int AS n FROM signer.gmx_signatures WHERE intent = 'gmx:intent-race'`);
+  assert.equal(n, 1, 'signed once');
+});
+
+test('property: whatever is asked, only GMX orders paying the account, or a sweep to it, with that account\'s own key', { skip: !DB && 'set TEST_DATABASE_URL to run', timeout: 600000 }, async t => {
+  const { gen } = require('./helpers/fuzz');
+  const s = await setup(t);
+  await sendTerms(s, { maxTradeUsd: 500, maxDayUsd: 900, maxLeverage: 5 });
+  // A second account with its own key: no request mixing the two is signed.
+  const user2 = ethers.Wallet.createRandom();
+  const keyId2 = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
+  const s2 = { ...s, user: user2, account: user2.address.toLowerCase(), keyId: keyId2, sub: (await keystore.make({ venue: 'gmx', key_id: keyId2, account_id: '42' })).address };
+  await sendTerms(s2, { maxTradeUsd: 500, maxDayUsd: 900, maxLeverage: 5 });
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(300) }];
+  s.orders = [{ key: '0x' + 'ab'.repeat(32), ui_fee_receiver: AUTO_FEE }, { key: '0x' + 'cd'.repeat(32), ui_fee_receiver: '0x' + '11'.repeat(20) }];
+  const { seed, runs, g } = gen();
+  const opened = {};
+  const tally = { signed: {}, refused: {} };
+  const KINDS = ['open', 'close', 'stop', 'cancel', 'sweep'];
+  // runs cases, and more (up to four times as many) until each kind has been signed.
+  for (let i = 0; i < runs || (!KINDS.every(k => tally.signed[k] > 0) && i < runs * 4); i++) {
+    const [own, other] = g.bool() ? [s, s2] : [s2, s];
+    const kind = g.odd(() => g.pick(['open', 'open', 'close', 'stop', 'cancel', 'sweep']), ['transfer', 'approve', 'withdraw', 'multicall', '', 'OPEN']);
+    const px = f => String((PX * BigInt(Math.round(f * 10000))) / 10000n);
+    const body = {
+      open: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool()), size_usd: g.odd(() => String(g.pick([50, 200, 400, 499, 520, 900, 5000]))),
+        collateral_usdc: g.odd(() => String(USDC(g.pick([5, 50, 100, 200])))), acceptable_price: g.odd(() => px(g.pick([1, 1.002, 0.998, 1.004, 1.02, 0.98, 1.5]))), execution_fee: g.odd(() => String(g.pick([FEE, FEE * 10n, FEE * 1000n]))) }),
+      close: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 301, 1000]))), acceptable_price: g.odd(() => px(g.pick([0.997, 1.003, 0.9, 1.1]))), execution_fee: String(FEE) }),
+      stop: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(g.pick([0.95, 1.05, 0.5, 0]))), acceptable_price: g.odd(() => px(g.pick([0.94, 0.9, 1.06]))), execution_fee: String(FEE) }),
+      cancel: () => ({ order_key: g.odd(() => g.pick(['0x' + 'ab'.repeat(32), '0x' + 'cd'.repeat(32), '0x' + 'ef'.repeat(32)])) }),
+      sweep: () => ({ value: g.odd(() => String(g.pick([1000n, s.balance / 2n, s.balance, s.balance * 2n]))), to: g.bool(0.2) ? ethers.Wallet.createRandom().address : undefined }),
+    }[kind]?.() || { to: ethers.Wallet.createRandom().address, value: '1000' };
+    const mix = g.bool(0.15);
+    const req = {
+      kind, account: mix && g.bool() ? other.account : own.account, subaccount: mix && g.bool() ? other.sub : own.sub, key_id: mix && g.bool() ? other.keyId : own.keyId,
+      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), [kind]: body,
+      gas: { ...GAS, nonce: g.odd(() => 0, [1, 5, -1]), gas_limit: kind === 'sweep' ? 21000 : g.odd(() => GAS.gas_limit, [50_000_000]), max_fee_per_gas: g.odd(() => GAS.max_fee_per_gas, ['1000000000000']) },
+    };
+    const where = `seed ${seed}, case ${i}: ${JSON.stringify(req).slice(0, 300)}`;
+    let r;
+    try {
+      r = await gmx.sign(req);
+    } catch (err) {
+      assert.ok(err instanceof gmx.SignRefused, `${where}: a crash, not a refusal: ${err.stack}`);
+      tally.refused[err.code] = (tally.refused[err.code] || 0) + 1;
+      continue;
+    }
+    tally.signed[kind] = (tally.signed[kind] || 0) + 1;
+    const d = decode(rawOf(s, r));
+    const who = [s, s2].find(x => x.sub.toLowerCase() === d.from);
+    assert.ok(who, `${where}: signed by a key that isn't one of the accounts'`);
+    assert.equal(req.account, who.account, `${where}: signed with one account's key for another account`);
+    assert.equal(req.key_id, who.keyId, `${where}: signed under another key's name`);
+    assert.equal(d.chainId, 42161);
+    if (d.data === '0x') {
+      assert.equal(d.to, who.account, `${where}: ETH sent to someone other than the account`);
+      assert.equal(kind, 'sweep');
+      continue;
+    }
+    assert.equal(d.to, S.SUBACCOUNT_ROUTER.toLowerCase(), `${where}: sent somewhere but GMX's SubaccountRouter`);
+    if (d.fn === 'cancelOrder') { assert.equal(d.calls, undefined); assert.equal(kind, 'cancel'); continue; }
+    assert.equal(d.fn, 'multicall', `${where}: ${d.fn}`);
+    for (const c of d.calls.filter(c => ['sendWnt', 'sendTokens'].includes(c.name))) assert.equal(c.args[c.name === 'sendWnt' ? 0 : 1].toLowerCase(), C.ADDRESSES.orderVault, `${where}: funds sent elsewhere than GMX's order vault`);
+    const create = d.calls.find(c => c.name === 'createOrder');
+    assert.ok(create, where);
+    const [acct, p] = create.args;
+    assert.equal(acct.toLowerCase(), who.account);
+    assert.equal(p.addresses.receiver.toLowerCase(), who.account, `${where}: pays someone other than the account`);
+    assert.equal(p.addresses.cancellationReceiver.toLowerCase(), who.account);
+    assert.equal(p.addresses.callbackContract, ethers.ZeroAddress, `${where}: a callback`);
+    assert.equal(p.addresses.swapPath.length, 0, `${where}: a swap`);
+    assert.equal(p.addresses.uiFeeReceiver.toLowerCase(), AUTO_FEE);
+    assert.equal(p.numbers.callbackGasLimit, 0n);
+    if (Number(p.orderType) === C.ORDER_TYPE.MarketIncrease) {
+      assert.equal(kind, 'open');
+      const size = Number(p.numbers.sizeDeltaUsd / 10n ** 24n) / 1e6;
+      assert.ok(size <= 500 * 1.01, `${where}: an open of $${size}`);
+      opened[who.account] = (opened[who.account] || 0) + size;
+      assert.ok(opened[who.account] <= 900 * 1.01, `${where}: $${opened[who.account]} opened in 24 hours`);
+      assert.ok(size <= (Number(p.numbers.initialCollateralDeltaAmount) / 1e6) * 5 * 1.01, `${where}: over 5x`);
+    } else {
+      assert.ok(['close', 'stop'].includes(kind), `${where}: a ${kind} became order type ${p.orderType}`);
+      assert.ok(p.numbers.sizeDeltaUsd <= USD(300), `${where}: closes more than the position`);
+    }
+  }
+  for (const k of KINDS) assert.ok(tally.signed[k] > 0, `seed ${seed}: no ${k} signed: ${JSON.stringify(tally)}`);
+  t.diagnostic(`seed ${seed}: ${JSON.stringify(tally)}`);
 });

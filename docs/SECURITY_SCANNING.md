@@ -34,6 +34,7 @@ tag can't change what runs. Dependabot (`.github/dependabot.yml`) proposes updat
 | `rektbull-no-card-processor` | Crypto payments only |
 | `rektbull-no-eval` | No code built from strings in the app, the pages, the extension or the Snap |
 | `rektbull-request-into-sql` | A request's value never reaches a query's SQL text |
+| `rektbull-sql-text-through-guard` | A variable reaches a query's SQL text only through `ident` (a table or column name) or `fixed` (a piece of SQL the code picked), each from the caller's own fixed list (`src/lib/sqlText.js`); a value is always a parameter |
 | `rektbull-request-into-command-or-path` | A request's value never reaches a shell command or a file path, except through a fixed table |
 | `rektbull-request-into-redirect` | A request's value never decides where a redirect goes (a sponsored link's click is named in the rule: the request gives only its id, and the address is the one an admin stored, re-checked for phishing) |
 

@@ -374,7 +374,7 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   const opens0 = opensSent();
   // Only an open is held: a cancel, a close or a margin setting goes in one step.
   await assert.rejects(req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' }, { hold: true }), refused('bad_request'));
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'held-close' }, { hold: true }), refused('bad_request'));
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'held-close' }, { hold: true }), refused('bad_request'));
   // Dropped: never sent, and it stops counting against the 24 hours, so the next one fits.
   const dropMe = open();
   const h1 = await req('order', dropMe, { hold: true });
@@ -441,7 +441,7 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   await assert.rejects(signer.sendHeld({ held: 'nope' }), refused('bad_request'));
   await assert.rejects(req('order', open()), refused('over_day_limit'));
   // Every order names its client order id, exits too.
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true' }), refused('bad_request'));
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE' }), refused('bad_request'));
 
   // Cancels only of orders it placed; closes reduce-only, within the band, or a stop-loss or take-profit.
   await assert.rejects(req('cancel', { symbol: 'BTCUSDT', orderId: '999' }), refused('no_order'));
@@ -455,17 +455,17 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // this service's to cancel by that id (#247 review).
   const recordAfter = s.ledger.query;
   s.ledger.query = function (sql, ...rest) { if (/UPDATE signer\.aster_orders SET order_id/.test(sql)) throw new Error('the ledger went away'); return recordAfter.call(this, sql, ...rest); };
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit1' }), /the ledger went away/);
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit1' }), /the ledger went away/);
   s.ledger.query = recordAfter;
   assert.equal(s.sent.filter(x => x.p.newClientOrderId === W('slexit1')).length, 1, 'Aster took it');
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit1' });
-  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' });
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit2' });
   // The user's own stop holds a client id, made a moment ago with the very size and price an automatic exit would use.
   // An order the trade service names after it goes to Aster under the signing service's own id, so it never meets the
   // user's: Aster takes it as a separate order, and a cancel by that name cancels only it (#247 review).
   s.orders['users-stop'] = { orderId: 777, clientOrderId: 'users-stop', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', origType: 'STOP_MARKET', origQty: '0.002', price: '0', stopPrice: '61750', time: Date.now(), status: 'NEW' };
   s.loseNext = true; // and its answer is lost: the cancel finds the order by the signing service's own id
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'users-stop' }), /gateway timeout/);
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'users-stop' }), /gateway timeout/);
   assert.ok(s.orders[W('users-stop')], 'Aster holds ours apart from the user\'s');
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'users-stop' });
   assert.equal(s.orders['users-stop'].status, 'NEW', 'the user\'s stop stays');
@@ -473,7 +473,7 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // No request names a client id the trade service chose.
   assert.ok(s.sent.filter(x => x.p.newClientOrderId || x.p.origClientOrderId).every(x => /^rb[0-9a-f]{32}$/.test(x.p.newClientOrderId || x.p.origClientOrderId)), 'Aster sees only the signing service\'s ids');
   // A client id is used once per market.
-  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit2' }), refused('already_signed'));
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit2' }), refused('already_signed'));
   // Cancels go by Aster's own id for the order, so Aster acts on that one alone.
   const cancelled = s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === W('slexit1'));
   assert.equal(cancelled.length, 1);
@@ -548,7 +548,7 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   env.providerDailyLimits = { ...limits, 'aster-trade': Math.max(1, usage._counts.get(`aster-trade|${day}`) || 0) };
   await assert.rejects(req('positions', { symbol: 'BTCUSDT' }), err => err.isProviderLimit === true, 'a read for nothing protective stops short of the limit');
   await req('positions', { symbol: 'BTCUSDT' }, { protective: true }); // the trade service's read for a close
-  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit3' });
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit3' });
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit3' });
   await assert.rejects(req('order', open()), err => err.isProviderLimit === true, 'an open isn\'t protective');
   env.providerDailyLimits = limits;
@@ -556,7 +556,7 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   // An approval on Aster that outlasts the user's terms blocks opens, never a close or a cancel (#247 review).
   approve({ expired: until + 2 * DAY });
   await assert.rejects(req('order', open()), refused('agent_not_approved'));
-  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', newClientOrderId: 'slexit4' });
+  await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit4' });
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit4' });
 
   // Terms that end while an open is checked: it's refused at the last moment, and nothing reaches Aster (#247 review).
@@ -589,4 +589,106 @@ test('Aster\'s request budget is split between the services that share RektBull\
   // One trade instance and up to two signing service instances (cloudbuild.yaml), under Aster's 2,400 a minute per IP.
   assert.ok(trade + 2 * signer < 2400, `${trade} + 2 × ${signer}`);
   assert.equal(web, 1800, 'the web service has its own address');
+});
+
+test('property: whatever is asked, Aster sees only the account\'s own trading, within its terms, with its own key', { skip, timeout: 600000 }, async t => {
+  const { gen } = require('./helpers/fuzz');
+  const s = await setup(t);
+  const signer = require('../src/signer/aster');
+  const keystore = require('../src/signer/keystore');
+  const LIMITS = { max_trade_usd: 200, max_day_usd: 500, max_leverage: 5, markets: null };
+  const until = Date.now() + 10 * DAY;
+  // Two accounts, each with its own key, terms and approval, isolated at 3x on BTC.
+  const accts = [];
+  for (const hex of ['e1', 'e2']) {
+    const a = await account(s.db);
+    const made = await keystore.make({ key_id: `aster-agent-${hex.repeat(16)}`, account_id: String(a.id), venue: 'aster' });
+    const agent = made.address.toLowerCase();
+    const terms = await asterKeys.signedTerms(a.user, { agent, limits: LIMITS, validUntil: until });
+    await signer.receiveTerms(terms);
+    s.approved[a.wallet] = new Map([[agent, { agentAddress: agent, agentName: 'rektbull-auto', ipWhitelist: IPS, expired: until, canSpotTrade: false, canPerpTrade: true, canWithdraw: false }]]);
+    const x = { wallet: a.wallet, agent, key: made.key_id, issued: terms.terms.issuedAt, placed: new Set() };
+    const req = (action, params) => signer.send({ action, params, account: x.wallet, agent, key_id: x.key, terms_issued_at: x.issued, purpose: 'test' });
+    await req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' });
+    await req('leverage', { symbol: 'BTCUSDT', leverage: '3' });
+    accts.push(x);
+  }
+  const { seed, runs, g } = gen();
+  const envMod = require('../src/config/env');
+  const band = envMod.asterAutoPriceBandBps / 10000;
+  const weight = envMod.asterWeightPerMinute;
+  envMod.asterWeightPerMinute = 1e9; // thousands of requests a minute here: Aster's request budget isn't what's tested
+  t.after(() => { envMod.asterWeightPerMinute = weight; });
+  const opened = {};
+  const tally = { sent: {}, refused: {} };
+  const KINDS = ['open', 'close', 'stop', 'cancel', 'leverage'];
+  for (let i = 0; i < runs || (!KINDS.every(k => tally.sent[k] > 0) && i < runs * 4); i++) {
+    const [own, other] = g.bool() ? accts : [accts[1], accts[0]];
+    const kind = g.pick(['open', 'open', 'close', 'stop', 'cancel', 'cancel', 'leverage', 'marginType', 'read', 'other']);
+    const px = f => String(Math.round(s.mark * f * 10) / 10);
+    const cid = () => g.odd(() => `c${g.int(1, 1e9).toString(16)}`, [undefined, '', 'x'.repeat(80)]);
+    let action = ['open', 'close', 'stop'].includes(kind) ? 'order' : kind;
+    let params;
+    if (kind === 'open') params = { symbol: g.odd(() => g.pick(['BTCUSDT', 'BTCUSDT', 'THINUSDT', 'ETHUSDT'])), side: g.odd(() => g.pick(['BUY', 'SELL'])), type: g.odd(() => g.pick(['LIMIT', 'LIMIT', 'MARKET', 'STOP'])), quantity: g.odd(() => g.pick(['0.001', '0.002', '0.003', '0.01'])), price: g.odd(() => px(g.pick([1, 1.002, 0.998, 1.004, 0.996, 1.02]))), timeInForce: g.odd(() => g.pick(['IOC', 'IOC', 'GTC', 'GTX'])), newClientOrderId: cid() };
+    if (kind === 'close') params = { symbol: 'BTCUSDT', side: g.pick(['BUY', 'SELL']), type: g.odd(() => g.pick(['LIMIT', 'MARKET'])), quantity: g.odd(() => g.pick(['0.001', '0.002', '1'])), price: px(g.pick([1, 0.997, 1.003, 0.9])), timeInForce: g.odd(() => 'IOC'), reduceOnly: g.odd(() => 'true', ['false', 'TRUE', true]), newClientOrderId: cid(), ...(g.bool(0.15) ? { closePosition: 'true' } : {}) };
+    if (kind === 'stop') params = { symbol: 'BTCUSDT', side: g.pick(['BUY', 'SELL']), type: g.odd(() => g.pick(['STOP_MARKET', 'TAKE_PROFIT_MARKET'])), stopPrice: px(g.pick([0.95, 1.05, 0.9, 1.1])), quantity: '0.002', reduceOnly: g.odd(() => 'true', ['false']), workingType: g.odd(() => 'MARK_PRICE', ['CONTRACT_PRICE']), newClientOrderId: cid(), ...(g.bool(0.15) ? { closePosition: 'true' } : {}) };
+    if (kind === 'cancel') {
+      const mine = [...own.placed]; const theirs = [...other.placed];
+      const name = g.pick([...(mine.length ? [g.pick(mine)] : []), ...(theirs.length ? [g.pick(theirs)] : []), 'users-own-stop', `c${g.int(1, 1e6)}`]);
+      params = g.bool(0.7) ? { symbol: 'BTCUSDT', origClientOrderId: name } : { symbol: 'BTCUSDT', orderId: String(g.int(1, 400)) };
+    }
+    if (kind === 'leverage') params = { symbol: g.odd(() => 'BTCUSDT'), leverage: g.odd(() => String(g.int(1, 20))) };
+    if (kind === 'marginType') params = { symbol: 'BTCUSDT', marginType: g.pick(['ISOLATED', 'CROSSED']) };
+    if (kind === 'read') { action = g.pick(['positions', 'openOrders', 'balance', 'queryOrder']); params = action === 'balance' ? {} : { symbol: 'BTCUSDT' }; }
+    if (kind === 'other') { action = g.pick(['withdraw', 'approveAgent', 'delAgent', 'approveBuilder', 'transfer', 'spotOrder', 'order ']); params = { asset: 'USDT', amount: '100', agentAddress: ethers.Wallet.createRandom().address }; }
+    if (params && g.bool(0.05)) params.user = other.wallet; // a field the service sets itself
+    const mix = g.bool(0.15);
+    const body = { action, params, account: mix && g.bool() ? other.wallet : own.wallet, agent: mix && g.bool() ? other.agent : own.agent, key_id: mix && g.bool() ? other.key : own.key, terms_issued_at: g.odd(() => own.issued, [own.issued - 1, 0]), purpose: 'fuzz' };
+    const where = `seed ${seed}, case ${i}: ${JSON.stringify(body).slice(0, 300)}`;
+    const from = s.sent.length;
+    try {
+      await signer.send(body);
+    } catch (err) {
+      assert.ok(err instanceof signer.SignRefused || err.refused || typeof err.code === 'string', `${where}: a crash, not a refusal: ${err.stack}`);
+      tally.refused[err.code] = (tally.refused[err.code] || 0) + 1;
+    }
+    for (const x of s.sent.slice(from)) {
+      if (x.method === 'GET' && x.path !== '/fapi/v3/agent') continue; // reads (and the service's own reads of the account)
+      if (x.path === '/fapi/v3/agent') continue;
+      const who = accts.find(a => a.wallet === String(x.p.user).toLowerCase());
+      assert.ok(who, `${where}: sent for ${x.p.user}, not one of the accounts`);
+      assert.equal(String(x.p.signer).toLowerCase(), who.agent, `${where}: signed with another account's key`);
+      assert.equal(body.account, who.wallet, `${where}: one account's request sent for another`);
+      assert.equal(body.key_id, who.key);
+      assert.ok(['/fapi/v3/order', '/fapi/v3/leverage', '/fapi/v3/marginType'].includes(x.path), `${where}: sent ${x.method} ${x.path}`);
+      if (x.path === '/fapi/v3/marginType') { assert.equal(x.p.marginType, 'ISOLATED'); continue; }
+      if (x.path === '/fapi/v3/leverage') { assert.ok(Number(x.p.leverage) >= 1 && Number(x.p.leverage) <= 5, `${where}: ${x.p.leverage}x`); tally.sent.leverage = (tally.sent.leverage || 0) + 1; continue; }
+      if (x.method === 'DELETE') {
+        assert.ok(who.placed.has(x.p.origClientOrderId) || [...who.placed].some(c => String(s.orders[c]?.orderId) === String(x.p.orderId)), `${where}: cancelled an order this service didn't place for the account`);
+        tally.sent.cancel = (tally.sent.cancel || 0) + 1;
+        continue;
+      }
+      assert.equal(x.p.closePosition, undefined, `${where}: a closePosition order (it can close what the user holds)`);
+      assert.match(x.p.newClientOrderId, /^rb[0-9a-f]{32}$/);
+      who.placed.add(x.p.newClientOrderId);
+      if (x.p.type === 'LIMIT') {
+        assert.equal(x.p.timeInForce, 'IOC', `${where}: not immediate-or-cancel`);
+        const p = Number(x.p.price);
+        assert.ok(x.p.side === 'BUY' ? p <= s.mark * (1 + band) * 1.001 : p >= s.mark * (1 - band) * 0.999, `${where}: ${p} outside the band of ${s.mark}`);
+        if (x.p.reduceOnly === 'true') { tally.sent.close = (tally.sent.close || 0) + 1; continue; }
+        const usd = Number(x.p.quantity) * p;
+        assert.ok(usd <= LIMITS.max_trade_usd, `${where}: an open of $${usd}`);
+        opened[who.wallet] = (opened[who.wallet] || 0) + usd;
+        assert.ok(opened[who.wallet] <= LIMITS.max_day_usd * 1.02, `${where}: $${opened[who.wallet]} in 24 hours`);
+        tally.sent.open = (tally.sent.open || 0) + 1;
+      } else {
+        assert.ok(['STOP_MARKET', 'TAKE_PROFIT_MARKET'].includes(x.p.type), `${where}: a ${x.p.type} order`);
+        assert.equal(x.p.reduceOnly, 'true', `${where}: a trigger that can open`);
+        assert.equal(x.p.workingType, 'MARK_PRICE');
+        tally.sent.stop = (tally.sent.stop || 0) + 1;
+      }
+    }
+  }
+  for (const k of KINDS) assert.ok(tally.sent[k] > 0, `seed ${seed}: no ${k} sent: ${JSON.stringify(tally)}`);
+  t.diagnostic(`seed ${seed}: ${JSON.stringify(tally)}`);
 });

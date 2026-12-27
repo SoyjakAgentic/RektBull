@@ -54,6 +54,7 @@
  * at the top level are Solana's, as before.
  */
 const db = require('../config/db');
+const { fixed } = require('../lib/sqlText'); // a piece of SQL the code picks, only from a fixed list
 const env = require('../config/env');
 const logger = require('../config/logger');
 const { cached } = require('../lib/cache');
@@ -102,6 +103,9 @@ const dayOf = ms => new Date(ms).toISOString().slice(0, 10);
 /** Moves a key to the end of a Map (the most recently used), so the oldest is first to go. */
 const touch = (map, k, v) => { map.delete(k); map.set(k, v); };
 const SUM_FIELDS = ['realised', 'cost', 'proceeds', 'coins', 'wins', 'losses', 'snipes', 'won', 'lost', 'hold_s', 'timed', 'copy_realised', 'copy_cost', 'copy_coins', 'marked'];
+// A wallet's new hour or day added to what's recorded: each sum added, the best kept.
+const ADD_SUMS = [...SUM_FIELDS, 'best'].map(n => (n === 'best' ? 'best = GREATEST(T.best, EXCLUDED.best)' : `${n} = T.${n} + EXCLUDED.${n}`)).join(', ');
+const SORT_ORDER = { profit: 'sum(realised) DESC', copy: 'sum(copy_realised) DESC, sum(realised) DESC' };
 
 /** One chain's ranker: its own positions, hour sums and counts, in the memory of the process that streams it. */
 function createRanker(chain) {
@@ -341,12 +345,11 @@ async function flush(now = Date.now()) {
   const types = ['bigint', 'bigint', 'bigint', 'int', 'int', 'int', 'int', 'bigint', 'bigint', 'bigint', 'int', 'bigint', 'bigint', 'int', 'int', 'bigint'];
   const names = [...SUM_FIELDS, 'best'];
   const unnest = (from) => names.map((n, i) => `$${from + i}::${types[i]}[]`).join(', ');
-  const adds = names.map(n => (n === 'best' ? `best = GREATEST(T.best, EXCLUDED.best)` : `${n} = T.${n} + EXCLUDED.${n}`)).join(', ');
   // The hours (the 24-hour board).
   await db.query(
     `INSERT INTO wallet_pnl_hourly AS T (chain, wallet, hour, ${names.join(', ')})
      SELECT $1, w, h::timestamptz, ${names.join(', ')} FROM unnest($2::text[], $3::text[], ${unnest(4)}) AS x(w, h, ${names.join(', ')})
-     ON CONFLICT (chain, wallet, hour) DO UPDATE SET ${adds}`,
+     ON CONFLICT (chain, wallet, hour) DO UPDATE SET ${ADD_SUMS}`,
     [chain, rows.map(r => r.wallet), rows.map(r => r.hour), ...cols(rows)]);
   // The days: the hours added up, with the day's trade count (the bot rule).
   const byDay = new Map();
@@ -362,7 +365,7 @@ async function flush(now = Date.now()) {
   await db.query(
     `INSERT INTO wallet_pnl_daily AS T (chain, wallet, day, ${names.join(', ')}, trades, bot)
      SELECT $1, w, d::date, ${names.join(', ')}, t, t > $${4 + n} FROM unnest($2::text[], $3::text[], ${unnest(4)}, $${5 + n}::int[]) AS x(w, d, ${names.join(', ')}, t)
-     ON CONFLICT (chain, wallet, day) DO UPDATE SET ${adds},
+     ON CONFLICT (chain, wallet, day) DO UPDATE SET ${ADD_SUMS},
        trades = GREATEST(T.trades, EXCLUDED.trades), bot = T.bot OR EXCLUDED.bot, updated_at = now()`,
     [chain, days.map(r => r.wallet), days.map(r => r.day), ...cols(days), RULES.bot_trades_per_day, days.map(r => (r.day === tradesDay ? trades.get(r.wallet) || 0 : 0))]);
   return days.length;
@@ -396,7 +399,7 @@ const pct = (a, b) => (Number(b) > 0 ? Math.round(Number(a) / Number(b) * 1000) 
 function board(chain, w, sort) {
   return cached(`wallets:top:${chain}:${w}:${sort}`, 300, async () => {
     const hourly = w === '24h';
-    const order = sort === 'profit' ? 'sum(realised) DESC' : 'sum(copy_realised) DESC, sum(realised) DESC';
+    const order = fixed(SORT_ORDER[sort === 'profit' ? 'profit' : 'copy'], SORT_ORDER);
     const { rows } = await db.query(
       `SELECT wallet, sum(realised)::bigint AS realised, sum(cost)::bigint AS cost, sum(coins)::int AS coins, sum(wins)::int AS wins, sum(losses)::int AS losses,
               sum(snipes)::int AS snipes, max(best)::bigint AS best, sum(won)::bigint AS won, sum(lost)::bigint AS lost,

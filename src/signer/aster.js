@@ -192,6 +192,21 @@ function checkBand(m, price, buy, checks) {
   if (!(price > 0) || !ok) no(`The order's price (${price}) is over ${band() * 100}% from ${m.symbol}'s mark (${m.mark}).`, 'outside_band', 422, checks);
 }
 
+/**
+ * A stop-loss or take-profit against the mark: one that closes a long is a sale, and its stop is under the mark (a
+ * stop-loss) or over it (a take-profit); one that closes a short is a buy, the other way round. So it waits for the
+ * price to move and never fires at once (second audit, SG2-1).
+ */
+function checkTrigger(m, params, checks) {
+  const stop = Number(params.stopPrice);
+  const closesLong = params.side === 'SELL';
+  const below = (params.type === 'STOP_MARKET') === closesLong;
+  const ok = stop > 0 && (below ? stop < m.mark : stop > m.mark);
+  checks.push({ check: 'trigger', ok, source: `${aster.SOURCE} (premiumIndex)`, mark: m.mark, stop_price: stop });
+  const kind = params.type === 'STOP_MARKET' ? 'stop-loss' : 'take-profit';
+  if (!ok) no(`This ${kind} (trigger ${stop}) would fire at once or on the wrong side of ${m.symbol}'s mark (${m.mark}): automatic triggers wait for the price to move.`, 'trigger_fires_now', 422, checks);
+}
+
 /** The account's margin settings for symbol, as Aster shows them, and its position: { isolated, leverage, amt } or null. */
 async function settingsOf(row, account, agent, symbol) {
   const list = await read(row, account, agent, 'positions', { symbol }, 'margin');
@@ -224,7 +239,7 @@ function isProtect(req) {
   const p = req?.params && typeof req.params === 'object' ? req.params : {};
   const action = String(req?.action || '');
   if (action === 'cancel') return true;
-  if (action === 'order') return String(p.reduceOnly) === 'true' || String(p.closePosition) === 'true';
+  if (action === 'order') return String(p.reduceOnly) === 'true'; // closePosition is never signed (SG2-2)
   return READS.has(action) && req?.protective === true;
 }
 
@@ -246,7 +261,11 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
   const params = req.params && typeof req.params === 'object' && !Array.isArray(req.params) ? { ...req.params } : no('params must be the request\'s parameters.', 'bad_request', 400);
   for (const k of ['user', 'signer', 'nonce', 'asterChain', 'signature']) if (k in params) no(`params can't carry ${k}: this service sets it.`, 'bad_request', 400);
   for (const k of Object.keys(params)) if (!relay.ACTIONS[action].keys.includes(k)) no(`${action} can't carry ${k}.`, 'bad_request', 400);
-  for (const [k, val] of Object.entries(params)) params[k] = String(val);
+  for (const [k, val] of Object.entries(params)) {
+    // A plain value of the characters Aster takes as they are, refused here as a bad request, never failing later.
+    if (!['string', 'number', 'boolean'].includes(typeof val) || !/^[A-Za-z0-9._,/-]{0,100}$/.test(String(val))) no(`${k} must be a plain value.`, 'bad_request', 400);
+    params[k] = String(val);
+  }
   // The trade service's client id, kept for this service's records and its answer; Aster is sent the wire id.
   const told = action === 'order' ? params.newClientOrderId : params.origClientOrderId;
   const wire = told ? wireId(account, told) : null;
@@ -304,7 +323,10 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
     // from Aster and must be the one signed here (a client id alone is never proof: the user's own order may carry it).
     params.orderId = o.order_id || await placedHere(row, account, agent, o, checks);
   } else {
-    const closes = params.reduceOnly === 'true' || params.closePosition === 'true';
+    // Only reduce-only makes a close: Aster's closePosition is never signed (it's a flag of stop orders alone, and a close
+    // the signing service can't size; the trade service never sends it). Second audit, SG2-2.
+    if ('closePosition' in params) no('Automatic orders never carry closePosition: a close is reduce-only, with its quantity.', 'bad_request', 400, checks);
+    const closes = params.reduceOnly === 'true';
     const buy = params.side === 'BUY';
     if (!['BUY', 'SELL'].includes(params.side)) no('side is BUY or SELL.', 'bad_request', 400, checks);
     if (params.type === 'MARKET') no('Automatic trading sends limit orders only.', 'market_order', 422, checks);
@@ -343,10 +365,17 @@ async function sendNow(req, { now = Date.now() } = {}, protect = false) {
       }
       open = { clientId: params.newClientOrderId, notional };
     } else {
-      // A close: reduce-only. A limit close within the band (it never gives the position away); a stop-loss or
-      // take-profit fills at market once triggered, which Aster does, and can only close what's held.
-      if (params.type === 'LIMIT') checkBand(await marketNow(symbol, checks), Number(params.price), buy, checks);
-      else if (!['STOP_MARKET', 'TAKE_PROFIT_MARKET'].includes(params.type)) no('A close is a limit order, a stop-loss or a take-profit.', 'bad_request', 400, checks);
+      // A close: reduce-only (second audit, SG2-1). A limit close is immediate-or-cancel within the band: it never rests
+      // on the book or gives the position away. A stop-loss or take-profit fills at market once triggered (which Aster
+      // does): triggered by the mark price (Aster's mark follows the index, so a few trades in a thin market can't fire
+      // it), on the side of the mark its kind is for, so it never fires at once.
+      if (params.type === 'LIMIT') {
+        if (params.timeInForce !== 'IOC') no('An automatic limit close is immediate-or-cancel: it never rests on the book.', 'not_ioc', 422, checks);
+        checkBand(await marketNow(symbol, checks), Number(params.price), buy, checks);
+      } else if (['STOP_MARKET', 'TAKE_PROFIT_MARKET'].includes(params.type)) {
+        if (params.workingType !== 'MARK_PRICE') no('An automatic stop-loss or take-profit is triggered by the mark price (workingType MARK_PRICE).', 'bad_trigger', 422, checks);
+        checkTrigger(await marketNow(symbol, checks), params, checks);
+      } else no('A close is a limit order, a stop-loss or a take-profit.', 'bad_request', 400, checks);
     }
     listed = new Set((await markets.list()).markets.map(x => x.symbol));
   }

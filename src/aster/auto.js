@@ -22,11 +22,12 @@
  *     ever signed, and the fee is RektBull's builder only, at its own rate on orders the user queued, and on trades
  *     RektBull decides (copy trading) ASTER_AUTO_FEE_RATE to open and ASTER_AUTO_PROFIT_CLOSE_FEE_RATE to close at a
  *     profit, nothing at a loss.
- * Every signature is written to key_signatures by the signing service first, to match KMS's audit log. One trade
- * service sends at a time.
+ * Every signature is written first by the signing service to its own records (signer.aster_signatures), which the daily
+ * check matches against KMS's audit log. One trade service sends at a time.
  */
 const crypto = require('crypto');
 const db = require('../config/db');
+const { fixed } = require('../lib/sqlText'); // a piece of SQL the code picks, only from a fixed list
 const env = require('../config/env');
 const logger = require('../config/logger');
 const usage = require('../providers/usage');
@@ -51,6 +52,7 @@ const COPY_CLOSE_WAIT_MS = 30 * 60 * 1000; // a copy's close keeps trying this l
 const COPY_CLOSE_TRIES = 5; // closes sent for one copy, before the rest is left to the user
 // An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
+const SENT = `('sending', 'done', 'unknown')`; // what's counted once an open is on its way
 // An IOC order's final states, in which executedQty and avgPrice are what filled (newOrderRespType=RESULT).
 const SETTLED = new Set(['FILLED', 'PARTIALLY_FILLED', 'EXPIRED', 'CANCELED', 'REJECTED']);
 
@@ -341,7 +343,7 @@ async function revoke(account, body = {}) {
 async function usedToday(accountId, { client = db, except = null, statuses = COUNTED } = {}) {
   const { rows } = await client.query(
     `SELECT COALESCE(SUM(COALESCE(filled_usd, size_usd)), 0) AS used FROM aster_auto_intents
-     WHERE account_id = $1 AND side <> 'close' AND status IN ${statuses} AND created_at > now() - interval '24 hours'
+     WHERE account_id = $1 AND side <> 'close' AND status IN ${fixed(statuses, [COUNTED, SENT])} AND created_at > now() - interval '24 hours'
        AND ($2::uuid IS NULL OR id <> $2)`,
     [accountId, except],
   );
@@ -715,7 +717,7 @@ async function reconcile() {
   }
 }
 
-const followActive = async (id, c = db, held = '') => (await c.query(`SELECT 1 FROM hl_copy_follows WHERE id = $1 AND status = 'active' ${held}`, [id])).rows.length > 0;
+const followActive = async (id, c = db, held = '') => (await c.query(`SELECT 1 FROM hl_copy_follows WHERE id = $1 AND status = 'active' ${fixed(held, ['', 'FOR SHARE'])}`, [id])).rows.length > 0;
 
 /**
  * Why the grant (or the copy's follow), read again now, no longer lets this opening go ahead, or null. With `c`, a
@@ -725,7 +727,7 @@ async function grantRefusal(g, m, intent, c = null) {
   const q = c || db; const held = c ? 'FOR SHARE' : '';
   // The grant first, then the follow: the order a wallet change ends them in (auth/walletChange.js), so the two never
   // wait for each other (#216 review).
-  const { rows: [now] } = await q.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1 ${held}`, [g.id]);
+  const { rows: [now] } = await q.query(`SELECT status, valid_until, opt_ins FROM aster_auto_grants WHERE id = $1 ${fixed(held, ['', 'FOR SHARE'])}`, [g.id]);
   if (intent.follow_id && !(await followActive(intent.follow_id, q, held))) return 'Not opened: you stopped copying this trader. Nothing was sent.';
   if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) return 'The automatic-trading grant ended before this was sent. Nothing was sent.';
   const still = marketRefusal(m, now.opt_ins || []);
@@ -815,7 +817,7 @@ async function execute(row) {
       // A pause made after this was queued holds for it too (closes are never paused).
       if (await services.isPaused('aster') || (intent.follow_id && await services.isPaused('perps_copy'))) return fail(intent, 'Not opened: RektBull paused this for now. Nothing was sent.');
       // The 24-hour limit again, against what was sent or may have filled since it was queued (one sender at a time).
-      const used = await usedToday(intent.account_id, { except: intent.id, statuses: `('sending', 'done', 'unknown')` });
+      const used = await usedToday(intent.account_id, { except: intent.id, statuses: SENT });
       if (used + Number(intent.size_usd) > Number(g.max_day_usd)) return fail(intent, `Not opened: it would make $${used + Number(intent.size_usd)} in 24 hours, over your $${Number(g.max_day_usd)} a day. Nothing was sent.`);
       // Where the user was last seen: RektBull's servers send this, so the venue can't check it. Closing always works.
       const where = require('../compliance/regions').placeBlocked(g.country, ['aster', 'aster_auto']);

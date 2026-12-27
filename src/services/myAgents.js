@@ -327,6 +327,8 @@ async function raise(accountId, alerts, { whileOn } = {}) {
     }
     return n;
   }
+  // Stored, then queued: an alert whose queueing fails is kept (it shows in the app) and queued again by its agent's next
+  // pass (dispatch.requeueUnsent: Graduation Watch, the budgets' notices).
   const ids = await insertAlerts(db, accountId, alerts);
   if (ids.length) await require('../alerts/dispatch').enqueue(ids);
   return ids.length;

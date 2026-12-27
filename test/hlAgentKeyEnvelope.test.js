@@ -26,6 +26,7 @@ const env = require('../src/config/env');
 const agentKeys = require('../src/hyperliquid/agentKeys');
 const keystore = require('../src/signer/keystore');
 const audit = require('../src/hyperliquid/agentKeyAudit');
+test.after(() => audit.end()); // the check's own database pool
 const hlSigner = require('./helpers/hlSigner');
 
 const DAY = 86400000;
@@ -429,7 +430,7 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   t.after(() => audit.setTransportForTests(null));
   const dec = (at, name = WRAP_KEY, refused = false) => ({ day: iso(at), refused, entry: { protoPayload: { resourceName: name } } });
   const logged = async (at, n) => {
-    for (let i = 0; i < n; i++) await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, $2, 'hl:x:order', $3)`, [agent, `0x${i}`, at]);
+    for (let i = 0; i < n; i++) await s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, signed_at) VALUES ($1, $1, $2, 'order', '{}', $3)`, [agent, `0x${i}`, at]); // the signing service's own record
   };
   const alerts = async () => (await s.db.query(`SELECT title, detail::text AS body FROM monitor_alerts WHERE kind = 'kms_audit' ORDER BY created_at`)).rows;
 
@@ -437,11 +438,11 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   const at2 = new Date(day(2).getTime() + 3600000);
   await logged(at2, 2);
   // And one signature with a GMX subaccount key (signer/gmx.js), sealed under the same wrap key: its Decrypt is matched too.
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0xg', 'gmx:copy:open', $2)`, ['0x' + '6d'.repeat(20), at2]);
+  await s.db.query(`INSERT INTO signer.gmx_signatures (subaccount, account, tx_hash, kind, tx, signed_at) VALUES ($1, $1, '0xg', 'open', '{}', $2)`, ['0x' + '6d'.repeat(20), at2]);
   // And one with an account's Aster key (signer/aster.js), sealed under it too.
   const asterKey = '0x' + 'a5'.repeat(20);
   await s.db.query(`INSERT INTO aster_agent_keys (id, account_id, key_id, status, address, created_at) VALUES (gen_random_uuid(), $1, $2, 'ready', $3, $4)`, [a.id, `aster-agent-${'a5'.repeat(16)}`, asterKey, at2]);
-  await s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, '0xa', 'aster:copy:order', $2)`, [asterKey, at2]);
+  await s.db.query(`INSERT INTO signer.aster_signatures (agent, account, digest, action, request, signed_at) VALUES ($1, $1, '0xa', 'order', '', $2)`, [asterKey, at2]);
   decrypts = [dec(at2), dec(at2, `${WRAP_KEY}/cryptoKeyVersions/1`), dec(at2), dec(at2)];
   // The day before yesterday: one signature, three Decrypts, and one refused (not counted). Yesterday: one signature,
   // no Decrypt in the log.
@@ -458,7 +459,7 @@ test('the daily check counts the wrap key\'s Decrypts against the signatures log
   assert.deepEqual(byDay[iso(day(2))].unmatched, [], 'one Decrypt per signature, GMX\'s and Aster\'s counted with Hyperliquid\'s');
   const over = byDay[iso(day(1))].unmatched;
   assert.deepEqual(over.map(u => [u.key_version, u.kms, u.excess]).slice(0, 1), [[WRAP_KEY, 3, 2]]);
-  assert.match(over[0].why, /opened sealed agent keys more often than RektBull signed/);
+  assert.match(over[0].why, /opened sealed agent keys more often than the signing service signed/);
   assert.ok(over.some(u => /import/.test(u.why)), 'a key import on the wrap key\'s ring');
   const missing = byDay[iso(d1.from)].unmatched;
   assert.equal(missing.length, 1);
@@ -500,7 +501,7 @@ test('a day with no Decrypt shows the log is off only when a request that day ha
     return { entries: [] };
   });
   t.after(() => audit.setTransportForTests(null));
-  const logged = at => s.db.query(`INSERT INTO key_signatures (signer, digest, purpose, created_at) VALUES ($1, $2, 'hl:x:order', $3)`, [agent, `0x${at.getTime()}`, at]);
+  const logged = at => s.db.query(`INSERT INTO signer.hl_signatures (agent, account, digest, kind, action, signed_at) VALUES ($1, $1, $2, 'order', '{}', $3)`, [agent, `0x${at.getTime()}`, at]);
   // The day before yesterday: one request, refused by KMS (the wrap key disabled): the log is on, nothing was opened.
   await logged(new Date(d2.getTime() + 3600000));
   decrypts.push({ day: iso(d2), refused: true });
