@@ -16,6 +16,8 @@
  *     blocked), within the band;
  *   - a stop-loss: a StopLossDecrease of at most the position, triggering only on its losing side, filling at most 3% past
  *     its trigger, cancelled by GMX once the position closes (needs no terms either: it only protects);
+ *   - either only on the position the trade service sized it against: the same last increase (GMX's increasedAtTime), so
+ *     never on one the user closed and opened again, or added to, since (the #260 review);
  *   - a cancel of one of the account's open automatic orders;
  *   - a sweep: the key's own ETH back to the account that signed its terms, and nowhere else.
  * Each with a capped execution fee, gas price and gas limit, at the key's next nonce (read here); an open only while GMX's
@@ -49,6 +51,17 @@ const SIZE_SLACK = 1.01;
 const MAX_PRICE_AGE_MS = 2 * 60 * 1000;
 const STOP_SLIP = 300n; // a stop-loss fills at most 3% past its trigger, in basis points
 const OPEN_PUSH_MS = 10 * 60 * 1000; // an open is sent again only this long after it was signed
+// A request is signed only this long after the trade service claimed it (its requested_at, the database's own clock):
+// the trade service gives an unanswered claim back only well after that, so a request still working then can't sign.
+const LIMITS = { signWithinMs: 60 * 1000, sendWithinMs: 2 * 60 * 1000 };
+const SIGN_WITHIN_MS = LIMITS.signWithinMs;
+// And sent only this long after its claim: a commit held up past it (then landing, unseen by the trade service's lookup
+// meanwhile) is kept but never sent by this request, so it can't reach the chain after the claim was given back.
+/** Whether it's over ms since a claim, by the database's clock (the one the trade service's claim time is on). */
+async function lateFor(at, ms, c = null) {
+  const { rows: [t] } = await (c || ledger).query(`SELECT clock_timestamp() > $1::timestamptz + ($2 || ' milliseconds')::interval AS late`, [new Date(at).toISOString(), String(ms)]);
+  return t.late;
+}
 const logger = require('../config/logger');
 const usd30 = v => C.toNumber(v, 30);
 
@@ -165,9 +178,11 @@ async function sign(req, { now = Date.now() } = {}) {
   // transaction, sent again only as rebroadcast would, never a second one at the next nonce.
   const intent = kind === 'sweep' ? null : String(req.intent ?? '');
   if (kind !== 'sweep' && !INTENT.test(intent)) no('An order, stop-loss or cancel names the trade service\'s intent it\'s for (intent).', 'bad_request', 400);
+  const requestedAt = kind === 'sweep' ? null : Date.parse(req.requested_at);
+  if (kind !== 'sweep' && !Number.isFinite(requestedAt)) no('An order, stop-loss or cancel names when the trade service claimed it (requested_at).', 'bad_request', 400);
   if (intent) {
     const had = await signedFor(subaccount, intent);
-    if (had) return again(had, { account, kind, now });
+    if (had) return again(had, { account, kind, now, requestedAt });
   }
 
   // The terms bind the key to the account: signed by that account's own wallet, naming this key. Every kind needs them
@@ -239,6 +254,14 @@ async function sign(req, { now = Date.now() } = {}) {
         .find(p => p.market === m.market && p.is_long === isLong && p.collateral_token === C.ADDRESSES.usdc);
       if (!pos || pos.size_usd <= 0n) no(`The account holds no ${isLong ? 'long' : 'short'} in ${m.symbol} with USDC collateral to close.`, 'no_position', 409);
       if (sizeUsd > pos.size_usd) no('A close can\'t be bigger than the position.', 'over_position');
+      // Only the position the trade service sized it against (the #260 review): one closed and opened again since, or
+      // added to, has a later increase, so a close or stop-loss sized for a copy never lands on a position opened after
+      // (GMX cancels a stop-loss when its position closes, but not one created after). Refused here; the trade service
+      // sizes it again on a new read.
+      const sizedAt = Number(o.position_increased_at);
+      if (!(Number.isSafeInteger(sizedAt) && sizedAt > 0)) no(`${kind}.position_increased_at must be the position's last increase (GMX's increasedAtTime) it was sized against.`, 'bad_request', 400);
+      if (pos.increased_at !== sizedAt) no(`The position changed since this ${kind === 'stop' ? 'stop-loss' : 'close'} was sized (last increased at ${pos.increased_at}, not ${sizedAt}): it's sized again on a new read.`, 'position_changed', 409);
+      checks.push({ check: 'position', ok: true, source: 'GMX Reader (getAccountPositions)', increased_at: pos.increased_at, size_usd: String(pos.size_usd) });
     }
     const params = orderParams({ account, receiverFee: fees.receiver, market: m.market, increase: kind === 'open', isLong, sizeUsd, collateral, acceptablePrice, fee, trigger });
     to = S.SUBACCOUNT_ROUTER; data = orderCall(account, params, fee); value = fee;
@@ -275,22 +298,32 @@ async function sign(req, { now = Date.now() } = {}) {
     await require('../trade/signers').logSignature(subaccount, digest, `gmx:${String(req.purpose || kind).slice(0, 80)}:${kind}`);
     const wallet = await keystore.open(row, c).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
     const signed = await wallet.signTransaction(tx);
+    // Kept (and so sent) only within SIGN_WITHIN_MS of its claim, by the database's clock, just before it's kept: later,
+    // the trade service may have given the claim back, and the intent may be another key's to sign (#260 review).
+    if (requestedAt !== null) {
+      if (await lateFor(requestedAt, LIMITS.signWithinMs, c)) no(`This request was claimed over ${LIMITS.signWithinMs / 1000} seconds ago, so it isn't signed: the trade service may have given it to another key since.`, 'request_expired', 409);
+    }
     await ledger.keptGmxSigned(c, id, signed, ethers.keccak256(signed));
     return signed;
   };
   let raw;
   try {
     const out = await signOnce(open, signNow, { account, subaccount, v, g, digest, intent });
-    if (out.had) return again(out.had, { account, kind, now });
+    if (out.had) return again(out.had, { account, kind, now, requestedAt });
     raw = out.raw;
   } catch (err) {
     // The same intent signed at the same moment by another request: its transaction is the answer.
-    if (err.code !== '23505' || !intent) throw err;
-    const had = await signedFor(subaccount, intent);
-    if (!had) throw err;
-    return again(had, { account, kind, now });
+    if (err.code !== '23505') throw err;
+    const had = intent ? await signedFor(subaccount, intent) : null;
+    if (had) return again(had, { account, kind, now, requestedAt });
+    // The very same open (the same bytes, at the same nonce) signed already for another intent, as when the node didn't
+    // take the first and an identical one is asked for: refused, not signed or counted twice.
+    if (err.constraint === 'gmx_opens_pkey') no('This exact open was signed already, for another request: the same transaction isn\'t signed twice.', 'already_signed', 409);
+    throw err;
   }
-  // Sent from here, once it's recorded: never handed back to be sent later.
+  // Sent from here, once it's recorded: never handed back to be sent later. Not if its commit was held up past
+  // sendWithinMs of its claim: kept (asked again for this intent, it's this transaction), but not sent by this request.
+  if (requestedAt !== null && await lateFor(requestedAt, LIMITS.sendWithinMs)) return { tx_hash: ethers.keccak256(raw), sent: false, checks };
   const sent = await broadcast(raw);
   return { tx_hash: ethers.keccak256(raw), sent, checks };
 }
@@ -331,9 +364,12 @@ async function signedFor(subaccount, intent) {
 }
 
 /** The answer for an intent signed already: its transaction (sent again only as rebroadcast would), never a new one. */
-async function again(r, { account, kind, now }) {
+async function again(r, { account, kind, now, requestedAt = null }) {
   if (r.account !== account || r.kind !== kind) no('This intent was signed for another order.', 'intent_reused', 409);
-  const sent = r.kind !== 'open' || await openStillPushed(r, now) ? await broadcast(r.raw) : false;
+  // Not sent by a request itself held up past sendWithinMs of its claim (as one waiting on the account's lock while
+  // the first signature's commit stalled): the trade service may have given that claim up since (#260 review).
+  const late = requestedAt !== null && await lateFor(requestedAt, LIMITS.sendWithinMs);
+  const sent = !late && (r.kind !== 'open' || await openStillPushed(r, now)) ? await broadcast(r.raw) : false;
   return { tx_hash: r.sent_hash, sent, checks: [...(r.checks || []), { check: 'intent', ok: true, source: 'the signing service\'s record of what it signed', signed_before: true }] };
 }
 
@@ -449,4 +485,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: gmxTerms.present(v.terms), ...(replaced.length ? { replaced } : {}) };
 }
 
-module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS };
+module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS, SIGN_WITHIN_MS, LIMITS };
