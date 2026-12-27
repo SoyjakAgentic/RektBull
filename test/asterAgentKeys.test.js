@@ -607,7 +607,8 @@ test('property: whatever is asked, Aster sees only the account\'s own trading, w
     const terms = await asterKeys.signedTerms(a.user, { agent, limits: LIMITS, validUntil: until });
     await signer.receiveTerms(terms);
     s.approved[a.wallet] = new Map([[agent, { agentAddress: agent, agentName: 'rektbull-auto', ipWhitelist: IPS, expired: until, canSpotTrade: false, canPerpTrade: true, canWithdraw: false }]]);
-    const x = { wallet: a.wallet, agent, key: made.key_id, issued: terms.terms.issuedAt, placed: new Set() };
+    // placed: the ids Aster saw (wire ids); named: the trade service's own ids for the same orders, which it cancels by.
+    const x = { wallet: a.wallet, agent, key: made.key_id, issued: terms.terms.issuedAt, placed: new Set(), named: new Set() };
     const req = (action, params) => signer.send({ action, params, account: x.wallet, agent, key_id: x.key, terms_issued_at: x.issued, purpose: 'test' });
     await req('marginType', { symbol: 'BTCUSDT', marginType: 'ISOLATED' });
     await req('leverage', { symbol: 'BTCUSDT', leverage: '3' });
@@ -633,8 +634,10 @@ test('property: whatever is asked, Aster sees only the account\'s own trading, w
     if (kind === 'close') params = { symbol: 'BTCUSDT', side: g.pick(['BUY', 'SELL']), type: g.odd(() => g.pick(['LIMIT', 'MARKET'])), quantity: g.odd(() => g.pick(['0.001', '0.002', '1'])), price: px(g.pick([1, 0.997, 1.003, 0.9])), timeInForce: g.odd(() => 'IOC'), reduceOnly: g.odd(() => 'true', ['false', 'TRUE', true]), newClientOrderId: cid(), ...(g.bool(0.15) ? { closePosition: 'true' } : {}) };
     if (kind === 'stop') params = { symbol: 'BTCUSDT', side: g.pick(['BUY', 'SELL']), type: g.odd(() => g.pick(['STOP_MARKET', 'TAKE_PROFIT_MARKET'])), stopPrice: px(g.pick([0.95, 1.05, 0.9, 1.1])), quantity: '0.002', reduceOnly: g.odd(() => 'true', ['false']), workingType: g.odd(() => 'MARK_PRICE', ['CONTRACT_PRICE']), newClientOrderId: cid(), ...(g.bool(0.15) ? { closePosition: 'true' } : {}) };
     if (kind === 'cancel') {
-      const mine = [...own.placed]; const theirs = [...other.placed];
-      const name = g.pick([...(mine.length ? [g.pick(mine)] : []), ...(theirs.length ? [g.pick(theirs)] : []), 'users-own-stop', `c${g.int(1, 1e6)}`]);
+      // By the trade service's own id for an order (as it cancels), the other account's, the wire id Aster saw (never
+      // the service's to cancel by: it may be the user's own order's), the user's own or one never placed.
+      const pool = set => [...set].length ? [g.pick([...set])] : [];
+      const name = g.pick([...pool(own.named), ...pool(own.named), ...pool(other.named), ...pool(own.placed), 'users-own-stop', `c${g.int(1, 1e6)}`]);
       params = g.bool(0.7) ? { symbol: 'BTCUSDT', origClientOrderId: name } : { symbol: 'BTCUSDT', orderId: String(g.int(1, 400)) };
     }
     if (kind === 'leverage') params = { symbol: g.odd(() => 'BTCUSDT'), leverage: g.odd(() => String(g.int(1, 20))) };
@@ -646,6 +649,7 @@ test('property: whatever is asked, Aster sees only the account\'s own trading, w
     const body = { action, params, account: mix && g.bool() ? other.wallet : own.wallet, agent: mix && g.bool() ? other.agent : own.agent, key_id: mix && g.bool() ? other.key : own.key, terms_issued_at: g.odd(() => own.issued, [own.issued - 1, 0]), purpose: 'fuzz' };
     const where = `seed ${seed}, case ${i}: ${JSON.stringify(body).slice(0, 300)}`;
     const from = s.sent.length;
+    const asked = params?.newClientOrderId;
     try {
       await signer.send(body);
     } catch (err) {
@@ -671,6 +675,7 @@ test('property: whatever is asked, Aster sees only the account\'s own trading, w
       assert.equal(x.p.closePosition, undefined, `${where}: a closePosition order (it can close what the user holds)`);
       assert.match(x.p.newClientOrderId, /^rb[0-9a-f]{32}$/);
       who.placed.add(x.p.newClientOrderId);
+      who.named.add(asked);
       if (x.p.type === 'LIMIT') {
         assert.equal(x.p.timeInForce, 'IOC', `${where}: not immediate-or-cancel`);
         const p = Number(x.p.price);
