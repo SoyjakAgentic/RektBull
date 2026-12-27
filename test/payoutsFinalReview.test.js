@@ -422,7 +422,7 @@ test('referral withdrawals: final review (FR)', { skip: !DB && 'set TEST_DATABAS
     const stubbed = [];
     const stub = (path, name, fn) => { const m = require(path); stubbed.push([m, name, m[name]]); m[name] = fn; };
     const ran = [];
-    const ticks = ['../src/trade/positions', '../src/trade/exits', '../src/trade/solanaOrders', '../src/trade/sniper', '../src/trade/memeOrders', '../src/trade/memeBudgets', '../src/trade/autonomous', '../src/yield/auto', '../src/hyperliquid/copy', '../src/hyperliquid/auto', '../src/aster/auto'];
+    const ticks = ['../src/trade/positions', '../src/trade/exits', '../src/trade/solanaOrders', '../src/trade/sniper', '../src/trade/memeOrders', '../src/trade/memeBudgets', '../src/trade/autonomous', '../src/hyperliquid/copy', '../src/hyperliquid/auto', '../src/aster/auto'];
     let failing = null;
     for (const path of ticks) stub(path, 'tick', async () => { ran.push(path); if (path === failing) throw new Error('getAccountInfo on solana: every endpoint failed (503)'); });
     stub('../src/rewards/payouts', 'tick', async () => { ran.push('payouts'); });

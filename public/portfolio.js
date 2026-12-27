@@ -50,7 +50,7 @@
     $('p-risk').replaceChildren(...warn);
     $('p-risk').hidden = !warn.length;
     $('n-approvals').href = `/safety?wallet=${r.wallet}#approvals-card`;
-    $('n-opps').href = `/opportunities?wallet=${r.wallet}`;
+    $('n-opps').href = `/find?wallet=${r.wallet}`;
 
     const max = Math.max(...r.by_chain.map(c => c.usd), 1);
     $('by-chain').replaceChildren(...(r.by_chain.length ? r.by_chain.map(c => el('div', { class: 'bar-row' },

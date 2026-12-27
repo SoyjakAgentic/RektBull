@@ -6,8 +6,7 @@ may ever be pasted into a chat, an issue or the repository.*
 
 Each chain gets its own copy of two contracts: the **RektBull Trade Router**
 and the **RektBull Safe Module**. Same code everywhere; only the settings
-differ (its tokens, their price feeds, and the sequencer feed on L2s). The
-Yield Router is deployed separately (YIELD_ROUTER.md).
+differ (its tokens, their price feeds, and the sequencer feed on L2s).
 
 **Not yet:** the Trade Router changed after its November 2026 audit (the
 fixes of H-1, M-1, L-2, I-2, I-3, N-3 and the second Opus audit's TS2-3,

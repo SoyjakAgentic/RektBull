@@ -1,6 +1,6 @@
 /**
- * Safety Pro's AI allowance: the AI runs a pass covers (full token reports,
- * proposal summaries, and later the AI write-ups of other agents) are
+ * Safety Pro's AI allowance: the AI runs a pass covers (full token reports
+ * and, later, the AI write-ups of other agents) are
  * counted at what each one actually cost RektBull in Claude usage, up to
  * SAFETY_PRO.ai_allowance.cents_per_30_days in each 30 days of the pass.
  * A cached answer cost nothing, so it uses nothing; a failed run is never

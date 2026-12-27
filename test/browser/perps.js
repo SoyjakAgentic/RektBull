@@ -29,7 +29,6 @@ const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'f
   const db = require('../../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
-  require('../../src/providers/llama').protocols = async () => [];
   await require('../../src/signer/ledger').resetForTests(); // the signing service's own records (role "all" here)
   // The browser's requests carry no country, so Hyperliquid's own region list would refuse them: clear it here.
   await require('../../src/compliance/regions').set('hyperliquid', [], { wallet: '0xtest', reason: 'tests run from no country' });

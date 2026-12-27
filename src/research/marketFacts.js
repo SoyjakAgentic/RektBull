@@ -1,14 +1,9 @@
 /**
- * Markets: the state of DeFi in a few numbers, stablecoins with whether each
- * is holding its peg, and the largest tokens. Real-world assets and
- * prediction markets are Discover's rankings for those categories (the page
- * asks /v1/discover/dapps for them), so they carry the same safety facts.
- *
- * Every figure names its source; a part that couldn't be read is listed, not
- * left blank or guessed. Nothing here is a recommendation.
+ * The weekly digest's market facts: DeFi's money locked, DEX volume and fees, and US dollar stablecoins with whether
+ * each is holding its peg (DefiLlama). Every figure names its source; a part that couldn't be read is listed, not left
+ * blank or guessed. Nothing here is a recommendation.
  */
 const llama = require('../providers/llama');
-const coingecko = require('../providers/coingecko');
 
 class MarketsRefused extends Error {
   constructor(message, status = 503) { super(message); this.status = status; }
@@ -83,22 +78,4 @@ async function stablecoinList({ limit = 30 } = {}) {
   };
 }
 
-/* ── tokens ── */
-
-async function tokens({ limit = 50 } = {}) {
-  let rows;
-  try { rows = await coingecko.topTokens(); } catch (err) {
-    throw new MarketsRefused(`CoinGecko didn't answer (${err.response?.status === 429 ? 'its free plan is busy' : err.message}). Try again in a minute.`);
-  }
-  return {
-    tokens: rows.slice(0, limit).map(t => ({
-      ...t,
-      signals: t.from_ath_pct !== null && t.from_ath_pct <= -80 ? [{ level: 'warn', text: `${Math.round(-t.from_ath_pct)}% below its high (${t.ath_date})`, source: 'CoinGecko' }] : [],
-      link: `https://www.coingecko.com/en/coins/${encodeURIComponent(t.id)}`,
-    })),
-    source: 'Data from CoinGecko (market cap, price, volume; refreshed every 10 minutes)',
-    note: 'Market cap is size, not safety. Check a token\'s contract before you buy it.',
-  };
-}
-
-module.exports = { overview, stablecoinList, tokens, stableSignals, MarketsRefused };
+module.exports = { overview, stablecoinList, stableSignals, MarketsRefused };

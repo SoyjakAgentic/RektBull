@@ -29,7 +29,7 @@ const { ethers } = require('ethers');
 const rpc = require('../providers/rpc');
 const cache = require('../lib/cache');
 const launchpads = require('./launchpads');
-const discover = require('./discover');
+const tokenSignals = require('./tokenSignals');
 
 const REFRESH_S = 10;
 const NEW_WINDOW_S = 60 * 60; // new launches kept for an hour
@@ -218,7 +218,7 @@ function refresh(chain) {
 }
 
 /** GoPlus's flags for a launch's card, kept 5 minutes even when GoPlus has no report yet (so it isn't asked on every read). */
-const flagsFor = (chain, token) => cache.cached(`launches:live:flags:${chain}:${token}`, 300, () => discover.flags({ chain, token }));
+const flagsFor = (chain, token) => cache.cached(`launches:live:flags:${chain}:${token}`, 300, () => tokenSignals.flags({ chain, token }));
 
 /** The three live columns for a chain (the same answer for everyone for 5 seconds). */
 async function live({ chain = 'base' } = {}) {

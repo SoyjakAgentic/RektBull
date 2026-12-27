@@ -33,7 +33,6 @@ function initData(fields) {
   const db = require('../../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../../src/config/migrate').migrate();
-  require('../../src/providers/llama').protocols = async () => [];
   const regions = require('../../src/compliance/regions');
   for (const v of ['hyperliquid', 'hyperliquid_auto']) await regions.set(v, [], { wallet: '0xtest', reason: 'tests run from no country' });
   const fixture = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'hyperliquid', `${name}.json`), 'utf8'));

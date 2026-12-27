@@ -7,7 +7,7 @@
  * couldn't be read is listed with the reason.
  *
  * checkup(): a wallet's free checks from every desk at once (approvals,
- * unclaimed rewards, yield, DAO votes), each with its source and anything it
+ * unclaimed rewards), each with its source and anything it
  * couldn't check. Each part is the same free check its desk runs, and is cached
  * the same way, so opening the desk afterwards is quick.
  */
@@ -109,12 +109,11 @@ function next(kind, address, chains) {
     case 'wallet': return [
       { desk: 'Home', label: 'The free checkup, below', href: null },
       { desk: 'Safety', label: 'Approvals: what apps can still take from this wallet', href: `/safety?wallet=${address}#approvals-card` },
-      { desk: 'Find money', label: 'Unclaimed rewards and yield', href: `/find?wallet=${address}` },
-      { desk: 'Governance', label: 'DAO votes this wallet can cast', href: `/governance?wallet=${address}` },
+      { desk: 'Find money', label: 'Unclaimed rewards', href: `/find?wallet=${address}` },
     ];
     case 'token': return found.map(c => ({ desk: 'Safety', label: `Check ${c.symbol || 'this token'} on ${nameOf(c.chain)} before you buy it`, href: `/safety?chain=${c.chain}&token=${address}` }));
-    case 'governor': return found.map(c => ({ desk: 'Governance', label: `Follow ${c.name || 'this governor'} on ${nameOf(c.chain)}`, href: `/governance?chain=${c.chain}&governor=${address}#spaces-card` }));
     case 'nft': return [{ desk: 'Safety', label: 'NFT approvals are part of the approval cleanup: check what your wallet lets collections and marketplaces take', href: '/safety#approvals-card' }];
+    case 'governor':
     case 'contract': return [{ desk: 'Extension', label: 'If a site asks you to approve or sign for a contract, the pre-sign check shows what it would do first', href: '/extension' }];
     default: return [];
   }
@@ -206,47 +205,6 @@ const PARTS = [
         action: s.claimable ? `Claim from your wallet (checking is free; ${r.fee.standard_rate} of what arrives${r.fee.pro_rate !== r.fee.standard_rate ? `, ${r.fee.pro_rate} with Safety Pro` : ''})` : 'See what was checked',
         not_checked: r.not_checked,
         source: `${r.sources.map(x => x.name).join(' and ')}, each claim verified onchain`,
-      };
-    },
-  },
-  {
-    id: 'yield', desk: 'Find money', title: 'Stablecoins and ETH earning',
-    href: w => `/find?wallet=${w}#yield`,
-    run: w => require('../yield/proposals').summary(w),
-    shape: r => {
-      const idle = r.idle.filter(i => !i.gas).reduce((t, i) => t + (i.usd || 0), 0);
-      return {
-        status: r.proposals_count ? 'good' : 'ok',
-        headline: r.proposals_count ? `Could earn about ${money(r.extra_per_year_usd)} more a year` : r.total_in_positions_usd ? `${money(r.total_in_positions_usd)} earning in the venues checked` : idle ? `${money(idle)} idle in the wallet` : 'No stablecoins or ETH in the venues checked',
-        facts: [
-          { label: 'Earning', value: money(r.total_in_positions_usd) },
-          { label: 'Idle in the wallet', value: money(idle) },
-          { label: 'Better places found', value: String(r.proposals_count) },
-        ],
-        action: r.proposals_count ? 'See the proposals and move it from your wallet (Safety Pro; 0.1% per move)' : 'See the positions and rates',
-        not_checked: r.not_read.map(n => ({ check: `${n.what} on ${nameOf(n.chain)}`, reason: n.reason })),
-        source: 'Balances read onchain (Multicall3) on Aave v3, Compound v3 and Spark; rates from each venue\'s own contracts; prices from each chain\'s Aave oracle',
-      };
-    },
-  },
-  {
-    id: 'governance', desk: 'Governance', title: 'DAO votes',
-    href: w => `/governance?wallet=${w}`,
-    run: (w, o) => require('./governance').check(w, o),
-    shape: r => {
-      const s = r.summary;
-      const nobody = s.votes_counting_for_nobody;
-      return {
-        status: s.closing_within_24h || nobody ? 'warn' : 'ok',
-        headline: s.to_vote ? `${plural(s.to_vote, 'open vote')} you can cast${s.closing_within_24h ? `, ${s.closing_within_24h} closing within a day` : ''}` : s.active ? `${plural(s.active, 'open vote')} in your DAOs, none for you to cast` : 'No open votes in your DAOs',
-        facts: [
-          { label: 'Open votes', value: String(s.active) },
-          { label: 'You can vote on', value: String(s.to_vote) },
-          { label: 'Tokens counting for nobody', value: nobody ? `${plural(nobody, 'DAO')} (not delegated)` : 'none' },
-        ],
-        action: s.to_vote || nobody ? 'Vote, or delegate to yourself, from your wallet (free)' : 'See your DAOs',
-        not_checked: r.not_checked,
-        source: r.source,
       };
     },
   },

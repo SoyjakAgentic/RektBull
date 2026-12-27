@@ -36,7 +36,7 @@ require('../../src/providers/rpc').solanaRpc = async (method, params) => {
   if (method === 'getMultipleAccounts') return { value: params[0].map(a => (a === WALLET ? { owner: '11111111111111111111111111111111' } : null)) };
   throw new Error(`unexpected ${method}`);
 };
-require('../../src/services/discover').goplusReport = async () => ({
+require('../../src/services/tokenSignals').goplusReport = async () => ({
   holder_count: 4200, top10_people_pct: 22.5, creator_address: CREATOR, mintable: true,
   top_holders: [{ address: POOL, is_contract: true, share: 0.41 }, { address: '0x' + '1c'.repeat(20), is_contract: true, is_locked: true, tag: 'UNCX', share: 0.2 }, { address: CREATOR, share: 0.05 }],
 });

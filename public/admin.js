@@ -237,7 +237,7 @@
     $('dash').replaceChildren(
       el('div', { class: 'tiles' },
         tile('Money in', money(r.total_cents), `deposits ${money(r.deposits_cents)} · checkout ${money(r.hosted_checkout_cents)} · x402 ${money(r.x402_cents)}`),
-        tile('Fees paid in tokens', `${r.claim_fees_paid + r.yield_fees_paid}`, `${r.claim_fees_paid} claim · ${r.yield_fees_paid} yield move`),
+        tile('Fees paid in tokens', `${r.claim_fees_paid}`, 'claims'),
         tile('Active Safety Pro', String(d.passes.active_accounts), `${d.passes.bought.reduce((s, p) => s + p.bought, 0)} bought in the period`),
         tile('AI spend', `$${d.ai.total_usd.toFixed(2)}`, 'estimated at list prices'),
         tile('Accounts', String(d.accounts.total), `${d.accounts.new} new`)),
