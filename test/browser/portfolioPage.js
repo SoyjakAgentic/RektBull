@@ -64,7 +64,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await page.getByText('Show them').click();
     assert.match(await page.textContent('#unpriced'), /Named USDC but isn't the real USDC contract/);
     assert.match(await page.textContent('#notread-sum'), /Couldn't read 1 thing/);
-    assert.equal(await page.getAttribute('#n-opps', 'href'), `/opportunities?wallet=${W}`);
+    assert.equal(await page.getAttribute('#n-opps', 'href'), `/find?wallet=${W}`);
     console.log('✔ holdings with their facts, DeFi positions, lookalikes kept apart and folded away, what couldn\'t be read');
 
     await page.goto(`${url}/portfolio?wallet=${W}`);

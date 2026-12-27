@@ -20,7 +20,7 @@ so reads from one address never use it up (`src/app.js`).
 Results are cached (`lib/cache.js`):
 token scans 6 hours, market data 5 minutes, AI reports 1 hour, approval
 scans 15 minutes (shared by the free preview and the cleanup; a fresh scan
-can be asked for after revoking), GoPlus spender checks 24 hours, Discover's rankings 30 minutes, its token lists 5 minutes and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
+can be asked for after revoking), GoPlus spender checks 24 hours and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
 
 **Check each provider's current free-plan limits and terms before launch.**
 Free plans change (Etherscan changed which chains its free plan covers in
@@ -45,19 +45,18 @@ Free plans change (Etherscan changed which chains its free plan covers in
 | 0x | Buy-then-sell honeypot test, taxes (EVM) | Free key | GoPlus's figures |
 | Jupiter | Buy-then-sell test (Solana) | Optional | — |
 | DexScreener | Liquidity, volume, price, token age | No | — |
-| DefiLlama (api.llama.fi) | Discover: protocols and TVL, fees in the last 24 hours, recorded hacks, chain TVL. Cached 30 minutes (hacks 6 hours), so a few calls an hour whatever the traffic | No | "DefiLlama didn't answer"; a missing part (fees, hacks) is listed as not checked |
-| DefiLlama stablecoins (stablecoins.llama.fi) and DEX volumes | Markets: each stablecoin's supply, peg mechanism and price; DEX volume and total TVL history. Cached 30 minutes (TVL history 1 hour) | No | The page names the part that didn't answer |
-| Merkl (live campaigns) | Opportunities: the top 100 live incentive campaigns per chain by money in them. Cached 15 minutes (about 600 calls a day for six chains, whatever the traffic) | No | A chain that didn't answer is named |
-| Coinbase x402 Bazaar (CDP discovery) | Agents: paid APIs agents can call with x402, with Coinbase's 30-day usage. The 500 busiest listings (5 calls of 100), cached 6 hours: about 20 calls a day whatever the traffic. Each shown service's EVM payment address goes through GoPlus's address check (cached a day) | No | "The x402 Bazaar didn't answer"; a GoPlus check that couldn't run is named |
-| CoinGecko (keyless public API) | Markets: the 100 largest tokens by market cap. Free plan allows a few calls a minute and asks for attribution ("Data from CoinGecko", linked on the page); cached 10 minutes (about 150 calls a day), one retry after a 429 | No (a free demo key raises the limit) | The page says it didn't answer |
-| GeckoTerminal | Discover: trending and newest pools per chain. The token page (EVM and Solana): a pool's latest trades (cached 15 seconds, refreshed only while the page is in view) and price candles (cached 20 seconds for 1-minute candles up to 30 minutes for daily ones). Free plan about 30 calls a minute for the whole server; one retry after a 429 | No | The page says it's busy and to try again in a minute. Many token pages open at once can reach the limit: GeckoTerminal's paid API is the step up |
+| DefiLlama (api.llama.fi) | Research and the weekly digest: fees and DEX volume in the last 24 hours, recorded hacks, total TVL history. Cached 30 minutes (hacks 6 hours), so a few calls an hour whatever the traffic | No | "DefiLlama didn't answer"; a missing part (fees, hacks) is listed as not checked |
+| DefiLlama stablecoins (stablecoins.llama.fi) | Research and the weekly digest: each stablecoin's supply, peg mechanism and price. Cached 30 minutes | No | The page names the part that didn't answer |
+| Merkl (live campaigns) | The Channel Poster's campaign drafts and the claims check: the top 100 live incentive campaigns per chain by money in them. Cached 15 minutes (about 600 calls a day for six chains, whatever the traffic) | No | A chain that didn't answer is named |
+| GeckoTerminal | A token's pools, for its signals (`services/tokenSignals.js`). The token page (EVM and Solana): a pool's latest trades (cached 15 seconds, refreshed only while the page is in view) and price candles (cached 20 seconds for 1-minute candles up to 30 minutes for daily ones). Free plan about 30 calls a minute for the whole server; one retry after a 429 | No | The page says it's busy and to try again in a minute. Many token pages open at once can reach the limit: GeckoTerminal's paid API is the step up |
 | Anthropic | Report writing | Paid per use | Covered by the report price |
 
 ## What a visitor costs (measured)
 
 Responses are gzip-compressed, and pages that only need a wallet to sign in
 don't load ethers (514 KB): it's on `/safety` and `/trade` only. A first visit
-to Discover is about 164 KB on the wire (fonts included); a visit to another
+to a page without ethers was about 164 KB on the wire (fonts included; measured on the
+Discover page, since removed); a visit to another
 page after that is about 40 KB. At Cloud Run's list prices that is roughly
 $0.00002 for a first visit, mostly bandwidth; the data behind the free pages is
 fetched on timers, so it costs the same whatever the traffic.
@@ -66,8 +65,8 @@ fetched on timers, so it costs the same whatever the traffic.
 
 One read is one explorer call per chain (the wallet's token transfers), one
 Multicall3 batch per chain for balances, one DefiLlama price call, plus the
-yield desk's position read and the approval preview (both shared with their
-desks' caches). It's cached 5 minutes per wallet and limited to 5 a day
+DeFi position read (`defi/positions.js`) and the approval preview (shared with
+the Safety desk's cache). It's cached 5 minutes per wallet and limited to 5 a day
 without signing in, 30 signed in. A slow part (a wallet with thousands of
 approvals) is cut off after 25 seconds and named, so the page still answers.
 

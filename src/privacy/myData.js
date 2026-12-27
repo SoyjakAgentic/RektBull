@@ -40,13 +40,7 @@ const TABLES = {
   contract_audits: 'SELECT run_id, chain, address, created_at FROM audit_reports WHERE account_id = $1 ORDER BY created_at',
   ai_agents: 'SELECT agent, enabled, every_hours, settings, last_run_at, last_result, last_error, updated_at FROM agent_settings WHERE account_id = $1 ORDER BY agent',
   extension_links: 'SELECT label, created_at, expires_at, last_used_at, revoked_at FROM extension_tokens WHERE account_id = $1',
-  governance_spaces: 'SELECT space_id, created_at FROM governance_spaces WHERE account_id = $1',
-  governance_governors: 'SELECT chain, address, name, created_at FROM governance_governors WHERE account_id = $1',
-  governance_votes: 'SELECT wallet, space_id, proposal_id, choice, receipt_id, created_at FROM governance_votes WHERE account_id = $1 ORDER BY created_at',
   hosted_checkouts: 'SELECT gateway, amount_cents, product, status, pay_currency, created_at, paid_at FROM hosted_invoices WHERE account_id = $1 ORDER BY created_at',
-  yield_moves: 'SELECT wallet, chain, asset, from_protocol, to_protocol, amount_raw, fee_raw, fee_bps, fee_wallet, status, tx_hashes, fee_paid_raw, created_at, confirmed_at FROM yield_moves WHERE account_id = $1 ORDER BY created_at',
-  yield_permissions: 'SELECT wallet, chain_id, router, status, expires_at, created_at, revoked_at FROM yield_permissions WHERE account_id = $1',
-  yield_auto_actions: 'SELECT a.kind, a.from_venue, a.to_venue, a.asset, a.amount_raw, a.reason, a.status, a.tx_hash, a.created_at FROM yield_auto_actions a JOIN yield_permissions p ON p.id = a.permission_id WHERE p.account_id = $1 ORDER BY a.created_at',
   aster_auto_grants: 'SELECT g.wallet, g.agent_address, g.valid_until, g.max_trade_usd, g.max_day_usd, g.max_leverage, g.markets, g.opt_ins, g.terms, g.status, g.created_at, g.ended_at FROM aster_auto_grants g WHERE g.account_id = $1 ORDER BY g.created_at',
   aster_agent_keys: 'SELECT address, status, created_at, ready_at, granted_at, ended_at, disabled_at FROM aster_agent_keys WHERE account_id = $1 ORDER BY created_at',
   polymarket_copy_follows: 'SELECT leader, label, automatic, alerts, order_usd, max_over_cents, follow_sells, min_hours_left, min_leader_usd, thin_books, thin_books_by, status, created_at, stopped_at FROM polymarket_copy_follows WHERE account_id = $1 ORDER BY created_at',
@@ -89,9 +83,6 @@ async function deleteMine(account, { confirm } = {}) {
     ]) {
       if (await count(sql)) throw new DataRefused(`Stop automatic trading ${where} first, so no permission is left running.`, 409);
     }
-    if (await count(`SELECT count(*)::int AS n FROM yield_permissions WHERE account_id = $1 AND status = 'active' AND expires_at > now()`)) {
-      throw new DataRefused('Stop automatic yield rebalancing first, so no permission is left running.', 409);
-    }
     // An order goes from prepared to open without touching the account row, so its rows are locked and read as they
     // are: one opened meanwhile is seen here; one opened after waits, and finds its row deleted.
     const live = async table => (await c.query(`SELECT state FROM ${ident(table, ['solana_orders', 'meme_orders'])} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
@@ -121,12 +112,9 @@ async function deleteMine(account, { confirm } = {}) {
     await run('trade_settings', 'DELETE FROM trade_settings WHERE account_id = $1');
     await run('solana_orders', 'DELETE FROM solana_orders WHERE account_id = $1'); // with their fills
     await run('evm_orders', 'DELETE FROM meme_orders WHERE account_id = $1'); // with their fills
-    await run('governance_spaces', 'DELETE FROM governance_spaces WHERE account_id = $1');
-    await run('governance_governors', 'DELETE FROM governance_governors WHERE account_id = $1');
-    await run('governance_votes', 'DELETE FROM governance_votes WHERE account_id = $1'); // the votes themselves are public on Snapshot
     await run('free_use_counters', `DELETE FROM free_usage WHERE subject = 'account:' || $1`);
     await run('email', 'UPDATE accounts SET email = NULL WHERE id = $1 AND email IS NOT NULL');
-    return { removed, kept: 'Credits, top-ups, deposits, passes, paid runs, claims and yield moves (with their fees) and trades stay, tied to your wallet address: they are records of payments and trades. Anything onchain is public and permanent.' };
+    return { removed, kept: 'Credits, top-ups, deposits, passes, paid runs, claims (with their fees) and trades stay, tied to your wallet address: they are records of payments and trades. Anything onchain is public and permanent.' };
   });
 }
 

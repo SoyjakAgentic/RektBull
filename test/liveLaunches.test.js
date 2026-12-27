@@ -12,7 +12,7 @@ require('../src/config/env').databaseUrl = ''; // the in-process cache only
 
 const rpc = require('../src/providers/rpc');
 const cache = require('../src/lib/cache');
-const discover = require('../src/services/discover');
+const tokenSignals = require('../src/services/tokenSignals');
 const launchpads = require('../src/services/launchpads');
 const L = require('../src/services/liveLaunches');
 
@@ -33,8 +33,8 @@ function fakeChain(spb) {
 }
 
 test('the live launch feed', async t => {
-  const saved = { logs: rpc.evmLogs, rpc: rpc.evmRpc, flags: discover.flags, fm: launchpads.fourMemeCurve, curve: launchpads.newestOnCurve };
-  t.after(() => Object.assign(rpc, { evmLogs: saved.logs, evmRpc: saved.rpc }) && Object.assign(launchpads, { fourMemeCurve: saved.fm, newestOnCurve: saved.curve }) && (discover.flags = saved.flags));
+  const saved = { logs: rpc.evmLogs, rpc: rpc.evmRpc, flags: tokenSignals.flags, fm: launchpads.fourMemeCurve, curve: launchpads.newestOnCurve };
+  t.after(() => Object.assign(rpc, { evmLogs: saved.logs, evmRpc: saved.rpc }) && Object.assign(launchpads, { fourMemeCurve: saved.fm, newestOnCurve: saved.curve }) && (tokenSignals.flags = saved.flags));
   let chain;
   rpc.evmLogs = async (_c, f) => {
     if (chain.fail) throw new Error(chain.fail);
@@ -49,7 +49,7 @@ test('the live launch feed', async t => {
     throw new Error(`unexpected ${method}`);
   };
   let flagsAsked = 0;
-  discover.flags = async ({ token }) => { flagsAsked++; return { token, flags: [{ level: 'warn', text: 'More can be minted', source: 'GoPlus' }] }; };
+  tokenSignals.flags = async ({ token }) => { flagsAsked++; return { token, flags: [{ level: 'warn', text: 'More can be minted', source: 'GoPlus' }] }; };
   const fresh = () => cache._memory.clear();
 
   await t.test('BNB Chain: four.meme\'s launches, the curves being bought nearest to graduating, and its graduations', async () => {

@@ -467,7 +467,7 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     const names = r => r.stack.map(l => l.name);
     const gated = routes.filter(r => names(r).some(n => n === 'requireAdmin' || n === 'requireFreshAdmin'));
     assert.ok(gated.length > 40, `found ${gated.length} admin routes`);
-    assert.deepStrictEqual(routes.filter(r => r.methods._all).map(r => r.path), ['/mcp'], 'router.all only for /mcp (no admin tool there: it passes only the account id)');
+    assert.deepStrictEqual(routes.filter(r => r.methods._all).map(r => r.path), [], 'no router.all route');
     assert.deepStrictEqual(gated.filter(r => !/^\/v1\/admin\//.test(r.path)).map(r => r.path), [], 'admin gates only on /v1/admin');
     assert.deepStrictEqual(gated.filter(r => names(r).includes('requireAdmin') && Object.keys(r.methods).some(m => m !== 'get' && m !== 'head')).map(r => r.path), [], 'requireAdmin only on reads');
     const writes = routes.filter(r => /admin/i.test(String(r.path)) && Object.keys(r.methods).some(m => m !== 'get' && m !== 'head'));

@@ -80,19 +80,17 @@ const TYPES = {
  * Checks a delegation's shape, caveats and signature; returns what it
  * allows, or throws PermissionRefused saying what's wrong. No network.
  */
-function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Math.floor(Date.now() / 1000), allow = null }) {
+function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Math.floor(Date.now() / 1000) }) {
   const mm = mmContracts(chainId);
-  // What it may call: the Trade Router's swap, unless the caller says otherwise (the Yield Router's three calls).
-  const { target: router, selectors: allowedSelectors, what } = allow || { target: routerFor(chainId), selectors: [SWAP_SELECTOR], what: { target: 'the RektBull Trade Router', methods: 'the router\'s swap' } };
+  // What it may call: the Trade Router's swap, and nothing else.
+  const router = routerFor(chainId);
   if (!d || typeof d !== 'object') throw new PermissionRefused('delegation is missing');
   if (!eq(d.delegator, wallet)) throw new PermissionRefused('the delegation is not from your signed-in wallet');
   if (!eq(d.delegate, sessionKey)) throw new PermissionRefused('the delegation is not to RektBull\'s session key');
   if (!eq(d.authority, core.ROOT_AUTHORITY)) throw new PermissionRefused('only a direct (root) delegation is accepted');
   const caveats = Array.isArray(d.caveats) ? d.caveats : [];
-  // The Trade Router's delegations also carry the NonceEnforcer, which the page's stop moves on (TS2-1).
-  const withNonce = !allow;
-  const count = withNonce ? 5 : 4;
-  if (caveats.length !== count) throw new PermissionRefused(`the delegation must carry exactly RektBull's ${withNonce ? 'five' : 'four'} caveats`);
+  // The NonceEnforcer is one of them: the page's stop moves it on (TS2-1).
+  if (caveats.length !== 5) throw new PermissionRefused('the delegation must carry exactly RektBull\'s five caveats');
 
   const byEnforcer = name => {
     const found = caveats.filter(c => eq(c.enforcer, mm[name]));
@@ -107,11 +105,11 @@ function checkDelegation({ delegation: d, chainId, wallet, sessionKey, now = Mat
   if (beforeThreshold > now + MAX_DAYS * 86400) throw new PermissionRefused(`the delegation must expire within ${MAX_DAYS} days`);
   if (afterThreshold > now + 3600) throw new PermissionRefused('the delegation must be usable now');
   const targets = core.decodeAllowedTargetsTerms(byEnforcer('AllowedTargetsEnforcer')).targets;
-  if (targets.length !== 1 || !eq(targets[0], router)) throw new PermissionRefused(`it may only allow calling ${what.target}`);
+  if (targets.length !== 1 || !eq(targets[0], router)) throw new PermissionRefused('it may only allow calling the RektBull Trade Router');
   const selectors = core.decodeAllowedMethodsTerms(byEnforcer('AllowedMethodsEnforcer')).selectors.map(x => String(x).toLowerCase());
-  const want = allowedSelectors.map(x => x.toLowerCase());
-  if (selectors.length !== want.length || !want.every(x => selectors.includes(x))) throw new PermissionRefused(`it may only allow ${what.methods}`);
-  const nonce = withNonce ? BigInt(core.decodeNonceTerms(byEnforcer('NonceEnforcer')).nonce) : null;
+  const want = [SWAP_SELECTOR.toLowerCase()];
+  if (selectors.length !== want.length || !want.every(x => selectors.includes(x))) throw new PermissionRefused('it may only allow the router\'s swap');
+  const nonce = BigInt(core.decodeNonceTerms(byEnforcer('NonceEnforcer')).nonce);
 
   const domain = { name: 'DelegationManager', version: '1', chainId, verifyingContract: mm.DelegationManager };
   const value = { delegate: d.delegate, delegator: d.delegator, authority: d.authority, caveats: caveats.map(c => ({ enforcer: c.enforcer, terms: c.terms })), salt: BigInt(d.salt) };

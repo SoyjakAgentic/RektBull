@@ -19,7 +19,6 @@ Object.assign(process.env, {
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
   TELEGRAM_BOT_TOKEN: 'test-token', TELEGRAM_WEBHOOK_SECRET: 'hook-secret',
 });
-require('../src/providers/llama').protocols = async () => [];
 const hl = require('../src/providers/hyperliquid');
 const env = require('../src/config/env');
 const auto = require('../src/hyperliquid/auto');
