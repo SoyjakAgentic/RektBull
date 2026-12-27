@@ -51,6 +51,9 @@ const SIZE_SLACK = 1.01;
 const MAX_PRICE_AGE_MS = 2 * 60 * 1000;
 const STOP_SLIP = 300n; // a stop-loss fills at most 3% past its trigger, in basis points
 const OPEN_PUSH_MS = 10 * 60 * 1000; // an open is sent again only this long after it was signed
+// A request is signed only this long after the trade service claimed it (its requested_at, the database's own clock):
+// the trade service gives an unanswered claim back only well after that, so a request still working then can't sign.
+const SIGN_WITHIN_MS = 60 * 1000;
 const logger = require('../config/logger');
 const usd30 = v => C.toNumber(v, 30);
 
@@ -167,6 +170,8 @@ async function sign(req, { now = Date.now() } = {}) {
   // transaction, sent again only as rebroadcast would, never a second one at the next nonce.
   const intent = kind === 'sweep' ? null : String(req.intent ?? '');
   if (kind !== 'sweep' && !INTENT.test(intent)) no('An order, stop-loss or cancel names the trade service\'s intent it\'s for (intent).', 'bad_request', 400);
+  const requestedAt = kind === 'sweep' ? null : Date.parse(req.requested_at);
+  if (kind !== 'sweep' && !Number.isFinite(requestedAt)) no('An order, stop-loss or cancel names when the trade service claimed it (requested_at).', 'bad_request', 400);
   if (intent) {
     const had = await signedFor(subaccount, intent);
     if (had) return again(had, { account, kind, now });
@@ -285,6 +290,12 @@ async function sign(req, { now = Date.now() } = {}) {
     await require('../trade/signers').logSignature(subaccount, digest, `gmx:${String(req.purpose || kind).slice(0, 80)}:${kind}`);
     const wallet = await keystore.open(row, c).catch(err => no(err.message, err.code || 'agent_key', err.status || 503));
     const signed = await wallet.signTransaction(tx);
+    // Kept (and so sent) only within SIGN_WITHIN_MS of its claim, by the database's clock, just before it's kept: later,
+    // the trade service may have given the claim back, and the intent may be another key's to sign (#260 review).
+    if (requestedAt !== null) {
+      const { rows: [t] } = await c.query(`SELECT clock_timestamp() > $1::timestamptz + ($2 || ' milliseconds')::interval AS late`, [new Date(requestedAt).toISOString(), String(SIGN_WITHIN_MS)]);
+      if (t.late) no(`This request was claimed over ${SIGN_WITHIN_MS / 1000} seconds ago, so it isn't signed: the trade service may have given it to another key since.`, 'request_expired', 409);
+    }
     await ledger.keptGmxSigned(c, id, signed, ethers.keccak256(signed));
     return signed;
   };
@@ -458,4 +469,4 @@ async function receiveTerms(body, { now = Date.now() } = {}) {
   return { stored: true, terms: gmxTerms.present(v.terms), ...(replaced.length ? { replaced } : {}) };
 }
 
-module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS };
+module.exports = { sign, rebroadcast, signedIntent, receiveTerms, SignRefused, orderParams, orderCall, OPEN_PUSH_MS, SIGN_WITHIN_MS };

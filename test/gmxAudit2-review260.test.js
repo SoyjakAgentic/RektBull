@@ -31,7 +31,11 @@
  *      'sending') and nothing was signed for it, the claim is given back (ninth review);
  *   m) after Stop, a close whose unanswered request might still be signing was built and signed afresh with the old key:
  *      stopping promises no new close. It now waits while that request might still be signing, and is then failed as
- *      unsent (ninth review).
+ *      unsent (ninth review);
+ *   n) those minutes assumed a request couldn't still be signing after them, which nothing enforced: one held up in the
+ *      signing service could sign after its claim was given back and the close moved to another key. Each request now
+ *      names its claim time on the database's clock, and the signing service keeps nothing signed later than a minute
+ *      after it (its own test in gmxSignerPolicy; tenth review).
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -401,4 +405,17 @@ test('#260 review m: after Stop, a close whose request went unanswered isn\'t si
   assert.equal(c2.status, 'failed', `failed as unsent (${c2.error})`);
   assert.equal(c2.charged, null, 'an unsent close closes nothing of the copy');
   assert.equal(signer.signed.filter(r => r.kind === 'close').length, before, 'never signed');
+});
+
+test('#260 review n: each request to the signing service names its claim time, on the database\'s clock', { skip }, async () => {
+  const { auto, signer } = T;
+  const acct = await T.freshDb();
+  const { close } = await closing(acct, 'b6');
+  await T.ready();
+  await auto.tick();
+  const req = signer.signed.find(r => r.kind === 'close' && r.intent === `gmx:${close.id}`);
+  assert.ok(req, 'the close was asked for');
+  const c = await T.intent(close.id);
+  assert.ok(req.requested_at, 'it names when it was claimed');
+  assert.equal(Date.parse(req.requested_at), new Date(c.tried_at).getTime(), 'the claim\'s own time, as the database recorded it');
 });

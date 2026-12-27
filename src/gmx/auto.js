@@ -52,7 +52,7 @@ const EXECUTION_WAIT_MS = DAY; // GMX's keepers normally execute in seconds; pas
 const PENDING_MS = DAY; // a grant prepared and never approved ends after a day
 const INDEXER_LAG_BLOCKS = 40; // about 10 seconds of Arbitrum blocks
 const LOGS_ONLY_BLOCKS = 10000; // about 40 minutes of Arbitrum blocks: read from the chain's own logs alone when the indexer is behind
-const SIGNING_MS = 5 * 60 * 1000; // a request to the signing service still unanswered this long is no longer signing
+const SIGNING_MS = 5 * 60 * 1000; // a request unanswered this long can't sign any more (the signing service signs within a minute of its claim)
 const STOP_HOLD_MS = 5 * 60 * 1000; // a copy's stop-loss waiting this long holds up the account's new opens
 const LOCK_ID = 727071; // one trade service sends at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727072;
@@ -836,11 +836,13 @@ async function execute(row) {
   // Claimed before, its answer never came, within SIGNING_MS: that request may still be signing, so the row keeps its
   // claim on the key (a claim older than that was given back above).
   const unsure = row.nonce !== null && row.nonce !== undefined;
-  const { rows: [claimed] } = await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = $2, tried_at = now() WHERE id = $1 AND status = 'queued' RETURNING id`, [row.id, gas.nonce]);
+  const { rows: [claimed] } = await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = $2, tried_at = clock_timestamp() WHERE id = $1 AND status = 'queued' RETURNING id, tried_at`, [row.id, gas.nonce]);
   if (!claimed) return { id: row.id, status: 'skipped' };
   let signed;
   try {
-    signed = await signer().gmxSign({ ...built.req, gas });
+    // When it was claimed, by the database's clock: the signing service signs it only within a minute of that, so a
+    // request still working when its claim is given back (SIGNING_MS on) can't sign (#260 review).
+    signed = await signer().gmxSign({ ...built.req, gas, requested_at: new Date(claimed.tried_at).toISOString() });
   } catch (err) {
     if (err.refused && row.kind === 'open') return fail(row, `Not sent: RektBull's signing service refused it: ${err.message}`);
     // A refusal is an answer: nothing was signed for it. With no earlier claim left unanswered, no request for it is

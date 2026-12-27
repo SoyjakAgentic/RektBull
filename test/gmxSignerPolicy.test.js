@@ -97,7 +97,7 @@ async function sendTerms(s, o) {
 }
 
 let intents = 0;
-const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, [kind]: body });
+const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, requested_at: o.requested_at || new Date().toISOString(), [kind]: body });
 const openReq = (s, o = {}) => base(s, 'open', {
   market: o.market || ETH, is_long: o.is_long ?? true, size_usd: String(o.size ?? 400), collateral_usdc: String(USDC(o.collateral ?? 100)),
   acceptable_price: String(o.acceptable ?? (PX * 10030n) / 10000n), execution_fee: String(o.fee ?? FEE),
@@ -319,6 +319,25 @@ test('it sends what it signs itself; sent again only as signed, and an open only
   assert.equal(rows.length, 1);
 });
 
+test('#260 review: a request is signed only within a minute of its claim; later, nothing is kept or sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
+  const closeReq = (o = {}) => base(s, 'close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }, o);
+  const { requested_at: _, ...unclaimed } = closeReq();
+  await assert.rejects(gmx.sign(unclaimed), refused('bad_request'), 'a close names when it was claimed');
+  await assert.rejects(gmx.sign({ ...closeReq(), requested_at: 'soon' }), refused('bad_request'));
+  // Claimed over a minute ago (the trade service's answer may have timed out, and its claim be given back since).
+  const late = closeReq({ intent: 'gmx:late-1', requested_at: new Date(Date.now() - gmx.SIGN_WITHIN_MS - 5000).toISOString() });
+  const before = s.sent.length;
+  await assert.rejects(gmx.sign(late), refused('request_expired'));
+  assert.equal(s.sent.length, before, 'nothing sent');
+  await assert.rejects(gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:late-1' }), refused('unknown_intent'), 'nothing kept for it');
+  // The same intent claimed afresh signs, at the same nonce.
+  const fresh = await gmx.sign(closeReq({ intent: 'gmx:late-1' }));
+  assert.equal(ethers.Transaction.from(rawOf(s, fresh)).nonce, GAS.nonce, 'at the nonce the late request would have used');
+});
+
 test('#255 review: one transaction per intent: asked again (its answer lost), the same one, never a second at the next nonce', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   await sendTerms(s);
@@ -399,7 +418,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
     const mix = g.bool(0.15);
     const req = {
       kind, account: mix && g.bool() ? other.account : own.account, subaccount: mix && g.bool() ? other.sub : own.sub, key_id: mix && g.bool() ? other.keyId : own.keyId,
-      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), [kind]: body,
+      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), requested_at: new Date().toISOString(), [kind]: body,
       gas: { ...GAS, nonce: g.odd(() => 0, [1, 5, -1]), gas_limit: kind === 'sweep' ? 21000 : g.odd(() => GAS.gas_limit, [50_000_000]), max_fee_per_gas: g.odd(() => GAS.max_fee_per_gas, ['1000000000000']) },
     };
     const where = `seed ${seed}, case ${i}: ${JSON.stringify(req).slice(0, 300)}`;

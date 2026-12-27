@@ -359,7 +359,10 @@ back) is sent again first while this one waits. A row the signing service refuse
 an earlier request for it went unanswered within the last 5 minutes (that one may still be signing). Past that, with
 nothing signed for it, the claim is given back too, as for a row left mid-signing. So no order holds the key's other
 orders behind it for good, and after Stop a close whose request went unanswered is never signed afresh: it waits out
-those minutes and is then failed as unsent. Only an open no longer pushed (its signal stale, or its grant ended) may
+those minutes and is then failed as unsent. Those minutes are safe because the signing service enforces them: each
+request names when it was claimed (`requested_at`, on the database's clock), and the signing service keeps (and so
+sends) nothing signed more than a minute after that (`request_expired`), so a request held up there can't sign once its
+claim may have been given back, or the order moved to another key. Only an open no longer pushed (its signal stale, or its grant ended) may
 be replaced at its nonce, as above. The receipt gives GMX's
 order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
 execute a market order in full or cancel it, with its reason). An executed order and what follows from it (the copy's

@@ -311,7 +311,7 @@ async function gmxSetup(t) {
     s.termsAt = r.terms.issued_at;
   };
   let intents = 0;
-  s.base = (kind, body, gas = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, nonce: s.nonce, ...gas }, purpose: 'audit', intent: `audit:${++intents}`, [kind]: body });
+  s.base = (kind, body, gas = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, nonce: s.nonce, ...gas }, purpose: 'audit', intent: `audit:${++intents}`, requested_at: new Date().toISOString(), [kind]: body });
   return s;
 }
 
