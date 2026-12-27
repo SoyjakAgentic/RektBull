@@ -189,7 +189,7 @@ function trigger({ ctx, wallet, isLong, kind, price, sizeUsd, slip, fee }) {
  * take_profit?, stop_loss? }. `fitLeverage` lowers a leverage above the most allowed to it instead of refusing. The wallet sends one ExchangeRouter.multicall: the execution fees to GMX's order vault,
  * the USDC collateral to it, the market order, and any take-profit or stop-loss.
  */
-async function open(wallet, body = {}, { fitLeverage = false } = {}) {
+async function open(wallet, body = {}, { fitLeverage = false, stopWithinRoom = false } = {}) {
   const side = body.side;
   if (side !== 'long' && side !== 'short') refuse('bad_side', 'Pick long or short.');
   const isLong = side === 'long';
@@ -220,7 +220,19 @@ async function open(wallet, body = {}, { fitLeverage = false } = {}) {
     acceptablePrice: acceptable(isLong ? m.max_price : m.min_price, isLong, slip), fee: inc.fee,
   })];
   if (body.take_profit) orders.push(trigger({ ctx, wallet, isLong, kind: 'take_profit', price: body.take_profit, sizeUsd, slip, fee: dec.fee }));
-  if (body.stop_loss) orders.push(trigger({ ctx, wallet, isLong, kind: 'stop_loss', price: body.stop_loss, sizeUsd, slip, fee: dec.fee }));
+  if (body.stop_loss) {
+    const stop = trigger({ ctx, wallet, isLong, kind: 'stop_loss', price: body.stop_loss, sizeUsd, slip, fee: dec.fee });
+    // A copy's stop-loss (gmx/copy.js) checked again on this read of GMX's settings, at the leverage this order opens at:
+    // the copy worked out its room on an earlier read, and GMX may have raised the market's minimum collateral since
+    // (the #260 review). One past where GMX liquidates first is refused, never sent.
+    const room = stopWithinRoom ? stopRoomPct(s, lev) : null;
+    if (room !== null) {
+      const mid = (m.min_price + m.max_price) / 2n;
+      const away = Number(((isLong ? mid - stop.numbers.triggerPrice : stop.numbers.triggerPrice - mid) * 1000000n) / mid) / 10000;
+      if (!(away <= room)) refuse('stop_past_liquidation', `GMX would liquidate this copy (${lev}×) within a ${Math.max(room, 0).toFixed(2)}% move, before its ${away.toFixed(2)}% stop-loss: GMX's settings changed as it was prepared. Try again.`, 409);
+    }
+    orders.push(stop);
+  }
 
   const value = orders.reduce((n, o) => n + o.numbers.executionFee, 0n);
   const w = await chain.wallet(wallet);

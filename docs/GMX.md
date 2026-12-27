@@ -203,7 +203,8 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   leverage cap less 1%, for GMX's minimum collateral and fees; and brought in, for that market at the leverage the copy
   opens at (once lowered to the market's), to trigger before GMX would liquidate it: under 100 / leverage less GMX's
   minimum collateral factor there less 0.5% for its fees, `orders.stopRoomPct`; a copy whose stop-loss can't come before
-  liquidation at all is refused). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
+  liquidation at all is refused; the order builder checks the stop-loss again on its own read of GMX's settings, and
+  refuses one GMX's liquidation would now come before). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
   their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
   can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
   that market and side, within a day.

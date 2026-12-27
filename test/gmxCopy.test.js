@@ -218,7 +218,19 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
     const fitted = await copy.prepare(acct, openSig.id);
     assert.deepEqual([fitted.summary.leverage, fitted.copy.stop_loss_pct], [9, 0.61]);
   } finally { chainState.uints[btcMcf] = wasMcf; }
-  await copy.update(acct, follow.id, { stop_loss_pct: null });
+  // Checked again on the order builder's own read of GMX's settings (the #260 review): GMX raises BTC's minimum
+  // collateral to 10% between the copy's read and the builder's, which still opens it at 5×, where GMX now liquidates
+  // after a 9.5% move: the copy's 10% stop-loss would come too late, so it's refused, never sent.
+  await copy.update(acct, follow.id, { max_leverage: 5, stop_loss_pct: 10 });
+  const gmxChain = require('../src/gmx/chain');
+  const settings = gmxChain.settings;
+  let reads = 0;
+  gmxChain.settings = async (...a) => { const r = await settings.apply(gmxChain, a); if (++reads === 1) chainState.uints[btcMcf] = 10n ** 29n; return r; };
+  try {
+    await refused(copy.prepare(acct, openSig.id), 'stop_past_liquidation');
+  } finally { gmxChain.settings = settings; chainState.uints[btcMcf] = wasMcf; }
+  assert.equal((await copy.prepare(acct, openSig.id)).copy.stop_loss_pct, 10, 'with no change between the reads, it\'s prepared');
+  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: null });
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
   // Read again before preparing: a trader who has closed (not yet read by the worker) isn't copied, nor one unread.

@@ -498,7 +498,8 @@ async function prepare(account, id, input = {}) {
     market: s.market, side, collateral: String(input.collateral ?? f.collateral_usdc), leverage: lev,
     ...(sl ? { stop_loss: priceText(m.price * (s.is_long ? 1 - sl / 100 : 1 + sl / 100)) } : {}),
   };
-  const out = await orders.open(account.wallet, body, { fitLeverage: true });
+  // The stop-loss checked again against the room on the builder's own read of GMX's settings (the #260 review).
+  const out = await orders.open(account.wallet, body, { fitLeverage: true, stopWithinRoom: true });
   return {
     ...out,
     copy: {
