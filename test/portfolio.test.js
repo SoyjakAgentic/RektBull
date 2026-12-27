@@ -15,7 +15,7 @@ const explorer = require('../src/providers/explorer');
 const rpc = require('../src/providers/rpc');
 const prices = require('../src/providers/prices');
 const approvals = require('../src/services/approvals');
-const positions = require('../src/yield/positions');
+const positions = require('../src/defi/positions');
 const pf = require('../src/services/portfolio');
 const cache = require('../src/lib/cache');
 

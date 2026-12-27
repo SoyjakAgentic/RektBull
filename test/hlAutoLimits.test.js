@@ -25,7 +25,6 @@ Object.assign(process.env, {
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_AUTO_ENABLED: 'true', KMS_HL_AGENT_KEY_RING: RING, KMS_AGENT_WRAP_KEY: WRAP_KEY, HL_COPY_ENABLED: 'true',
   HL_BUILDER_ADDRESS: '0x' + 'b1'.repeat(20), HL_BUILDER_FEE_TENTHS_BPS: '10',
 });
-require('../src/providers/llama').protocols = async () => [];
 const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');

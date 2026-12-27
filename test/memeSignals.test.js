@@ -38,7 +38,7 @@ test('the rules: what passes, and why the rest don\'t', () => {
   assert.match(why({ change_1h_pct: 80 }), /last hour/);
   assert.match(why({ change_1h_pct: -25 }), /last hour/);
   assert.match(why({ change_24h_pct: 500 }), /up too far/);
-  // The warning signs its trading shows (discover.poolSignals): down 60% or more in 24 hours.
+  // The warning signs its trading shows (tokenSignals.poolSignals): down 60% or more in 24 hours.
   assert.match(why({ change_24h_pct: -70 }), /Down 70%/);
   // A higher score: more turnover and more buying pressure.
   assert.ok(signals.screen(pool({ volume_24h_usd: 1200000 }), S, NOW).score > ok.score);
@@ -84,8 +84,8 @@ test('a run, proposals, acting on one, and the scorecard', { skip: !DB && 'set T
     [OLD]: pool({ symbol: 'OLD', created_at: at(24 * 400) }), [SOL]: pool({ symbol: 'SOLY', created_at: at(200), volume_24h_usd: 650000 }),
   };
   dex.pairs = async (chain, tokens) => Object.fromEntries(tokens.filter(x => stats[x]).map(x => [x, stats[x]]));
-  const discover = require('../src/services/discover');
-  discover.flags = async ({ token }) => (token === C
+  const tokenSignals = require('../src/services/tokenSignals');
+  tokenSignals.flags = async ({ token }) => (token === C
     ? { flags: [{ level: 'bad', text: 'Flagged as a honeypot: buyers may not be able to sell', source: 'GoPlus' }], facts: {}, source: 'GoPlus token security (cached for 6 hours)' }
     : { flags: [{ level: 'ok', text: 'None of GoPlus\'s red flags', source: 'GoPlus' }], facts: { buy_tax_pct: 0, sell_tax_pct: 0 }, source: 'GoPlus token security (cached for 6 hours)' });
   require('../src/services/launchSafety').check = async ({ token }) => {

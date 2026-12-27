@@ -108,7 +108,7 @@ async function portfolio(walletIn) {
   return cached(`portfolio:${wallet}`, 300, async () => {
     const [chainsR, positionsR, approvalsR] = await Promise.all([
       Promise.allSettled(CHAINS.map(c => chainHoldings(c, wallet))),
-      within(require('../yield/positions').read(wallet), 'Reading DeFi positions').then(v => ({ ok: true, v }), err => ({ ok: false, err })),
+      within(require('../defi/positions').read(wallet), 'Reading DeFi positions').then(v => ({ ok: true, v }), err => ({ ok: false, err })),
       within(approvals.preview(wallet), 'The approval check').then(v => ({ ok: true, v }), err => ({ ok: false, err })),
     ]);
     const notRead = [];

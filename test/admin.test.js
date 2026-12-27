@@ -49,16 +49,14 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal(old.body.error, 'sign_in_again', 'a change needs a sign-in from the last 15 minutes');
   const ov = await call('GET', '/v1/admin/overview', null, stale);
   assert.equal(ov.status, 200, 'reading is fine with an older sign-in');
-  assert.deepEqual(ov.body.stops.map(s => [s.id, s.on]), [['auto_trading', false], ['auto_yield', false]]);
-  assert.equal(ov.body.prices.products.find(p => p.id === 'yield_move').editable.length, 0, 'the yield fee is fixed');
-  assert.equal(ov.body.agents.length, 16);
+  assert.deepEqual(ov.body.stops.map(s => [s.id, s.on]), [['auto_trading', false]]);
+  assert.equal(ov.body.agents.length, 14);
   assert.match(await page('/admin'), /<meta name="robots" content="noindex">/);
 
   /* ── prices: checked, logged, and everywhere at once ── */
   assert.equal((await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900 })).status, 400, 'a reason is required');
   assert.match((await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: -1, reason: 'oops' })).body.message, /from \$0 to \$1,000/);
   assert.match((await call('PUT', '/v1/admin/prices/contract_audit', { points: 3, reason: 'try' })).body.message, /only price_cents/);
-  assert.match((await call('PUT', '/v1/admin/prices/yield_move', { fee_bps: 5, reason: 'try' })).body.message, /audited Yield Router/);
   assert.match((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, pro_fee_bps: 500, reason: 'try' })).body.message, /Safety Pro fee can't be more/);
 
   const set = await call('PUT', '/v1/admin/prices/contract_audit', { price_cents: 4900, reason: 'launch offer' });
