@@ -79,7 +79,7 @@ async function acquire(p, req, runId) {
     const resource = resourceOf(req);
     const reqs = x402.requirements(p, resource);
     const accepted = await x402.accept(header, reqs);
-    return { method: 'x402', payer: accepted.payer, commit: accepted.settle, rollback: async () => {}, undo: { kind: 'x402', requirements: reqs }, payment: header };
+    return { method: 'x402', payer: accepted.payer, commit: accepted.settle, rollback: async () => {} };
   }
   const acct = req.account;
   if (!acct) return null;
@@ -115,7 +115,7 @@ async function acquire(p, req, runId) {
     } else if (rail === 'credits') {
       try {
         await credits.spend(acct.id, p.price_cents, 'run', `run:${runId}`);
-        return { method: 'credits', commit: async () => {}, rollback: () => credits.refund(acct.id, p.price_cents, runId), undo: { kind: 'credits', account: acct.id, cents: p.price_cents } };
+        return { method: 'credits', commit: async () => {}, rollback: () => credits.refund(acct.id, p.price_cents, runId) };
       } catch (err) {
         if (!(err instanceof credits.InsufficientCredits)) throw err;
       }
@@ -126,20 +126,9 @@ async function acquire(p, req, runId) {
 
 /**
  * record(input) chooses what of the input is kept with the run (default: all
- * of it). The pre-sign check keeps only the method and chain, not what was
- * being signed or where.
+ * of it).
  */
-/** Paid runs that are an AI agent of their own: refused, before any charge, while an admin has it switched off. */
-const AGENT_OF = { contract_audit: 'contract_audit' };
-
-/**
- * background: true for a run that takes minutes (the contract audit). It's charged and queued here, answered at
- * once (202, with the run's id), run on the worker (payments/backgroundRuns.js, its runner named there), and read
- * back with GET /v1/runs/:id. A failed run is given back there, the same as here; an x402 payment is settled there,
- * only after the run succeeds. Only a charge that says how to give itself back (undo) can be queued; any other is
- * run here as before.
- */
-function paidRoute(productId, { validate, run, record = input => input, background = false }) {
+function paidRoute(productId, { validate, run, record = input => input }) {
   product(productId); // an unknown product fails when the route is made, not on its first request
   return async (req, res) => {
     const p = product(productId); // read on each request: an admin may have changed the price
@@ -150,12 +139,6 @@ function paidRoute(productId, { validate, run, record = input => input, backgrou
     }
     const input = validate(req);
     if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-    if (AGENT_OF[productId]) {
-      try { await require('../admin/agentStates').refuseIfOff(AGENT_OF[productId]); } catch (err) {
-        if (err.code === 'agent_paused') return res.status(503).json({ error: 'agent_paused', message: err.message });
-        throw err;
-      }
-    }
 
     const runId = crypto.randomUUID();
     let charge;
@@ -170,7 +153,7 @@ function paidRoute(productId, { validate, run, record = input => input, backgrou
         await giveBackAllowance(subject, k);
         return res.status(429).json({ error: 'free_limit', message: `${p.title} is free up to ${FREE_RUNS.per_ip_per_day} a day from one connection. Try again tomorrow.` });
       }
-      charge = { method: 'free', commit: async () => {}, rollback: async () => { await giveBackAllowance(subject, k); await giveBackAllowance(ip, k); }, undo: { kind: 'free', subjects: [subject, ip], key: k } };
+      charge = { method: 'free', commit: async () => {}, rollback: async () => { await giveBackAllowance(subject, k); await giveBackAllowance(ip, k); } };
     }
     try {
       if (!charge) charge = await acquire(p, req, runId);
@@ -184,18 +167,6 @@ function paidRoute(productId, { validate, run, record = input => input, backgrou
     }
 
     const priced = charge.method === 'credits' || charge.method === 'x402';
-    if (background && charge.undo) {
-      await db.query(
-        `INSERT INTO runs (id, account_id, product, payment_method, price_cents, input, x402_payer, status, undo, x402_payment)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8, $9)`,
-        [runId, req.account?.id || null, p.id, charge.method, priced ? p.price_cents : 0, JSON.stringify(input), charge.payer || null, JSON.stringify(charge.undo), charge.payment || null],
-      );
-      return res.status(202).json({
-        status: 'queued',
-        message: `${p.title} started. It takes a few minutes: read it back at the poll address. ${charge.method === 'x402' ? 'Your payment is settled only if it succeeds.' : 'If it fails, it is given back.'}`,
-        run: { id: runId, status: 'queued', poll: `/v1/runs/${runId}`, paid_with: charge.method, ...(priced ? { price_cents: p.price_cents } : {}) },
-      });
-    }
     await db.query(
       'INSERT INTO runs (id, account_id, product, payment_method, price_cents, input, x402_payer) VALUES ($1, $2, $3, $4, $5, $6, $7)',
       [runId, req.account?.id || null, p.id, charge.method, priced ? p.price_cents : 0, JSON.stringify(record(input)), charge.payer || null],

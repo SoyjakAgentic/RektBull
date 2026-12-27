@@ -1,5 +1,5 @@
 /**
- * Telegram Bot API calls for Group Guard (the alert channel's sendMessage is
+ * Telegram Bot API calls for Channel Poster, perps and the Mini App (the alert channel's sendMessage is
  * in src/alerts/transports.js). Every call is counted by providers/usage.
  * Messages are plain text: nothing from a group is ever parsed as markup.
  */

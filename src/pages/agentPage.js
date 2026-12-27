@@ -17,53 +17,6 @@ const esc = seo.esc;
 const slugOf = id => id.replace(/_/g, '-');
 
 const PAGES = {
-  wallet_checkup: {
-    title: 'Free Crypto Wallet Checkup Agent, Every Week | RektBull',
-    description: 'An AI agent that checks your wallet every week for free: risky approvals, unclaimed rewards, idle stablecoins and DAO votes, each with its source.',
-    lead: 'your wallet, checked every week',
-    checks: [
-      ['Approvals worth revoking, on six chains, and how much each could take', 'Chain explorers (GoPlus when they can\'t give the whole history); each approval\'s current state read onchain'],
-      ['Airdrops and rewards you haven\'t claimed', 'Merkl, and the airdrops RektBull adds; each verified onchain'],
-      ['Stablecoins and ETH sitting idle, and what lending venues pay', 'Aave v3, Compound v3 and Spark contracts, read onchain'],
-      ['DAO votes your wallet can cast', 'Snapshot, and onchain governors'],
-    ],
-    faq: [
-      ['Is the wallet checkup agent free?', 'Yes. Sign in with your wallet (free, and it moves nothing), switch the agent on, and it runs every week, or every day if you prefer. The result goes to Telegram, email or your browser.'],
-      ['Does it need my seed phrase or private key?', 'No, never. It reads public onchain data for your wallet address. Anything that needs a transaction, like revoking an approval, is prepared for your own wallet to sign. Anyone asking for a seed phrase is a scammer.'],
-      ['What does "nothing found" mean?', 'Nothing in the sources checked, not nothing anywhere. A part that couldn\'t be checked is named in the alert, with the reason.'],
-    ],
-  },
-  wallet_guardian: {
-    title: 'Crypto Wallet Monitoring Agent: Approval Alerts | RektBull',
-    description: 'An AI agent that watches up to 3 wallets for new risky approvals, flagged or upgraded spenders and stablecoin depegs, and alerts you with each source.',
-    lead: 'alerts the day your wallet is at risk',
-    checks: [
-      ['A new token or NFT approval rated medium risk or worse', 'Chain explorers and GoPlus; ratings from RektBull\'s approval checks'],
-      ['A contract you approved gets flagged', 'GoPlus address and contract checks'],
-      ['A contract you approved had its code replaced', 'The contract\'s EIP-1967 implementation slot, read onchain'],
-      ['A stablecoin you hold goes off its peg', 'DefiLlama prices; your balance read onchain'],
-    ],
-    faq: [
-      ['How often does it check my wallet?', 'Every 12 or 24 hours, as you choose, for up to 3 wallets. Each new risk is alerted once, with the reasons and their sources.'],
-      ['Can it stop a drainer?', 'It can\'t sign or move anything, so it can\'t stop a transaction. It tells you about risky approvals so you can revoke them from your own wallet, ideally before a drainer uses them. To check a transaction before you sign it, use the RektBull extension.'],
-      ['What does it cost?', 'It\'s part of Safety Pro: {{price:pro_30d}} for 30 days or {{price:pro_365d}} for a year, paid in crypto. Nothing renews automatically.'],
-    ],
-  },
-  claim_assistant: {
-    title: 'Airdrop Checker Agent: Unclaimed Reward Alerts | RektBull',
-    description: 'An AI agent that re-checks your wallet for unclaimed airdrops and Merkl rewards, each verified onchain, and tells you when something new can be claimed.',
-    lead: 'money you\'re owed, found for you',
-    checks: [
-      ['Rewards from Merkl incentive campaigns (Uniswap, Aave, Morpho, Euler and many more)', 'Merkl\'s API; each proof checked against the distributor\'s root onchain'],
-      ['Airdrops RektBull has added', 'Each airdrop\'s published Merkle tree, verified onchain'],
-      ['Whether a reward token is worth claiming', 'GoPlus token flags; DefiLlama prices'],
-    ],
-    faq: [
-      ['Is the airdrop checker free?', 'Yes. Checking is free, and claiming on the project\'s own site is free. If you claim through RektBull, {{fee:airdrop_claim}} of what arrives{{profee_note:airdrop_claim}} goes to RektBull in a separate transfer you sign with the claim.'],
-      ['Will it claim for me?', 'No. It tells you what can be claimed and prepares the claim for your own wallet to sign. Nothing moves without your signature.'],
-      ['Someone sent me a link to claim an airdrop. Is it real?', 'Treat it as a scam until proven otherwise: fake claim pages are the most common way wallets are drained. RektBull never sends claim links in DMs; check from rektbull.com or the project\'s own site, typed in yourself.'],
-    ],
-  },
   token_watch: {
     title: 'Token Rug Alert Agent: Daily Honeypot Checks | RektBull',
     description: 'An AI agent that re-checks up to 10 tokens every day: can it still be sold, did its tax or owner powers change, did GoPlus flag it. Alerts with sources.',
@@ -177,23 +130,6 @@ const PAGES = {
       ['Which chains and what does it cost?', 'Ethereum, Base, Arbitrum, Optimism, Polygon, BNB Chain and Solana. The agent is part of Safety Pro; a single launch check is {{points:launch_check}} free points or {{price:launch_check}} on the Safety page.'],
     ],
   },
-  group_guard: {
-    title: 'Telegram Anti-Scam Bot for Crypto Groups | RektBull',
-    description: 'A free Telegram bot for crypto groups: removes known phishing links, warns about fake sites and contracts, and flags admin impersonators. Every warning sourced.',
-    lead: 'scams caught in your Telegram group',
-    checks: [
-      ['Every link posted: is it a known phishing site?', 'GoPlus phishing site list'],
-      ['A link that looks like your official site but isn\'t', 'Your official sites, set by your admins; the link\'s domain compared letter by letter'],
-      ['A contract address that isn\'t your official one, posted as "the contract" or "CA"', 'Your official contracts, set by your admins'],
-      ['A token posted on your chains that can\'t be sold, or whose owner can change balances', 'GoPlus token security'],
-      ['A member whose name copies an admin\'s, or who calls themselves support or admin', 'Telegram\'s list of the group\'s admins; look-alike letters (0 for o, Cyrillic а for a) matched'],
-    ],
-    faq: [
-      ['How do I add Group Guard to my group?', 'Add RektBull\'s bot to the group as an admin with the "Delete messages" right, then set your official site and contract with /official_site and /official_contract. /guard shows the settings, and only your group\'s admins can change them.'],
-      ['Does it read or store our messages?', 'It reads messages posted in the group to check their links and addresses, and stores no message text and no record of who said what: only the group\'s settings and daily counts of what it did.'],
-      ['What does it cost?', 'It\'s free. Each group has daily limits on replies and checks, so it can never flood a chat; plans for very large groups may come later, paid in crypto.'],
-    ],
-  },
   channel_poster: {
     title: 'Telegram Channel Post Drafts for Crypto Projects | RektBull',
     description: 'Free drafts for your crypto project\'s Telegram channel: hacks on your chains, your DAO\'s votes, new reward campaigns. Sourced, and posted only when you approve.',
@@ -207,24 +143,6 @@ const PAGES = {
       ['How do I set up Channel Poster?', 'Start RektBull\'s bot in a private chat (Telegram only lets a bot message people who started it), then add it to your channel as an admin with "Post messages". Choose topics with /poster_topics, and set your chains, Snapshot space and protocol. Drafts then arrive in that private chat.'],
       ['Does it post without asking?', 'No. Every draft waits for an admin of the channel to tap Post; Skip drops it, and a draft left for 3 days expires. Each item is drafted once.'],
       ['What does it cost?', 'It\'s free. Each post ends with the source of its facts; the drafts carry no advice, no prices to buy at and no promised returns.'],
-    ],
-  },
-  contract_audit: {
-    title: 'Smart Contract Audit Tool: Slither, First Pass | RektBull',
-    description: 'A first-pass smart contract audit: Slither\'s detectors, checklist patterns, known compiler bugs and owner powers, in plain English, every flag sourced.',
-    lead: 'a first-pass review of any verified contract',
-    checks: [
-      ['Reentrancy, unchecked transfers, uninitialized storage, shadowing and ~100 more patterns in the compiled contract', 'Slither, run on the contract compiled with the solc version it was verified with'],
-      ['tx.origin checks, chain data used as randomness, delegatecall, unchecked calls, unprotected initializers', 'Pattern checks from an audit checklist, in the contract\'s own code'],
-      ['ERC-4626 share inflation, and accounting that breaks with fee-on-transfer tokens', 'Pattern checks in the contract\'s own code'],
-      ['Who can mint, pause, blacklist, set fees, upgrade or withdraw', 'Owner-only functions found in the code'],
-      ['Known bugs in the compiler version it was built with, and whether their conditions hold', 'The Solidity team\'s bug list'],
-      ['Comments written to steer an automated reviewer', 'Pattern check; reported, never followed'],
-    ],
-    faq: [
-      ['Is this a full smart contract audit?', 'No. It\'s a first pass: Slither\'s findings and the checklist patterns are flags for a person to confirm by reading the code at their lines, and some are false positives. It doesn\'t find business-logic flaws, price manipulation or economic attacks, and it never calls a contract safe.'],
-      ['Which contracts can it review?', 'Contracts with verified source on Ethereum, Base, Arbitrum, Optimism, Polygon or BNB Chain. A proxy\'s verified implementation is reviewed with it. Unverified code can\'t be reviewed, and that alone is a reason for caution.'],
-      ['What does it cost, and what if it fails?', '{{price:contract_audit}} an audit, with a downloadable PDF report, from credits or by x402. If the analyzer can\'t run, the audit is refused and nothing is charged. The plain-English summary is written by AI from the findings only; it never adds or confirms one.'],
     ],
   },
   trading_agent: {
@@ -247,20 +165,7 @@ const PAGES = {
 
 /** The agents that have a page, with their slug. */
 /** Agents for communities: they run in a group, not for one account. */
-const COMMUNITY = {
-  group_guard: () => {
-    const add = require('../services/groupGuard').addLink();
-    return {
-      id: 'group_guard', name: 'Group Guard', plan: 'free', price: 'Free', community: true,
-      does: 'A Telegram bot for crypto groups. It checks every link and contract address posted, removes known phishing links and requests for a wallet\'s private key or recovery phrase (the fake migration and verification scams), warns about look-alike sites and fake contracts, and flags members whose names copy an admin\'s.',
-      alerts: 'In the group itself, as a reply to the message, with the source.',
-      schedules: [{ label: 'On every message' }],
-      desk: add ? { name: 'Telegram', href: add } : { name: 'AI agents', href: '/agents#communities' },
-      action: add ? { text: 'Add it to your group', href: add } : { text: 'Opening soon', href: '/agents#communities' },
-      where: 'In your Telegram group, as RektBull\'s bot, made an admin with the "Delete messages" right',
-    };
-  },
-};
+const COMMUNITY = {};
 
 COMMUNITY.channel_poster = () => {
   const add = require('../services/channelPoster').addLink();
@@ -274,16 +179,6 @@ COMMUNITY.channel_poster = () => {
     where: 'In your Telegram channel, as RektBull\'s bot, made an admin with the "Post messages" right',
   };
 };
-
-COMMUNITY.contract_audit = () => ({
-  id: 'contract_audit', name: 'Contract Audit', plan: 'paid', price: '{{price:contract_audit}} an audit, with a downloadable PDF report (credits or x402)', offer_usd: '{{usd:contract_audit}}',
-  does: 'A first-pass security review of a verified contract, and a proxy\'s implementation with it: Slither\'s ~100 detectors on the contract compiled as it was verified, checks from an audit checklist, the compiler\'s known bugs and who holds power over it, explained in plain English.',
-  alerts: 'The review, on the page, when it\'s done (usually under a few minutes).',
-  schedules: [{ label: 'When you ask' }],
-  desk: { name: 'Safety', href: '/safety#audit-card' },
-  action: { text: 'Audit a contract', href: '/safety#audit-card' },
-  where: 'On the Safety page; Slither runs in RektBull\'s own analyzer service',
-});
 
 const everyPage = () => [
   ...AGENTS.filter(a => PAGES[a.id]).map(a => ({ id: a.id, slug: slugOf(a.id), name: a.name })),
@@ -347,7 +242,7 @@ function page(slug, base) {
       <h2>What it never does</h2>
       <ul class="rules">
         <li><strong>It never asks for your seed phrase or private key.</strong> Nobody legitimate ever does.</li>
-        <li><strong>It never signs or moves your money${c.community ? ', and never DMs anyone' : ''}.</strong> ${c.community ? 'It only reads what is posted in the group, and stores no message text.' : a.id === 'contract_audit' ? 'It reads published source code; nothing in the contract is run, and nothing is sent from your wallet.' : a.id === 'trading_agent' ? 'It trades only within the limits your wallet signed onchain, and only back to your wallet.' : 'Anything that needs a transaction is prepared for your own wallet to sign.'}</li>
+        <li><strong>It never signs or moves your money${c.community ? ', and never DMs anyone' : ''}.</strong> ${c.community ? 'It only reads what is posted in the group, and stores no message text.' : a.id === 'trading_agent' ? 'It trades only within the limits your wallet signed onchain, and only back to your wallet.' : 'Anything that needs a transaction is prepared for your own wallet to sign.'}</li>
         <li><strong>It never makes facts up.</strong> AI may write a summary, but only from facts that name their source; it never fills a gap with a guess.</li>
         <li><strong>It never calls anything safe.</strong> A clean result means nothing was found in the sources checked.</li>
       </ul>

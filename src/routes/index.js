@@ -13,7 +13,6 @@ const { paidRoute, takeAllowance } = require('../payments/gate');
 const services = require('../admin/services'); // admin-paused services (pausing never blocks a way out)
 const points = require('../payments/points');
 const { product: productOf } = require('../payments/catalog');
-const approvals = require('../services/approvals');
 const dd = require('../services/dueDiligence');
 const claude = require('../ai/claude');
 const usage = require('../providers/usage');
@@ -64,7 +63,7 @@ router.post('/v1/auth/verify', async (req, res) => {
 });
 
 // Link the other kind of wallet to the signed-in account: it signs a link message, like a sign-in.
-// Not from an extension token: only a full sign-in can change the account's wallets.
+// Not from a Telegram Mini App token: only a full sign-in can change the account's wallets.
 const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to change your wallets.' }) : next());
 router.post('/v1/auth/link/nonce', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.createChallenge({ address: req.body?.address, chainId: req.body?.chain_id, kind: req.body?.kind, linkAccountId: req.account.id }));
@@ -273,57 +272,11 @@ router.post('/v1/tokens/report', paidRoute('token_report', {
   run: input => dd.fullReport(input),
 }));
 
-// ── Contract Audit: a first-pass review of a verified contract, with Slither in the analyzer service ──
-const contractAudit = require('../services/contractAudit');
-// It takes minutes, so it runs on the worker (payments/backgroundRuns.js): charged and queued here, answered at once
-// with 202 and the run's id, read back at GET /v1/runs/:id. `run` below is used only for a charge that can't be queued.
-router.post('/v1/contracts/audit', paidRoute('contract_audit', {
-  background: true,
-  validate: req => contractAudit.parse(req.body),
-  // Kept by run id, so the PDF report can be downloaded later by whoever holds the run id (the buyer).
-  run: async (input, req, { runId }) => {
-    const result = await contractAudit.run(input);
-    await contractAudit.saveReport(runId, req.account?.id || null, input, result);
-    return { ...result, report_pdf: `/v1/contracts/audit/${runId}/report.pdf` };
-  },
-}));
-// A paid run that runs on the worker: queued, running, then its result (or why it failed, and that it was given back).
-router.get('/v1/runs/:id', async (req, res) => {
-  const r = await require('../payments/backgroundRuns').read(req.params.id, req.account);
-  if (!r) return res.status(404).json({ error: 'not_found', message: 'No run with that id for this account.' });
-  res.json(r);
-});
-router.get('/v1/contracts/audit/:runId/report.pdf', async (req, res, next) => {
-  try {
-    const r = await contractAudit.report(req.params.runId);
-    if (!r) return res.status(404).json({ error: 'not_found', message: 'No completed audit with that report id.' });
-    const pdf = await require('../pages/auditPdf').render(r.result, { runId: req.params.runId, paidWith: r.paid_with });
-    res.set('content-type', 'application/pdf').set('content-disposition', `attachment; filename="rektbull-audit-${r.chain}-${r.address}-${String(r.created_at.toISOString()).slice(0, 10)}.pdf"`).set('cache-control', 'private, max-age=3600').send(pdf);
-  } catch (err) { next(err); }
-});
-
 // ── Launch Safety: was a new token's supply bundled at launch, and are the bundlers selling? ──
 const launchSafety = require('../services/launchSafety');
 router.post('/v1/launch/check', paidRoute('launch_check', { validate: req => launchSafety.parse(req.body), run: input => launchSafety.check(input) }));
 
-// ── Approval cleanup: a free preview (how many, how much at risk), then the paid cleanup ──
 const { FREE_LIMITS } = require('../payments/freeLimits');
-const PREVIEWS_PER_DAY = FREE_LIMITS.approval_preview;
-
-router.post('/v1/approvals/preview', async (req, res) => {
-  const input = approvals.parseOwner(req.body);
-  if (input.error) return res.status(400).json({ error: 'bad_request', message: input.error });
-  const [subject, limit] = req.account ? [`account:${req.account.id}`, PREVIEWS_PER_DAY.account] : [require('../privacy/ipKey').ipSubject(req.ip), PREVIEWS_PER_DAY.anonymous];
-  if (!(await takeAllowance(subject, 'approval_preview', limit))) {
-    return res.status(429).json({ error: 'daily_limit', message: `Free previews are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
-  }
-  res.json(await approvals.preview(input.owner, { refresh: input.refresh }));
-});
-
-router.post('/v1/approvals/cleanup', paidRoute('approval_cleanup', {
-  validate: req => approvals.parseOwner(req.body),
-  run: input => approvals.cleanup(input.owner, { refresh: input.refresh }),
-}));
 
 // ── Find money: airdrops and unclaimed rewards (checking is free; claims carry a share as their fee) ──
 const claims = require('../services/claims');
@@ -517,14 +470,14 @@ router.post('/v1/newsletter/unsubscribe', async (req, res) => {
   res.status(ok ? 200 : 400).json(ok ? { ok: true } : { error: 'bad_link', message: 'That unsubscribe link isn\'t valid.' });
 });
 
-// ── Home: what a pasted address is, and a wallet's free checks from every desk at once ──
+// ── Home: what a pasted address is ──
 const home = require('../services/home');
-const HOME_LIMITS = { lookup: FREE_LIMITS.home_lookup, checkup: FREE_LIMITS.home_checkup };
+const HOME_LIMITS = { lookup: FREE_LIMITS.home_lookup };
 const homeLimit = kind => async (req, res, next) => {
   const limits = HOME_LIMITS[kind];
   const [subject, limit] = req.account ? [`account:${req.account.id}`, limits.account] : [require('../privacy/ipKey').ipSubject(req.ip), limits.anonymous];
   if (!env.databaseUrl || await takeAllowance(subject, `home_${kind}`, limit)) return next();
-  res.status(429).json({ error: 'daily_limit', message: `Free ${kind === 'lookup' ? 'lookups' : 'checkups'} are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
+  res.status(429).json({ error: 'daily_limit', message: `Free lookups are limited to ${limit} a day${req.account ? '' : ' without signing in (sign in for more)'}.` });
 };
 const homeCall = fn => async (req, res) => {
   try {
@@ -535,25 +488,6 @@ const homeCall = fn => async (req, res) => {
   }
 };
 router.post('/v1/lookup', validated(home.parseQuery), homeLimit('lookup'), homeCall(req => home.identify(req.input)));
-router.post('/v1/checkup', services.gate('checkup'), validated(claims.parseWallet), homeLimit('checkup'), homeCall(req => home.checkup(req.input.wallet, { accountId: req.account?.id || null })));
-
-// ── The risk monitor (Safety Pro) ──
-const monitor = require('../services/monitor');
-const monitorCall = fn => async (req, res) => {
-  try {
-    res.json(await fn(req));
-  } catch (err) {
-    if (err instanceof monitor.MonitorRefused) {
-      return res.status(err.status).json({ error: err.status === 402 ? 'safety_pro_required' : 'refused', message: err.message, ...(err.offer ? { offer: err.offer } : {}) });
-    }
-    throw err;
-  }
-};
-router.get('/v1/monitor', requireAuth, monitorCall(req => monitor.list(req.account.id)));
-router.post('/v1/monitor/wallets', requireAuth, monitorCall(req => monitor.watch(req.account.id, req.body || {})));
-router.delete('/v1/monitor/wallets/:id', requireAuth, monitorCall(req => monitor.unwatch(req.account.id, req.params.id)));
-router.get('/v1/monitor/alerts', requireAuth, monitorCall(async req => ({ alerts: await monitor.alerts(req.account.id, { unreadOnly: req.query.unread === '1' }) })));
-router.post('/v1/monitor/alerts/read', requireAuth, monitorCall(req => monitor.markRead(req.account.id, req.body?.ids)));
 
 // ── AI agents: each agent's switch, schedule and settings; the runs happen in the worker ──
 const myAgents = require('../services/myAgents');
@@ -622,6 +556,10 @@ const channelCall = fn => async (req, res) => {
     throw err;
   }
 };
+// The inbox: every alert raised for the account, newest first.
+const alertInbox = require('../alerts/inbox');
+router.get('/v1/alerts', requireAuth, async (req, res) => res.json({ alerts: await alertInbox.alerts(req.account.id, { unreadOnly: req.query.unread === '1' }), unread: await alertInbox.unread(req.account.id) }));
+router.post('/v1/alerts/read', requireAuth, async (req, res) => res.json(await alertInbox.markRead(req.account.id, req.body?.ids)));
 router.get('/v1/alerts/channels', requireAuth, channelCall(req => alertChannels.list(req.account.id)));
 router.post('/v1/alerts/channels/telegram', requireAuth, (req, res, next) => {
   // No blocks by default; an admin can set some (compliance/regions.js "telegram").
@@ -639,35 +577,15 @@ router.post('/v1/telegram/webhook', channelCall(req => alertChannels.telegramUpd
 // Links from emails: they land on the page with the outcome.
 router.get('/v1/alerts/confirm-email', async (req, res) => {
   const ok = await alertChannels.confirmEmail(req.query.code);
-  res.redirect(302, `/safety?email=${ok ? 'confirmed' : 'expired'}#monitor-card`);
+  res.redirect(302, `/safety?email=${ok ? 'confirmed' : 'expired'}#alerts-card`);
 });
 const unsubscribe = async (req, res) => {
   const ok = await alertChannels.unsubscribe(req.query.c, req.query.t);
   if (req.method === 'POST') return res.status(ok ? 200 : 400).json({ ok });
-  res.redirect(302, `/safety?email=${ok ? 'unsubscribed' : 'bad-link'}#monitor-card`);
+  res.redirect(302, `/safety?email=${ok ? 'unsubscribed' : 'bad-link'}#alerts-card`);
 };
 router.get('/v1/alerts/unsubscribe', unsubscribe);
 router.post('/v1/alerts/unsubscribe', unsubscribe); // one-click unsubscribe (RFC 8058)
-
-// ── The pre-sign check (the extension calls it before a wallet signs) ──
-const presign = require('../services/presign');
-router.post('/v1/presign/check', paidRoute('presign_check', {
-  validate: req => { try { return presign.parse(req.body); } catch (err) { if (err instanceof presign.PresignRefused) return { error: err.message }; throw err; } },
-  run: input => presign.check(input),
-  record: input => ({ method: input.method, chain_id: input.chainId }), // not what was signed, nor where
-}));
-
-// ── Linking the browser extension ──
-const extensionTokens = require('../auth/extensionTokens');
-router.post('/v1/extension/tokens', requireAuth, async (req, res) => {
-  if (req.account.scope) return res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to link the extension.' });
-  res.status(201).json(await extensionTokens.issue(req.account, req.body?.label));
-});
-router.get('/v1/extension/tokens', requireAuth, async (req, res) => res.json({ tokens: await extensionTokens.list(req.account.id) }));
-router.delete('/v1/extension/tokens/:jti', requireAuth, async (req, res) => {
-  const ok = await extensionTokens.revoke(req.account.id, req.params.jti);
-  res.status(ok ? 200 : 404).json(ok ? { ok } : { error: 'not_found' });
-});
 
 router.use(require('./trading'));
 router.use(require('./solanaOrders')); // stop-losses, take-profits and Meme Watch exits on Solana (the order program)

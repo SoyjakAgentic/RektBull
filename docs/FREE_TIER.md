@@ -18,9 +18,7 @@ that switch is the owner's. The per-IP request limit gives protective requests a
 so reads from one address never use it up (`src/app.js`).
 
 Results are cached (`lib/cache.js`):
-token scans 6 hours, market data 5 minutes, AI reports 1 hour, approval
-scans 15 minutes (shared by the free preview and the cleanup; a fresh scan
-can be asked for after revoking), GoPlus spender checks 24 hours and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
+token scans 6 hours, market data 5 minutes, AI reports 1 hour, and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
 
 **Check each provider's current free-plan limits and terms before launch.**
 Free plans change (Etherscan changed which chains its free plan covers in
@@ -28,20 +26,19 @@ Free plans change (Etherscan changed which chains its free plan covers in
 
 | Provider | Used for | Key | Fallback |
 |---|---|---|---|
-| Your RPC (e.g. Alchemy free plan) via `RPC_URLS_<CHAIN>` | Contract reads, deposit watching, current approvals (batched through Multicall3) | Yes | Next listed endpoint, then the public RPC |
+| Your RPC (e.g. Alchemy free plan) via `RPC_URLS_<CHAIN>` | Contract reads, deposit watching, balances (batched through Multicall3) | Yes | Next listed endpoint, then the public RPC |
 | Public RPCs (publicnode, mainnet.base.org, ...) | Same, last resort | No | — |
 | publicnode's keyless RPCs, for event logs (`eth_getLogs`) | The live launch feed: the launchpads' events on Base and BNB Chain, once every 10 seconds per chain while anyone watches, only the blocks since the last read (your `RPC_URLS_<CHAIN>` first) | No | The last good list stays up, saying why it couldn't be updated; with none yet, the card says so |
 | dRPC's, 1RPC's and a few other keyless RPCs, for logs filtered only by topics | The Wallet Tracker: two `eth_getLogs` per chain every 5 seconds while anyone follows a wallet (once a minute on a chain whose trades are pushed over `RPC_WS_<CHAIN>`), only the blocks since the last read (your `RPC_URLS_<CHAIN>` first; publicnode refuses these) | No | The chain keeps its place and the next read picks up what was missed; set your own `RPC_URLS_BSC` for production (docs/WALLET_TRACKER.md) |
-| Etherscan API V2 | Verified source, ABI, role logs, approval logs | Free key | Blockscout |
+| Etherscan API V2 | Verified source, ABI, role logs, token transfers | Free key | Blockscout |
 | Blockscout PRO API | Same, for chains Etherscan's free plan won't serve | Free key | The chain's public Blockscout |
 | Public Blockscout explorers (eth., base., arbitrum., optimism., polygon.blockscout.com) | Same, last resort; rate-limited | No | — (check marked "not checked") |
-| GoPlus | Honeypot, tax, owner-power flags, holders, LP locks; spender and address risk; the approval index, only when the explorer can't give a wallet's whole history (it saves GoPlus's free allowance) | No | Our own checks still run |
-| Telegram Bot API | Risk monitor alerts | Bot token (free) | The other channels |
+| GoPlus | Honeypot, tax, owner-power flags, holders, LP locks; its phishing site list | No | Our own checks still run |
+| Telegram Bot API | Agent alerts | Bot token (free) | The other channels |
 | Resend | Alert emails | Free plan, then pay per email (check current limits) | The other channels |
 | Web Push (browsers' own push services) | Browser notifications | VAPID keys (free) | The other channels |
-| Your RPC / public RPC: `eth_simulateV1` | Pre-sign simulation (what would leave the wallet) | No | "Not checked: simulation"; the decoded request is still checked |
-| openchain signature database | Names of functions the pre-sign check doesn't decode (labels only) | No | The raw selector |
-| DefiLlama | Prices for trading and for the value at risk in approval cleanup | No | "Not priced", never guessed |
+| Your RPC / public RPC: `eth_simulateV1` | Find money's claim simulation (what the claim delivers, so its fee is a share of it) | No | The claim isn't prepared |
+| DefiLlama | Prices for trading and portfolio values | No | "Not priced", never guessed |
 | 0x | Buy-then-sell honeypot test, taxes (EVM) | Free key | GoPlus's figures |
 | Jupiter | Buy-then-sell test (Solana) | Optional | — |
 | DexScreener | Liquidity, volume, price, token age | No | — |
@@ -65,10 +62,9 @@ fetched on timers, so it costs the same whatever the traffic.
 
 One read is one explorer call per chain (the wallet's token transfers), one
 Multicall3 batch per chain for balances, one DefiLlama price call, plus the
-DeFi position read (`defi/positions.js`) and the approval preview (shared with
-the Safety desk's cache). It's cached 5 minutes per wallet and limited to 5 a day
-without signing in, 30 signed in. A slow part (a wallet with thousands of
-approvals) is cut off after 25 seconds and named, so the page still answers.
+DeFi position read (`defi/positions.js`). It's cached 5 minutes per wallet and limited to 5 a day
+without signing in, 30 signed in. A slow part is cut off after 25 seconds and named, so the page
+still answers.
 
 ## The launch check's cost (Launch Safety)
 
@@ -84,27 +80,6 @@ balances after its first check. Explorer free plans allow about 5 calls a
 second, so a check takes 10 to 30 seconds. **Set `RPC_URLS_SOLANA`** (a free
 Helius or Alchemy plan): the public Solana endpoint rate-limits hard, and a
 check that reads too little is refused and not charged, rather than guessed.
-
-## A contract audit's cost
-
-One audit reads the verified source (1 explorer call, 2 for a proxy), runs
-Slither once per verified unit in `rektbull-analyzer` (Cloud Run, 2 CPU and
-4 GiB, scaled to zero: seconds to a few minutes of compute per audit, a few
-cents at list prices; the first solc download for a version is about 10 MB),
-reads the Solidity team's bug list (cached a day), and writes the summary
-with Claude (about 3,000 output tokens at most, under $0.10 at Opus 5.5). It
-sells for $99, with a downloadable PDF report (pdfkit, built from the stored
-result), by credits or x402, and the result is cached a day per contract. Nothing is charged when the analyzer can't run.
-
-## The risk monitor's cost
-
-Each watched wallet gets one fresh approval scan a day (about 18 explorer
-calls and ~15 RPC reads, GoPlus only as the fallback), plus one RPC read per
-spender contract (its EIP-1967 implementation) and a few for stablecoin
-balances. That is about 550 explorer calls per wallet a month: Etherscan's
-free plan (about 100K a day) covers several thousand watched wallets. The
-worker checks at most 10 wallets every 5 minutes, so a burst never hits a
-provider all at once.
 
 ## What's not on free data yet
 
