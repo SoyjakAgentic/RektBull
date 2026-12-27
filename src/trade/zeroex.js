@@ -68,7 +68,7 @@ async function withFee(path, params, fee, timeout) {
  * timeoutMs: how long one ask waits (15 seconds by default; the checks service's reference price for a pool trade waits
  * less, so a sale's fallback still fits in the trade service's 30 seconds when 0x hangs, #238 review).
  */
-async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipient, slippageBps, fee, indicative = false, fundedInBatch = false, timeoutMs }) {
+async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipient, slippageBps, fee, indicative = false, fundedInBatch = false, timeoutMs, settlers }) {
   const { data: q, fee: appliedFee } = await withFee(`/swap/allowance-holder/${indicative ? 'price' : 'quote'}`, {
     chainId, sellToken, buyToken, sellAmount: String(sellAmount), slippageBps, ...(taker ? { taker } : {}), ...(recipient ? { recipient } : {}),
   }, fee, timeoutMs);
@@ -76,13 +76,16 @@ async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipien
   // fundedInBatch: the wallet receives what it sells here earlier in the same batch (a curve sale), so 0x can't see it yet.
   if (!indicative && !fundedInBatch && q.issues?.balance) throw new TradeBlocked(`Your wallet holds ${q.issues.balance.actual} of the ${q.issues.balance.expected} (smallest units) this trade needs.`);
   if (!indicative && !fundedInBatch && q.issues?.simulationIncomplete) throw new TradeBlocked('0x could not simulate this trade, so it may fail or the token may not be sellable.');
+  // A quote the wallet will sign: its transaction is read back and must be exactly this trade (TD-1).
+  // `settlers`: a caller's own read of 0x's registry (the checks service reads it on its chain's provider, testnets too).
+  if (!indicative) await checkSwap(q, { chainId, sellToken, buyToken, sellAmount: BigInt(sellAmount), recipient: recipient || taker, slippageBps, settlers });
   const meta = q.tokenMetadata || {};
   const taxBps = Math.max(
     Number(meta.buyToken?.buyTaxBps || 0), Number(meta.buyToken?.sellTaxBps || 0),
     Number(meta.sellToken?.buyTaxBps || 0), Number(meta.sellToken?.sellTaxBps || 0),
   );
   const out = {
-    sellAmount: BigInt(q.sellAmount || sellAmount),
+    sellAmount: BigInt(sellAmount), // what RektBull asked to sell (a firm quote naming another amount is refused above)
     buyAmount: BigInt(q.buyAmount),
     minBuyAmount: BigInt(q.minBuyAmount || q.buyAmount),
     taxBps,
@@ -95,6 +98,70 @@ async function quote({ chainId, sellToken, buyToken, sellAmount, taker, recipien
   return out;
 }
 
+const { ethers } = require('ethers');
+const NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+const ALLOWANCE_HOLDER = '0x0000000000001ff3684f28c67538d4d072c22734'; // the same on every chain RektBull trades on (trade/chains.js)
+// 0x's Settler registry (its Deployer, the same address on every chain; dexBudgetParams.js) and the feature for
+// AllowanceHolder trades: its current Settler (ownerOf) and the one before it (prev), which 0x's API keeps quoting
+// for a while after a move, as the browser's guard accepts (public/guard.js, confirmSettlers).
+const REGISTRY = '0x00000000000004533fe15556b1e086bb1a72ceae';
+const SETTLER_FEATURE = 2;
+const AH = new ethers.Interface(['function exec(address operator, address token, uint256 amount, address target, bytes data) payable returns (bytes)']);
+const SETTLER = new ethers.Interface(['function execute((address recipient, address buyToken, uint256 minAmountOut) slippage, bytes[] actions, bytes32 zid) payable returns (bool)']);
+const REGISTRY_ABI = new ethers.Interface(['function ownerOf(uint256) view returns (address)', 'function prev(uint128) view returns (address)']);
+const lower = a => String(a || '').toLowerCase();
+
+/** The Settlers 0x's registry names now for AllowanceHolder trades on `chainId` (read onchain, briefly cached). */
+let settlersOf = async chainId => {
+  const { TRADE_CHAINS } = require('./chains');
+  const name = Object.keys(TRADE_CHAINS).find(k => TRADE_CHAINS[k].chainId === Number(chainId));
+  if (!name) throw new TradeBlocked(`RektBull doesn't trade through 0x on chain ${chainId}.`);
+  const { cached } = require('../lib/cache');
+  const { evmRpc } = require('../providers/rpc');
+  return cached(`0x:settlers:${chainId}`, 60, async () => {
+    const read = fn => evmRpc(name, 'eth_call', [{ to: REGISTRY, data: REGISTRY_ABI.encodeFunctionData(fn, [SETTLER_FEATURE]) }, 'latest'])
+      .then(r => lower(REGISTRY_ABI.decodeFunctionResult(fn, r)[0])).catch(() => null);
+    const named = (await Promise.all([read('ownerOf'), read('prev')])).filter(a => a && a !== lower(ethers.ZeroAddress));
+    if (!named.length) throw new TradeBlocked('RektBull couldn\'t read 0x\'s registry to confirm its Settler, so this trade isn\'t prepared. Try again in a moment.');
+    return named;
+  });
+};
+const setSettlers = fn => { const was = settlersOf; settlersOf = fn; return was; };
+
+/**
+ * A firm quote's transaction, read back (TD-1): AllowanceHolder's exec, lending exactly this trade's amount of the
+ * token sold to the Settler 0x's registry names, and calling that Settler, whose execute pays `recipient` the token
+ * bought, at least the quote's minimum, itself no lower than the slippage the user set allows. It sends native coin
+ * only on a sale of it, and then exactly the amount sold (how 0x names the native coin in exec isn't documented, so on
+ * a native sale exec's token and amount aren't read: AllowanceHolder lends no token then, and the value goes only to
+ * the confirmed Settler). Anything else is refused: the wallet is never asked to sign 0x's answer unread.
+ */
+async function checkSwap(q, { chainId, sellToken, buyToken, sellAmount, recipient, slippageBps, settlers: readSettlers }) {
+  const no = why => { throw new TradeBlocked(`0x's quote ${why}: not using it.`); };
+  if (q.sellAmount !== undefined && BigInt(q.sellAmount) !== sellAmount) no(`sells ${q.sellAmount}, not the ${sellAmount} asked for`);
+  const t = q.transaction;
+  if (lower(t.to) !== ALLOWANCE_HOLDER) no(`is a transaction to ${t.to}, not 0x's AllowanceHolder`);
+  const native = lower(sellToken) === NATIVE;
+  const value = BigInt(t.value || 0);
+  if (native ? value !== sellAmount : value !== 0n) no(native ? `sends ${value} of the native coin for a sale of ${sellAmount}` : 'sends native coin with a trade that doesn\'t sell it');
+  let e;
+  try { e = AH.decodeFunctionData('exec', t.data); } catch { no('isn\'t a call to AllowanceHolder\'s exec'); }
+  const operator = lower(e.operator);
+  if (operator !== lower(e.target)) no('lends the tokens to one contract and calls another');
+  if (!native && (lower(e.token) !== lower(sellToken) || BigInt(e.amount) !== sellAmount)) no('spends another token or amount than this trade');
+  const settlers = (await (readSettlers || settlersOf)(chainId)).map(lower);
+  if (!settlers.includes(operator)) no(`goes through ${operator}, which 0x's registry doesn't name as its Settler`);
+  let d;
+  try { d = SETTLER.decodeFunctionData('execute', e.data); } catch { no('isn\'t a swap through 0x\'s Settler'); }
+  const [to, bought, minOut] = [lower(d.slippage.recipient), lower(d.slippage.buyToken), BigInt(d.slippage.minAmountOut)];
+  if (to !== lower(recipient)) no(`pays ${to}, not the wallet it's for (${lower(recipient)})`);
+  if (bought !== lower(buyToken)) no(`buys ${bought}, not the token asked for`);
+  const shown = BigInt(q.minBuyAmount || q.buyAmount);
+  const least = BigInt(q.buyAmount) * BigInt(10_000 - Number(slippageBps || 0)) / 10_000n;
+  if (shown < least) no(`accepts as little as ${shown}, under the ${Number(slippageBps || 0) / 100}% slippage you set`);
+  if (minOut === 0n || minOut < shown) no(`accepts as little as ${minOut}, less than the ${shown} shown`);
+}
+
 /** The fee in the fee token's smallest units: what 0x reports, else worked out from the side it's on. */
 function feeAmount(fee, { sellToken, sellAmount, buyAmount, reported }) {
   if (!fee) return 0n;
@@ -105,4 +172,4 @@ function feeAmount(fee, { sellToken, sellAmount, buyAmount, reported }) {
     : buyAmount * bps / (10000n - bps);
 }
 
-module.exports = { quote, feeAmount, setTransport, setSleep, TradeBlocked, RETRIES };
+module.exports = { quote, feeAmount, setTransport, setSleep, setSettlers, TradeBlocked, RETRIES };
