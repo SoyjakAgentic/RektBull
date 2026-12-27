@@ -56,6 +56,30 @@ test('the words for each of Virtuals\' controls; nothing when all is as usual', 
   assert.equal((await virtuals.controls(read2, COIN, { owner: 'me', hold: 'h' }, { fresh: true })).buy_tax_bps, 900, 'fresh: read now');
 });
 
+test('the Trade desk\'s reading for a wallet that holds the coin itself, and the risks it adds', async () => {
+  const asked = [];
+  let blocked = false;
+  const read = async (chain, to, iface, fn, args = []) => { asked.push([chain, to, fn, ...args]); return fn === 'blacklists' ? blocked : fn === 'isLiquidityPool' ? args[0] === 'smart-wallet' : fn === 'projectSellTaxBasisPoints' ? 2500 : 100; };
+  assert.deepEqual(await virtuals.forWallet(read, COIN, 'me'), { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 2500 });
+  assert.deepEqual(asked.map(a => a.slice(2).join(' ')).sort(), ['blacklists me', 'isLiquidityPool me', 'projectBuyTaxBasisPoints', 'projectSellTaxBasisPoints'], 'read from the coin for that wallet, nothing cached');
+  assert.ok(asked.every(([chain, to]) => chain === 'base' && to === COIN));
+  blocked = true;
+  assert.equal((await virtuals.forWallet(read, COIN, 'smart-wallet')).wallet_blocked, true);
+  assert.equal((await virtuals.forWallet(read, COIN, 'smart-wallet')).wallet_is_pool, true);
+  await assert.rejects(virtuals.forWallet(async () => { throw new Error('timeout'); }, COIN, 'me'), /timeout/, 'a read that fails throws: the Trade desk asks the user to confirm without it');
+
+  const usual = { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 100 };
+  assert.deepEqual(virtuals.walletRisks(usual), []);
+  const all = virtuals.walletRisks({ ...usual, wallet_is_pool: true, buy_tax_bps: 300, sell_tax_bps: 2500 });
+  assert.deepEqual(all.map(r => r.id), ['virtuals_wallet_is_pool_300_2500', 'virtuals_buy_tax_300', 'virtuals_sell_tax_2500'], 'each names the value seen, so a change is asked again');
+  assert.ok(all.every(r => r.severity === 'high' && r.source === virtuals.SOURCE));
+  assert.match(all[0].title, /marked your wallet a "liquidity pool", so moving the coin out of it pays its tax \(3% now\)/);
+  // The risk asked on every Virtuals buy: what the code allows, its source, and not a claim that Virtuals has used it.
+  assert.equal(virtuals.TRADE_RISK.id, 'virtuals_controls');
+  assert.match(virtuals.TRADE_RISK.evidence, /addBlacklistAddress.*addLiquidityPool.*setProjectTaxRates/);
+  assert.match(virtuals.TRADE_RISK_MESSAGE, /not a claim that Virtuals has done it/);
+});
+
 test('the budget page says what the watch does, and that it is RektBull\'s service, not the contract', () => {
   const text = require('../src/trade/memeBudgets').disclosure({ chain: 'base', kind: 'copy', symbol: 'VIRTUAL', total: 100, day: 50, buy: 10, maxLossPct: 50 }).launchpads;
   assert.match(text, /if Virtuals blocks your wallet or your hold, makes your hold a "liquidity pool", or raises the tax above its usual 1%, budgets stop buying that coin and sell what your hold has of it, never below your floor/);

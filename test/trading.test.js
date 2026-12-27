@@ -328,8 +328,34 @@ test('trading', async t => {
       // Selling VIRTUAL the curve sale delivers in the same batch: 0x sees no balance yet.
       return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '9000000', minBuyAmount: '8910000', issues: { balance: { actual: '0', expected: params.sellAmount }, simulationIncomplete: true }, transaction: { to: AH, data: '0xbeef', value: '0' } };
     });
-    const buy = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 })).id);
-    assert.deepEqual(buy.plan.checks.map(c => c.check), ['launchpad', 'per_trade_amount', 'bundle', 'sell_back']);
+    // Virtuals' controls over the coin (its code, before and after graduation), read for the wallet: stubbed here, the
+    // reading itself is tested in test/virtualsWarning.test.js.
+    const vc = require('../src/trade/virtualsControls');
+    const usual = { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 100 };
+    let reading = usual;
+    vc.forWallet = async (_read, t, w) => { assert.equal(t, CURVE); assert.equal(w, wallet); if (reading instanceof Error) throw reading; return reading; };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 }),
+      e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls' && /block transfers of it to any address \(its pool too, which stops sales\) and raise its tax on sales/.test(e.message) && /not a claim that Virtuals has done it/.test(e.message),
+      'a Virtuals buy waits for the user to confirm Virtuals\' controls');
+    const buy = await proposals.approve(account, (await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true })).id);
+    assert.deepEqual(buy.plan.checks.map(c => c.check), ['launchpad', 'virtuals_controls', 'per_trade_amount', 'bundle', 'sell_back']);
+    assert.deepEqual(buy.plan.checks[1].acknowledged, ['virtuals_controls']);
+    assert.match(buy.plan.checks[1].detail, /isn't blocked or marked a pool; 1% tax on buys and 1% on sales, Virtuals' usual/);
+    // A wallet Virtuals has blocked can't receive the coin: refused, whatever was confirmed.
+    reading = { ...usual, wallet_blocked: true };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true }), /blocked your wallet from receiving this coin/);
+    // A wallet marked a pool, or a tax above the usual: one more risk each, named by what was read.
+    reading = { ...usual, wallet_is_pool: true, sell_tax_bps: 900 };
+    // (Confirmed by id, as approving a proposal does: audit TD-5.)
+    const prep = ack => rules.prepare({ accountId: account.id, wallet, chain: 'base', side: 'buy', token: CURVE, amountUsd: 100, acknowledgeRisks: ack });
+    await assert.rejects(prep(['virtuals_controls']),
+      e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_wallet_is_pool_100_900,virtuals_sell_tax_900' && /marked your wallet a "liquidity pool"/.test(e.message) && /tax on sales is 9%/.test(e.message));
+    // A reading that fails is a risk to confirm too, saying why; the buy isn't refused for it.
+    reading = new Error('rpc down');
+    await assert.rejects(prep(['virtuals_controls']), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls_unread' && /couldn't read this Virtuals coin's controls/.test(e.message));
+    const unread = await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true });
+    assert.deepEqual(unread.plan.checks[1], { check: 'virtuals_controls', ok: false, detail: 'couldn\'t read this coin\'s controls for your wallet (rpc down)', source: vc.SOURCE, acknowledged: ['virtuals_controls', 'virtuals_controls_unread'] });
+    reading = usual;
     assert.match(buy.plan.checks[0].detail, /bonding curve \(12.5% of the way to graduating/);
     assert.equal(seen.at(-1).params.swapFeeBps, 100, 'the 1% fee is inside the 0x swap into VIRTUAL');
     assert.deepEqual(buy.calls.calls.map(c => c.step), ['approve', 'to_virtual', 'approve', 'swap']);
@@ -366,7 +392,7 @@ test('trading', async t => {
     const sellDuring = await proposals.propose(account, { chain: 'base', side: 'sell', token: CURVE, sell_fraction: 1 });
     assert.match(sellDuring.plan.checks[0].detail, /anti-sniper tax of 62% to buy and 0% to sell/, 'a sale goes ahead, saying what it pays');
     pad = { ...v5, project_60_days: true };
-    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks[0].id === 'virtuals_project_60_days' && /can withdraw all the money and tokens from its curve/.test(e.message));
+    await assert.rejects(rules.prepare({ accountId: account.id, wallet, chain: 'base', side: 'buy', token: CURVE, amountUsd: 100, acknowledgeRisks: ['virtuals_controls'] }), e => e.needsAcknowledgement && e.risks[0].id === 'virtuals_project_60_days' && /can withdraw all the money and tokens from its curve/.test(e.message));
     const confirmed = await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true });
     assert.ok(confirmed.plan.checks.some(c => c.check === 'drain_risk'));
     pad = { ...v5, state: 'prelaunch' };
@@ -384,7 +410,14 @@ test('trading', async t => {
     zeroex.setTransport(async (path, params) => ({ liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: params.sellToken.toLowerCase() === USDC ? '1000000' : String(BigInt(params.sellAmount) * 97n), minBuyAmount: '990000', tokenMetadata: { buyToken: { buyTaxBps: '0', sellTaxBps: '0' } }, transaction: { to: AH, data: '0xdeadbeef', value: '0' } }));
     const riskBefore = risk;
     risk = { verdict: 'low', flags: [], disagreements: [] }; // it gets the full token check, like any token
-    const single = await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 });
+    // Graduated, Virtuals' controls still reach it: the same risk, asked with the token check's.
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
+    reading = { ...usual, wallet_blocked: true };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true }), /blocked your wallet from receiving this coin/);
+    reading = usual;
+    const single = await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true });
+    assert.ok(single.plan.checks.some(c => c.check === 'virtuals_controls' && c.ok));
+    assert.ok(single.plan.checks.find(c => c.check === 'token_risk').acknowledged.includes('virtuals_controls'));
     risk = riskBefore;
     assert.match(single.plan.checks[0].detail, /graduated from its bonding curve: it trades on Uniswap now, through 0x/);
 

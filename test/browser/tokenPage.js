@@ -108,6 +108,7 @@ gt.trades = async () => [
     assert.match(await page.textContent('#tp-pad'), /To graduating.*62\.5%/s);
     assert.equal(await page.getAttribute('#tp-pad [role=progressbar]', 'aria-valuenow'), '62.5');
     assert.equal(await page.textContent('#tp-grad button'), 'Alert me when it graduates', 'a coin on a curve offers Graduation Watch');
+    assert.match(await page.textContent('#tp-pad'), /its code lets Virtuals block transfers of it to any address \(its pool too, which stops sales\).*not a claim that Virtuals has done it.*Virtuals' AgentToken, verified source/s, 'a Virtuals coin says what its code allows');
     console.log('✔ launchpad: how close the curve is to graduating, with a graduation alert to switch on');
 
     assert.equal(await page.locator('#tp-links a[href="https://test.example/"]').count(), 1);

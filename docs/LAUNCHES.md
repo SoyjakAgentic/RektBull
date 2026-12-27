@@ -83,6 +83,21 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   operators (BE_OPS role) take all the money and tokens from such a curve. A buy
   needs the user to confirm they've read that; the token page and the live
   feed's card say it too.
+- **Virtuals' controls over the coin itself** (AgentToken, docs/BUDGET_ORDERS.md,
+  "the launchpads' own controls"): on the curve and after graduation, its owner
+  and Virtuals' agent factory can refuse transfers to any address (the coin's
+  pool too, which stops sales; a blacklist checks only the recipient, so a
+  wallet blacklisted after buying can still sell), make any contract a "pool"
+  (a smart-contract wallet too, not a plain one) and tax transfers to and from
+  pools at any rate. Every Virtuals buy on the Trade desk, curve or graduated,
+  asks the user to confirm that (`virtuals_controls`, from
+  `src/trade/virtualsControls.js`), as what the code allows, not a claim that
+  Virtuals has used it; the token page says it too. Before the buy, RektBull also reads the coin's
+  contract for the user's wallet: a wallet blocked from receiving the coin is
+  refused (the buy couldn't deliver it); a wallet marked a pool, or a tax above
+  Virtuals' usual 1%, is one more risk to confirm, named by the value read, so a
+  later change is asked again; a read that fails is one too, saying why. Sales
+  skip all of it: a sale is how you get out.
 - **A token not open yet** (made with `preLaunch`, `launchExecuted` false) is
   refused: Virtuals' contract refuses its buys and sells until it launches.
 - **The old curve** is only sold on: a buy there is refused, saying why, and

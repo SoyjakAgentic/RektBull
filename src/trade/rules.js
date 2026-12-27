@@ -129,6 +129,37 @@ async function tokenBalance(chainName, wallet, token) {
   return BigInt(await evmRpc(chainName, 'eth_call', [{ to: token, data }, 'latest']));
 }
 
+/** A view call on `to`, counted like every RPC call (providers/rpc). */
+async function readView(chainName, to, iface, fn, args = []) {
+  const r = iface.decodeFunctionResult(fn, await evmRpc(chainName, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']));
+  return r.length === 1 ? r[0] : r;
+}
+
+/**
+ * A Virtuals coin's controls, read now for the wallet that would hold it (virtualsControls.forWallet): { reading } or
+ * { error }. Started alongside a buy's other reads.
+ */
+const readVirtuals = (token, wallet) => require('./virtualsControls').forWallet(readView, token, wallet).then(reading => ({ reading }), err => ({ error: err.message }));
+
+/**
+ * The high risks of a Virtuals buy, curve or graduated: always Virtuals' controls themselves (what the coin's code allows),
+ * and what the reading shows has changed for this wallet. A wallet Virtuals has blocked can't receive the coin: refused.
+ * A reading that failed is one more risk to confirm, saying why.
+ */
+function virtualsRisks({ reading, error }, checks) {
+  const v = require('./virtualsControls');
+  if (reading?.wallet_blocked) throw new TradeBlocked('Virtuals\' token admin has blocked your wallet from receiving this coin, so a buy can\'t deliver it. Not buying.');
+  const changed = reading ? v.walletRisks(reading) : [];
+  checks.push(error
+    ? { check: 'virtuals_controls', ok: false, detail: `couldn't read this coin's controls for your wallet (${error})`, source: v.SOURCE }
+    : { check: 'virtuals_controls', ok: !changed.length, detail: changed.length ? changed.map(f => f.title).join('; ') : `your wallet isn't blocked or marked a pool; ${reading.buy_tax_bps / 100}% tax on buys and ${reading.sell_tax_bps / 100}% on sales, Virtuals' usual`, source: v.SOURCE });
+  return [
+    v.TRADE_RISK,
+    ...changed,
+    ...(error ? [{ id: 'virtuals_controls_unread', severity: 'high', title: 'RektBull couldn\'t read this Virtuals coin\'s controls for your wallet', evidence: error, source: v.SOURCE }] : []),
+  ];
+}
+
 /**
  * Runs every check and gets a firm quote for `wallet`. Returns the plan, or
  * throws TradeBlocked saying which check failed.
@@ -139,7 +170,8 @@ async function tokenBalance(chainName, wallet, token) {
  */
 const unacknowledged = (ack, high) => (ack === true ? [] : high.filter(f => !(Array.isArray(ack) && ack.includes(f.id))));
 /** Refuses with needsAcknowledgement while any high risk isn't acknowledged; returns the ids now acknowledged. */
-function acknowledge(ack, high, message = left => `RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`) {
+const listRisks = left => `RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`;
+function acknowledge(ack, high, message = listRisks) {
   const left = unacknowledged(ack, high);
   if (left.length) {
     const err = new TradeBlocked(message(left));
@@ -210,12 +242,14 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     // The sale back is priced on exactly what the quote gets, as soon as it arrives, while the token and bundle checks
     // are still running.
     const quoteP = timer.time('quote', zeroex.quote({ chainId: chain.chainId, sellToken: base.address, buyToken: token, sellAmount, taker: wallet, slippageBps: settings.slippage_bps, fee }));
-    const [riskR, launchR, quoteR, backR] = await Promise.allSettled([
+    const virtualsP = pad.launchpad === 'virtuals' ? timer.time('virtuals_controls', readVirtuals(token, wallet)) : null;
+    const [riskR, launchR, quoteR, backR, virtualsR] = await Promise.allSettled([
       timer.time('token_check', dd.quickCheck({ chain: chainName, token })),
       // A token under a week old also gets the bundle and insider check (services/launches.js).
       timer.time('bundle_check', require('../services/launches').forTrade({ chain: chainName, token })),
       quoteP,
       quoteP.then(q => timer.time('sell_back', sellBack(q.buyAmount))),
+      virtualsP,
     ]);
     const take = r => { if (r.status === 'rejected') throw r.reason; return r.value; };
 
@@ -230,6 +264,8 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
       ...risk.flags.filter(f => f.severity === 'high'),
       ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
+      // A Virtuals token that graduated: Virtuals' controls over it don't end at graduation.
+      ...(virtualsP ? virtualsRisks(take(virtualsR), checks) : []),
     ];
     const acked = acknowledge(acknowledgeRisks, high);
     checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });
@@ -295,6 +331,10 @@ async function virtualsCurve({ chainName, chain, wallet, side, token, base, base
         ? `Virtuals' anti-sniper tax is running on this new token: ${buyTax}% to buy and ${sellTax}% to sell now${anti.starts_at ? ', at its highest until trading opens' : anti.ends_at ? `, falling to 0 in about ${minutesLeft(anti.ends_at)} minute${minutesLeft(anti.ends_at) === 1 ? '' : 's'}` : ''}. That's above your ${settings.max_tax_bps / 100}% limit: wait, or raise the limit in your trading settings.`
         : `The launchpad's taxes (${buyTax}% to buy, ${sellTax}% to sell) are above your ${settings.max_tax_bps / 100}% limit.`);
     }
+    // Virtuals' controls over the coin, and what they are now for this wallet (refused if it's blocked from receiving it).
+    const v = require('./virtualsControls');
+    const vHigh = virtualsRisks(await readVirtuals(token, wallet), checks);
+    checks.at(-1).acknowledged = acknowledge(acknowledgeRisks, vHigh, left => (left.length === 1 && left[0].id === v.TRADE_RISK.id ? v.TRADE_RISK_MESSAGE : listRisks(left)));
     if (pad.project_60_days) {
       const acked = acknowledge(acknowledgeRisks, [{ id: 'virtuals_project_60_days', severity: 'high', title: 'Virtuals\' operators can drain this curve ("Project 60 days")', evidence: 'BondingV5.tokenLaunchParams: isProject60days = true; FRouterV3.drainPrivatePool lets the BE_OPS role take its money and tokens', source: 'Virtuals\' BondingV5 and FRouterV3 contracts (verified source)' }],
         () => 'This is a "Project 60 days" Virtuals launch: Virtuals\' operators can withdraw all the money and tokens from its curve (FRouterV3.drainPrivatePool), and if they do you can\'t sell. Read it, then confirm to go ahead.');

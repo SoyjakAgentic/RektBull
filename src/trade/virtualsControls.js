@@ -66,7 +66,39 @@ function warnings(c) {
   return out;
 }
 
+/**
+ * The Trade desk's high risk on every Virtuals buy (the coin goes to the user's own wallet, not a hold): what the coin's
+ * code allows, not a claim that Virtuals has used it. A plain wallet can't be made a "pool", and a blacklist checks only
+ * the recipient, so a wallet blacklisted later can still sell; what can stop a sale is the coin's pool blacklisted, or
+ * its tax on transfers to pools raised.
+ */
+const TRADE_RISK = {
+  id: 'virtuals_controls', severity: 'high',
+  title: 'Virtuals can block transfers of this coin to any address and tax its transfers to and from contracts at any rate',
+  evidence: 'AgentToken (V3 and V4): the coin\'s owner and Virtuals\' agent factory can, before and after graduation, refuse transfers to any address (addBlacklistAddress; its pool too, which stops sales), make any contract a "liquidity pool" (addLiquidityPool; a smart-contract wallet too, not a plain one) and set the tax on transfers from and to pools at any rate, with no cap (setProjectTaxRates)',
+  source: 'Virtuals\' AgentToken contract (verified source on Base)',
+};
+const TRADE_RISK_MESSAGE = 'This is a Virtuals coin: its code lets Virtuals block transfers of it to any address (its pool too, which stops sales) and raise its tax on sales, or on moving it out of a smart-contract wallet, to any rate. That\'s what the code allows, not a claim that Virtuals has done it. Read it, then confirm to go ahead.';
+
+/** For the Trade desk, read now: { wallet_blocked, wallet_is_pool, buy_tax_bps, sell_tax_bps } for the wallet that would hold the coin. A read that fails throws. */
+async function forWallet(read, token, wallet) {
+  const [blocked, pool, t] = await Promise.all([
+    read('base', token, AGENT, 'blacklists', [wallet]), read('base', token, AGENT, 'isLiquidityPool', [wallet]), readTaxes(read, token),
+  ]);
+  return { wallet_blocked: !!blocked, wallet_is_pool: !!pool, ...t };
+}
+
+/** What's changed from Virtuals' usual for that wallet, as high risks to confirm (each id names the value seen); the block is the caller's refusal. */
+function walletRisks(c) {
+  const out = [];
+  const risk = (id, title) => out.push({ id: `virtuals_${id}`, severity: 'high', title, evidence: `read now from the coin's contract: ${title}`, source: SOURCE });
+  if (c.wallet_is_pool) risk(`wallet_is_pool_${c.buy_tax_bps}_${c.sell_tax_bps}`, `Virtuals' token admin has marked your wallet a "liquidity pool", so moving the coin out of it pays its tax (${pct(c.buy_tax_bps)} now)`);
+  if (c.buy_tax_bps > USUAL_TAX_BPS) risk(`buy_tax_${c.buy_tax_bps}`, `this coin's tax on buys is ${pct(c.buy_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}`);
+  if (c.sell_tax_bps > USUAL_TAX_BPS) risk(`sell_tax_${c.sell_tax_bps}`, `this coin's tax on sales is ${pct(c.sell_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}`);
+  return out;
+}
+
 /** The warnings as one sentence. */
 const describe = list => list.map(w => w.text).join('; ');
 
-module.exports = { controls, taxes, warnings, describe, AGENT, USUAL_TAX_BPS, SOURCE };
+module.exports = { controls, taxes, warnings, describe, forWallet, walletRisks, TRADE_RISK, TRADE_RISK_MESSAGE, AGENT, USUAL_TAX_BPS, SOURCE };
