@@ -164,6 +164,22 @@ Object.assign(process.env, {
     const ap = bundles.at(-1).calls.map(c => [c.to.toLowerCase(), ...C.ERC20.parseTransaction({ data: c.data }).args.map(String)]);
     assert.deepEqual(ap, [[C.ADDRESSES.usdc, ethers.getAddress(C.ADDRESSES.router), '250000000'], [C.ADDRESSES.weth, ethers.getAddress(C.ADDRESSES.router), '10000000000000000']]);
     await page.locator('#a-funds', { hasText: '250 approved' }).waitFor();
+    // The typed digits are cut to 6 decimals before they become a number, so nothing rounds up (#259 review):
+    // 0.0049999999999999999 would be 0.005 as a number.
+    await page.fill('#a-usdc', '250.0000009');
+    await page.fill('#a-weth', '0.0049999999999999999');
+    const sent = bundles.length;
+    await page.evaluate(() => { document.getElementById('a-msg').textContent = ''; }); // the first "Approved." is gone
+    await page.click('#a-approve');
+    await page.locator('#a-msg', { hasText: 'Approved.' }).waitFor();
+    assert.equal(bundles.length, sent + 1);
+    const cut = bundles.at(-1).calls.map(c => C.ERC20.parseTransaction({ data: c.data }).args.map(String)[1]);
+    assert.deepEqual(cut, ['250000000', '4999000000000000']);
+    // An exponent would round as it's read, so it's refused before anything is registered or sent.
+    await page.fill('#a-weth', '4.9999999999999999e-3');
+    await page.click('#a-approve');
+    await page.locator('#a-msg', { hasText: 'Type each amount as a plain number' }).waitFor();
+    assert.equal(bundles.length, sent + 1, 'nothing sent');
     console.log('✔ exact USDC and WETH approvals to GMX\'s Router, never unlimited');
 
     // A GMX trader followed automatically, then back to one tap.

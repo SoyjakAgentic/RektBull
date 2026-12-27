@@ -154,11 +154,12 @@ test('with RektBull\'s lookup table: the delegate and the fee wallet stay readab
   const delegate = await op.delegateOf(PROGRAM);
   assert.ok(m.staticAccounts.includes(delegate), 'the approval\'s delegate is a static key');
   assert.ok(m.staticAccounts.includes(FEE_WALLET), 'the fee\'s recipient is a static key');
-  // What the chain loads from RektBull's table, by index: the user's account for the coin, at its own index (not shifted).
+  // The swap's payout, the user's account for the coin, is what the guard reads (audit GD-4): a static key too. Whatever
+  // the chain still loads from RektBull's table it loads by index, so none of the kept accounts (masked in place).
+  assert.ok(m.staticAccounts.includes(st.table[2]), 'the swap\'s payout is a static key');
   const own = (m.addressTableLookups || []).find(l => l.lookupTableAddress === OWN_TABLE);
-  assert.ok(own, 'the table still carries the user\'s account for the coin');
-  const loaded = [...own.writableIndexes, ...own.readonlyIndexes].map(i => st.table[i]);
-  assert.deepEqual(loaded, [st.table[2]], 'the chain loads exactly that account, at its index');
+  const loaded = own ? [...own.writableIndexes, ...own.readonlyIndexes].map(i => st.table[i]) : [];
+  for (const a of [delegate, FEE_WALLET, st.table[2]]) assert.ok(!loaded.includes(a), `${a} isn't loaded from the table`);
   // The guard, with the pins the page would get, passes it (it refuses what it can't read).
   const { createGuard } = require('../public/guard');
   const pins = JSON.parse(JSON.stringify(require('../src/pages/guardPins').build(env)));

@@ -303,6 +303,7 @@ async function quote(account, input = {}) {
   return {
     ...present(row),
     typed_data: typedData(row),
+    app_data: row.app_data, // the appData document whose hash the order signs: the signing guard reads it (GD-5)
     approval: calls.length ? { chain_id: ethers.toQuantity(chain.chainId), atomic: false, calls } : null,
     expected_buy_formatted: ethers.formatUnits(a.afterFee, buyMeta.decimals),
     fees: {
@@ -483,5 +484,5 @@ function config() {
 module.exports = { priceCheck,
   quote, place, cancelData, cancel, get, list, refresh, refreshOpen, config, present,
   appData, amounts, feeUsdFor, checkQuote, stableStringify, uidOf, typedData,
-  CHAINS, SETTLEMENT, VAULT_RELAYER, ORDER_TYPES, CANCEL_TYPES, QUOTE_TTL_MS, APP_DATA_VERSION,
+  CHAINS, SETTLEMENT, VAULT_RELAYER, ORDER_TYPES, CANCEL_TYPES, QUOTE_TTL_MS, APP_DATA_VERSION, MAX_PARTNER_FEE_BPS,
 };

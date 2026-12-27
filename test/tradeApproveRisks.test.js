@@ -32,6 +32,7 @@ const tokenData = amount => { const d = Buffer.alloc(165); d.writeBigUInt64LE(Bi
 const MINT = { id: 'mint_authority', severity: 'high', title: 'New tokens can still be minted' };
 const NEW = { id: 'holder_concentration', severity: 'high', title: 'One wallet now holds 60% of the supply' };
 const THIRD = { id: 'lp_unlocked', severity: 'high', title: 'Its liquidity is no longer locked' };
+const FOURTH = { id: 'honeypot_sell_tax', severity: 'high', title: 'Selling it now costs 30% in tax' };
 
 test('TD-5: a high risk that is new at approval is not approved on an earlier acknowledgement', { skip: !DB && 'set TEST_DATABASE_URL' }, async t => {
   const db = require('../src/config/db');
@@ -91,6 +92,19 @@ test('TD-5: a high risk that is new at approval is not approved on an earlier ac
   const approved = await proposals.approve(account, p.id, { acknowledge_risks: [THIRD.id] });
   assert.equal(approved.status, 'approved');
   assert.deepEqual(approved.plan.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority', NEW.id, THIRD.id]);
+
+  // Two attempts at once, each confirming a different risk while a third is still unconfirmed: both are refused, and
+  // both confirmations are kept (each is added to the row as it is then, not as the attempt read it) (#259 review).
+  risk = { verdict: 'high', flags: [MINT] };
+  const r = await proposals.propose(account, { chain: 'solana', side: 'buy', token: PUMP, amount_usd: 1, acknowledge_risks: true });
+  risk = { verdict: 'high', flags: [MINT, NEW, THIRD, FOURTH] };
+  const quick = dd.quickCheck;
+  dd.quickCheck = async () => { await new Promise(res => setTimeout(res, 150)); return risk; }; // both read the row first
+  const both = await Promise.allSettled([proposals.approve(account, r.id, { acknowledge_risks: [NEW.id] }), proposals.approve(account, r.id, { acknowledge_risks: [FOURTH.id] })]);
+  assert.ok(both.every(x => x.status === 'rejected' && x.reason.needsAcknowledgement), 'both asked again');
+  dd.quickCheck = quick;
+  const { rows: [after] } = await db.query('SELECT plan FROM trade_proposals WHERE id = $1', [r.id]);
+  assert.deepEqual([...after.plan.acknowledged_risks].sort(), ['mint_authority', NEW.id, FOURTH.id].sort(), 'neither erased the other');
 
   // The same risks as when it was proposed: approved without asking again.
   risk = { verdict: 'high', flags: [MINT] };
