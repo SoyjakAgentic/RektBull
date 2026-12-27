@@ -199,8 +199,12 @@ The page's "Top GMX traders" card is RektBull's board of GMX accounts (docs/WALL
   user's wallet sends them. Before a copied open is prepared, the trader's positions are read again from GMX's Reader:
   it's the same market and side, with the follow's collateral, at the trader's leverage now (their size over their
   collateral at GMX's prices; refused when that can't be worked out, never taken as the cap) up to the follow's cap
-  (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price move, set below liquidation at the
-  cap). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
+  (and lowered to what GMX and RektBull allow), with the follow's stop-loss (a price move, under 100 / the follow's
+  leverage cap less 1%, for GMX's minimum collateral and fees; and brought in, for that market at the leverage the copy
+  opens at (once lowered to the market's), to trigger before GMX would liquidate it: under 100 / leverage less GMX's
+  minimum collateral factor there less 0.5% for its fees, `orders.stopRoomPct`; a copy whose stop-loss can't come before
+  liquidation at all is refused; the order builder checks the stop-loss again on its own read of GMX's settings, and
+  refuses one GMX's liquidation would now come before). It's refused once the price has moved past the follow's limit (1% by default) in the trader's favour since
   their entry (the copier's entry would be that much worse), once the trader no longer holds it (or their positions
   can't be read just then), after an hour, and for a market the page doesn't trade. A copied close closes the user's own position in
   that market and side, within a day.
@@ -240,6 +244,11 @@ by the signing service, which builds every transaction itself from what the trad
 - a **stop-loss**: a `StopLossDecrease` of at most the position, with a trigger above zero, only on its losing side of
   GMX's price, filling at most 3% past its trigger, with `autoCancel` (GMX cancels it once the position closes, so it
   can never close a later one), needing no terms in force either;
+- a close or a stop-loss only on the position the trade service sized it against: the trade service names the
+  position's last increase (GMX's `increasedAtTime`) from the read it sized on, and the signing service refuses it
+  (`position_changed`) when the position it reads has a different one, as when the user closed it and opened it again
+  or added to it since. GMX cancels a stop-loss when its position closes, but not one created after it reopens. The
+  trade service then sizes it again on a new read;
 - a **cancel** of one of the account's open automatic orders (never the user's own);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
@@ -273,18 +282,31 @@ plus the USDC and WETH they approved to GMX's Router.
 ### The trade service's half (`src/gmx/auto.js`)
 
 **The grant.** `POST /v1/gmx/auto/prepare` (refused in a region blocked for `gmx` or `gmx_auto`, or while `gmx` or
-`gmx_auto` is paused) has the signing service make a key (`gmx-sub-…`) and returns the terms to sign and the one
-transaction the user's wallet sends to the SubaccountRouter: `multicall([sendNativeToken(key, float),
+`gmx_auto` is paused) has the signing service make a key (`gmx-sub-…`) and returns the terms to sign; once they're
+signed, `POST /v1/gmx/auto/terms` returns the one transaction the user's wallet sends to the SubaccountRouter (never
+before: it sends the key ETH that only signed terms let the signing service send back): `multicall([sendNativeToken(key, float),
 addSubaccount(key), setSubaccountExpiresAt(key, ORDER_ACTION, the terms' end), setMaxAllowedSubaccountActionCount(key,
 ORDER_ACTION, most orders), setSubaccountAutoTopUpAmount(key, top-up)])`, with the float (0.0005 to 0.05 ETH, 0.003 by
 default) as its value: the key's gas and GMX's execution fees, which GMX refunds to the account as an order executes.
 `POST /v1/gmx/auto/terms` checks the signature is the linked wallet's, of these terms, then sends them to the signing
-service; `POST /v1/gmx/auto/activate` turns the grant on once GMX's DataStore lists the key with an expiry no later
-than the terms' (with an hour's leeway) and orders left. `POST /v1/gmx/auto/stop` is never refused: nothing more is
-sent, and it returns `removeSubaccount(key)` for the wallet to end the key on GMX at once. A grant ends when stopped,
-at its end date, when the account's wallet changes, or a day after it was prepared and never approved; nothing more is
-sent under it then (what's queued is failed), and copies already open stay open in the user's wallet with their
-stop-losses on GMX, which GMX's keepers execute without the key.
+service (and returns the approval); `POST /v1/gmx/auto/activate` turns the grant on once GMX's DataStore lists the key with an expiry no later
+than the terms' (with an hour's leeway) and orders left. `POST /v1/gmx/auto/stop` is never refused: no new copy is
+opened or closed, and it returns `removeSubaccount(key)` for the wallet to end the key on GMX at once. A grant ends when
+stopped, at its end date, when the account's wallet changes, or a day after it was prepared and never approved; no new
+open or close is sent under it then (those queued and never claimed are failed, a close then counting as closing
+nothing of its copy, so the copy's stop-loss is still placed), and copies already open stay open in
+the user's wallet with their stop-losses on GMX, which GMX's keepers execute without the key. What follows from an
+order still in flight goes out all the same: a copy that executes after the grant ended gets its stop-loss, and a copy
+closed after it has its stop-loss cancelled, with the account's grant now on (in the same wallet), or else with the
+ended grant's key while it's kept (not shredded, its ETH not yet being sent back) and GMX still lists it; a stop-loss
+waiting on that key, or the cancel of one, gives up after 30 minutes, so the key can be retired (the user is told to
+set or cancel it on the GMX page; GMX cancels a stop-loss itself once its position is closed). A row claimed before (its nonce read) may
+already be signed and on its way: it's never failed as unsent by the grant ending, the trader closing or the follow
+stopping; the signing service is asked first (`/internal/signer/gmx/intent`). A close of a copy opened under an
+earlier grant is sent with the key of the grant now on. A row claimed under the ended grant's key stays with that key
+(a close too, while it's kept and GMX lists it): the signing service signs one transaction per intent for each key,
+and a request on the old key may still be signing after the trade service stopped waiting for it, so under another key
+it could be signed twice.
 
 **Copies.** A follow of a GMX trader (`gmx/copy.js`) with `automatic: true` is copied under the account's active grant.
 Each pass that reads the trader queues, from their signals of the last hour (each once, so a pass that stops partway
@@ -293,32 +315,59 @@ loses none):
 - an **open** of a new position, only within 2 minutes of its signal, only in markets RektBull lists, not while paused
   or in a blocked region (where the grant was last seen): the follow's collateral in USDC at the trader's leverage,
   capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount (never copied when
-  the trader's leverage couldn't be read, rather than at the user's cap). Not sent once the trader has closed that
+  the trader's leverage couldn't be read, rather than at the user's cap). Not sent while `gmx_copy` (or, for a copy of a
+  Hyperliquid trader, `perps_copy`) is paused, checked again just before it's signed, nor while an earlier copy's
+  stop-loss of the account has waited over 5 minutes to be placed (no new copy without the last one's protection), nor
+  with a stop-loss GMX's liquidation would always come before at the copy's leverage in that market (within a 0.1%
+  move). Not sent once the trader has closed that
   position (as recorded, and as read from GMX's Reader just before it's sent, as a one-tap copy is: unread, it waits,
   within those 2 minutes), once the price has moved more than the follow's `max_drift_pct` against the user since the trader's entry,
   or without the USDC in the wallet and approved to GMX's Router (GMX would refuse it too). Each is estimated with `eth_estimateGas` from
   the key before it's signed (with 30% headroom, at most `GMX_AUTO_MAX_GAS_LIMIT`), so what GMX would refuse is never
   signed.
-- once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then, sized as a close is
-  (below): of what's left of the copy, so never of a position the user opened of their own after closing it by hand;
+- once an open executes, its **stop-loss** at the follow's `stop_loss_pct` from GMX's price then (brought in, if it
+  would trigger after GMX liquidates the copy at its leverage, to just before: `orders.stopRoomPct`), sized as a close
+  is (below): of what's left of the copy, so never of a position the user opened of their own after closing it by
+  hand. It keeps trying while the grant is on (it's never given up while the copy is open, nor when GMX has since raised
+  the market's minimum collateral so its liquidation comes first: it waits; once the position is closed, it's failed as
+  not needed);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less
   whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a
   liquidation: each executed decrease's actual size, from GMX's indexer, `positionChanges`, up to the block it has
   read, and from the EventEmitter's own `PositionDecrease` events after it, the position and its decreases both read at
   one block, so neither has a decrease the other misses (a node that hasn't reached that block is waited for);
-  while the indexer is more than 40 blocks behind the chain, it waits), but not the account's other automatic copies'
+  while the indexer is more than 40 blocks behind the chain, or can't be read, a copy executed within the last 10,000
+  blocks (about 40 minutes) is read from the chain's `PositionDecrease` events alone; an older one waits; and a
+  position read at a block before the copy executed, a node behind the one that gave its receipt, waits too), but not the account's other automatic copies'
   closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
   than the position. A reduction that isn't a copy's own order counts against copies at most once in all: each close
   records how much of each decrease (by its order key) it counted as its copy's, and no other copy counts that again
   (so two copies cut by hand once never each take the whole cut and leave copied exposure open). Then the copy's
   stop-loss is **cancelled** if GMX still holds it, and a stop-loss still being placed when its copy closed is cancelled
-  as soon as it's recorded. A close keeps trying for 30 minutes, then says to close it on the GMX page.
+  as soon as it's recorded. A copy has one close: another close of it already on its way (or done) leaves a second
+  nothing to close, never a second of the copy's whole size. A close keeps trying for 30 minutes, then says to close it
+  on the GMX page.
 
 **Sending and reading back.** The trade service's pass (one at a time, and an account's orders under its own lock,
 which stopping takes too) asks the signing service to sign each at the key's next pending nonce, and the signing service
 sends it; it never signs again at the same nonce (but a sweep replacing one stuck unmined), and a transaction is only
-ever sent again by the signing service, as it was signed (above). The receipt gives GMX's
+ever sent again by the signing service, as it was signed (above). The node's pending count doesn't take in a
+transaction the node hasn't got (the signing service answered `sent: false`, keeping it): so before each order, the
+key's own rows are checked too, and one of them signed and unmined at that nonce or after (or claimed and not yet read
+back) is sent again first while this one waits. A row the signing service refused outright gives its claim back, unless
+an earlier request for it went unanswered within the last 5 minutes (that one may still be signing). Past that, with
+nothing signed for it, the claim is given back too, as for a row left mid-signing. So no order holds the key's other
+orders behind it for good, and after Stop a close whose request went unanswered is never signed afresh: it waits out
+those minutes and is then failed as unsent. Those minutes are safe because the signing service enforces them: each
+request names when it was claimed (`requested_at`, on the database's clock), and the signing service keeps (and so
+sends) nothing signed more than a minute after that (`request_expired`), so a request held up there can't sign once its
+claim may have been given back, or the order moved to another key; and one whose record was held up past two minutes
+(its commit stalled, unseen by the trade service's lookup meanwhile) is kept but never sent by that request, nor by
+another request for the same order that was itself held up that long. Nor is such a row failed as unsent meanwhile (by
+Stop, a stale signal or its copy closing): a row failed then would never be read back, so it waits until its request
+can't be signing any more, and is decided then. Only an open no longer pushed (its signal stale, or its grant ended) may
+be replaced at its nonce, as above. The receipt gives GMX's
 order key (the EventEmitter's `OrderCreated` for the account); then `OrderExecuted` or `OrderCancelled` (GMX's keepers
 execute a market order in full or cancel it, with its reason). An executed order and what follows from it (the copy's
 stop-loss, or the cancel of it) are recorded in one transaction. Nothing that can still land is failed: a transaction
@@ -328,7 +377,8 @@ GMX still holds the order (asked after a day). Each pass reads back the 50 rows 
 waiting on the chain never keep newer ones from being read. A row left mid-signing by a restart is failed, never signed afresh.
 
 **The key retired.** Once an ended grant has nothing in flight (a transaction unmined for 15 minutes doesn't count:
-the sweep, at the key's next nonce, lands after it or takes its place), its key's leftover ETH (less the gas, from
+the sweep, at the key's next nonce, lands after it or takes its place; a row claimed and back in the queue does, and so
+does a stop-loss or the cancel of one still to be sent with its key, for the 30 minutes those keep trying), its key's leftover ETH (less the gas, from
 Arbitrum's own estimate, which carries the L1 data cost) is sent back to the account's wallet (the signing service
 signs a sweep only to it). The signed sweep is kept before it's sent, sent again as signed until it's mined, and signed
 afresh (to the same wallet) only once its nonce is taken or it's unmined for 15 minutes. Once it's mined, what's left is
@@ -336,7 +386,9 @@ read at its block (a sweep pays less than its fee cap): more than dust, and it's
 then the key is shredded. A key holding only dust is shredded straight away, with no gas estimate (a key that can't pay
 for a transfer can't be estimated for one), and each pass tries the grants it tried least recently first, so one that
 keeps failing never holds the others up. A sweep refused onchain keeps the key (it still holds the ETH), is logged for the owner, and isn't tried again
-by itself. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows and, from its ended grants, where the user was last
+by itself. So is a key holding more than dust whose grant never had terms signed (an approval sent without them): the
+signing service sends a key's ETH only to the account its signed terms name, so it's kept for the owner, never shredded
+with the user's ETH on it. Deleting the account's data (once automatic GMX trading is stopped) deletes its follows and, from its ended grants, where the user was last
 seen; its automatic copies stay as trades, and the data export lists the grants and their orders.
 
 ### Copying Hyperliquid traders onto GMX (`src/gmx/hlCopy.js`)
@@ -357,14 +409,20 @@ watcher (`hyperliquid/copy.js`) with the others; what the trader held when follo
   `HL_COPY_MAX_DRIFT_BPS` against the user since the trader's entry, nor once Hyperliquid, read live just before it's
   signed, shows the trader no longer holding that side of that coin (unread, it waits); then its stop-loss, as for a
   GMX trader's copy. Nothing is added to a position the user holds in that market that copying didn't open (a copy
-  of the other side still being closed, as the trader flips, doesn't count).
+  of the other side still being closed in that same market, as the trader flips, doesn't count). An earlier copy of
+  the coin is looked for in the market it was opened in, which may not be the one chosen now (the terms' markets or
+  GMX's depth changed since): still open there, nothing is opened; never marked closed without a close.
 - **A close:** the trader's close closes the copy (sized as above, never the user's own position); a close seen while
-  the open is still queued cancels it; one seen while the open is in flight is kept (`close_wanted_at`) and queued the
-  moment the open executes.
-- **Ended:** stopping the follow cancels its queued opens; the follow stops by itself once the account has no active GMX
+  the open is still queued and never claimed cancels it; one seen while the open is claimed or in flight is kept
+  (`close_wanted_at`) and queued the moment the open executes. That's decided under a lock on the open, which reading
+  it back as executed takes too, so the two never miss each other; executed meanwhile, the close is queued at once.
+  Stopping with `close: true` closes a copy only while it's still open, in the same transaction as its close, so a
+  close the watcher copied at the same moment is its one close.
+- **Ended:** stopping the follow cancels its queued opens that were never claimed (one claimed may be on its way:
+  the signing service is asked, and it's failed only if nothing was signed); the follow stops by itself once the account has no active GMX
   grant ("Stopped: your automatic-trading approval on GMX ended.").
 
-Tests: `test/gmxHlCopy.test.js`.
+Tests: `test/gmxHlCopy.test.js`; the second audit's regression tests (GX2-1 to GX2-10), `test/gmxAudit2-*.test.js`.
 
 ### The page (`public/gmx.html`, `public/gmx-auto.js`)
 
