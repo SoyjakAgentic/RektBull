@@ -41,7 +41,10 @@ test('a buy through 0x: a quote for what the contract trades (less the fee), the
   assert.equal(zx.buyToTrade(1000n), 1000n - 1000n * BigInt(FEE_BPS) / 10_000n);
   const z = stand();
   const got = await zx.quoteTrade({ ...BUY, zeroex: z });
-  assert.deepEqual(z.asked[0], { chainId: 8453, sellToken: WETH, buyToken: COIN, sellAmount: 990n, taker: CONTRACT, recipient: HOLD, slippageBps: 250, fundedInBatch: true });
+  const { settlers, ...asked } = z.asked[0];
+  assert.deepEqual(asked, { chainId: 8453, sellToken: WETH, buyToken: COIN, sellAmount: 990n, taker: CONTRACT, recipient: HOLD, slippageBps: 250, fundedInBatch: true });
+  // 0x's own read-back of the quote (zeroex.js, TD-1) checks it against the Settler this chain's registry names.
+  assert.deepEqual(await settlers(), [SETTLER]);
   assert.equal(got.settler, SETTLER);
   assert.deepEqual(zx.readSettlerCall(got.swapData), { recipient: HOLD, buyToken: COIN, minAmountOut: 1n, actions: 1 });
   // A sale: the proceeds to the contract (no recipient asked: the taker is the contract).
