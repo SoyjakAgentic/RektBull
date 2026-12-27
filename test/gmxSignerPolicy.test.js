@@ -196,6 +196,9 @@ test('an open: built here, to the SubaccountRouter, paying only the account, und
   await assert.rejects(gmx.sign(openReq(s, { size: 100 })), refused('needs_opt_in'), 'a thin market without the opt-in');
   await sendTerms(s, { markets: [ETH], thinMarkets: true, issuedAt: Date.now() + 1 });
   assert.ok((await gmx.sign(openReq(s, { size: 100 }))).tx_hash, 'with the opt-in');
+  // The very same open asked for again under another intent, at the same nonce (the node didn't take the first): a
+  // refusal, never a crash on the record of signed opens (CI's property test, seed 491607702).
+  await assert.rejects(gmx.sign(openReq(s, { size: 100 })), refused('already_signed'), 'the same open isn\'t signed twice');
   s.nonce = 1;
   await assert.rejects(gmx.sign(openReq(s, { size: 10, collateral: 10 })), refused('wrong_nonce'), 'only at the key\'s next nonce');
   assert.ok((await gmx.sign(openReq(s, { size: 10, collateral: 10, gas: { nonce: 1 } }))).tx_hash);

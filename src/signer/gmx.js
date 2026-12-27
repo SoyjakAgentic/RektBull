@@ -295,10 +295,13 @@ async function sign(req, { now = Date.now() } = {}) {
     raw = out.raw;
   } catch (err) {
     // The same intent signed at the same moment by another request: its transaction is the answer.
-    if (err.code !== '23505' || !intent) throw err;
-    const had = await signedFor(subaccount, intent);
-    if (!had) throw err;
-    return again(had, { account, kind, now });
+    if (err.code !== '23505') throw err;
+    const had = intent ? await signedFor(subaccount, intent) : null;
+    if (had) return again(had, { account, kind, now });
+    // The very same open (the same bytes, at the same nonce) signed already for another intent, as when the node didn't
+    // take the first and an identical one is asked for: refused, not signed or counted twice.
+    if (err.constraint === 'gmx_opens_pkey') no('This exact open was signed already, for another request: the same transaction isn\'t signed twice.', 'already_signed', 409);
+    throw err;
   }
   // Sent from here, once it's recorded: never handed back to be sent later.
   const sent = await broadcast(raw);
