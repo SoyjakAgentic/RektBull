@@ -22,6 +22,7 @@
 const crypto = require('crypto');
 const db = require('../config/db');
 const rules = require('./rules');
+const { steps } = require('../lib/steps');
 const solana = require('./solana');
 const { walletCalls: evmCalls } = require('./calls');
 
@@ -158,9 +159,15 @@ function seenPreview(input) {
  */
 async function trade(account, input) {
   const seen = seenPreview(input);
-  const started = Date.now();
-  const p = await prepare({ ...inputOf(account, input), seen });
-  const prepareMs = Date.now() - started;
+  const timer = steps();
+  // The fee to offer the wallet, by the user's speed setting, read alongside the checks; a fee that couldn't be read
+  // leaves it to the wallet, saying why. On Solana the priority fee is already in the transaction (trade/solana.js).
+  const chainIn = String(input.chain || '').toLowerCase();
+  const feesRead = isSolana(chainIn) ? null : timer.time('network_fee', rules.settingsFor(account.id)
+    .then(({ send_speed: speed }) => require('./fees').suggest(chainIn, speed)
+      .catch(err => ({ speed, none: `The fee couldn't be read from ${chainIn} (${err.message}), so your wallet chooses it.` }))));
+  feesRead?.catch(() => {}); // awaited below, once the checks have passed; a refusal before then leaves it unread
+  const p = await prepare({ ...inputOf(account, input), seen, timer });
   if (seen && seen.base === p.base) {
     // Compared as rates (what's received per unit spent), so a preview of another amount still counts.
     const now = BigInt(p.summary.buy_amount) * BigInt(seen.sell_amount);
@@ -170,12 +177,10 @@ async function trade(account, input) {
     }
   }
   const calls = walletCalls(p);
-  const timing = { prepare_ms: prepareMs, previewed: !!seen };
-  // The fee to offer the wallet, by the user's speed setting; a fee that couldn't be read leaves it to the wallet, saying why.
-  const { send_speed: speed } = await rules.settingsFor(account.id);
-  // On Solana the priority fee is already in the transaction (trade/solana.js).
-  const fees = p.chain === 'solana' ? p.summary.priority_fee
-    : await require('./fees').suggest(p.chain, speed).catch(err => ({ speed, none: `The fee couldn't be read from ${p.chain} (${err.message}), so your wallet chooses it.` }));
+  const fees = p.chain === 'solana' ? p.summary.priority_fee : await feesRead;
+  // The server's whole time, the network fee read included (it may finish after prepare).
+  const { total_ms: totalMs, steps: took } = timer.view();
+  const timing = { total_ms: totalMs, previewed: !!seen, steps: took };
   const { rows } = await db.query(
     `INSERT INTO trade_proposals (id, account_id, wallet, chain, side, token, base, amount_usd, sell_fraction, plan, calls, status, approved_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'approved', now()) RETURNING *`,
@@ -236,12 +241,21 @@ async function approve(account, id, input = {}) {
   return { ...present(rows[0]), ...(exitOrders.length ? { exit_orders: exitOrders } : {}) };
 }
 
+/** A time the page measured, in whole ms, or null if it isn't one (0 to 10 minutes). */
+// Only a number, or a string of digits: anything else from the page (an object, an array) is dropped, never coerced,
+// so a measurement can't stop a submission from being recorded (#249 review).
+const msOf = v => {
+  const ms = typeof v === 'number' ? v : typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? Number(v) : NaN;
+  return Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
+};
+
 /**
  * The user's wallet sent the trade. clickToPromptMs, from the page: how long from
  * the click until the wallet was asked to sign (kept on one-click trades). stepHashes, on EVM when the wallet sent the
  * calls one by one: each step's own transaction ({ step: hash }), where the trade service looks for the fee.
+ * pageTiming, from the page: { checks_ms, guard_ms } (trade.js go), kept with the click's other times.
  */
-async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes = null) {
+async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes = null, pageTiming = null) {
   const row = await load(account, id);
   const isHash = h => /^0x[0-9a-fA-F]{64}$/.test(String(h || ''));
   const ok = row.chain === 'solana' ? solana.isSignature(txHash) : isHash(txHash);
@@ -255,13 +269,17 @@ async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes
     }
     steps = Object.fromEntries(entries.map(([step, h]) => [step, h.toLowerCase()]));
   }
-  const ms = Number(clickToPromptMs);
-  const timed = clickToPromptMs !== null && clickToPromptMs !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= 10 * 60 * 1000 ? Math.round(ms) : null;
+  const timed = msOf(clickToPromptMs);
+  // The page's own times (trade.js go): the checks as it waited for them, and the signing guard. Only known keys, as numbers.
+  const page = pageTiming && typeof pageTiming === 'object'
+    ? Object.fromEntries(['checks_ms', 'guard_ms'].map(k => [k, msOf(pageTiming[k])]).filter(([, v]) => v !== null)) : {};
   const { rows } = await db.query(
     `UPDATE trade_proposals SET status = 'submitted', tx_hash = $3, submitted_at = now(), step_hashes = $5,
-       plan = CASE WHEN $4::int IS NULL OR plan->'timing' IS NULL THEN plan ELSE jsonb_set(plan, '{timing,click_to_prompt_ms}', to_jsonb($4::int)) END
+       plan = CASE WHEN plan->'timing' IS NULL THEN plan
+                   ELSE jsonb_set(CASE WHEN $4::int IS NULL THEN plan ELSE jsonb_set(plan, '{timing,click_to_prompt_ms}', to_jsonb($4::int)) END,
+                                  '{timing,page}', $6::jsonb) END
      WHERE id = $1 AND account_id = $2 AND status = 'approved' RETURNING *`,
-    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed, steps ? JSON.stringify(steps) : null],
+    [id, account.id, row.chain === 'solana' ? txHash : txHash.toLowerCase(), timed, steps ? JSON.stringify(steps) : null, JSON.stringify(page)],
   );
   if (!rows.length) throw Object.assign(new Error('only an approved proposal can be marked as sent'), { status: 409 });
   return present(rows[0]);
@@ -274,7 +292,7 @@ async function submitted(account, id, txHash, clickToPromptMs = null, stepHashes
  * With `public` (after the grace period, when it hasn't landed): the same signed transaction the usual way too, for a
  * trade already sent; it can only land once (the same signature).
  */
-async function sendSigned(account, id, signed, { clickToPromptMs = null, public: publicToo = false } = {}) {
+async function sendSigned(account, id, signed, { clickToPromptMs = null, pageTiming = null, public: publicToo = false } = {}) {
   const row = await load(account, id);
   if (row.chain !== 'solana' || !row.calls?.private) throw Object.assign(new Error('only a Solana trade with your tip is sent by RektBull; your wallet sends the others'), { status: 409 });
   const signature = solana.checkSigned(row.calls.transaction, signed, row.wallet);
@@ -307,7 +325,7 @@ async function sendSigned(account, id, signed, { clickToPromptMs = null, public:
     // Marked sent before it goes anywhere: from here it can't be cancelled, and the confirmation worker follows it (it
     // fails it if it isn't seen onchain within 30 minutes). A send that's repeated (its answer was lost) sends the same
     // transaction again, which lands once (#207 review).
-    await submitted(account, id, signature, clickToPromptMs);
+    await submitted(account, id, signature, clickToPromptMs, null, pageTiming);
     firstSend = new Date();
   }
   // Sent again after a route already took it: not the usual way now (that waits for the grace period).
