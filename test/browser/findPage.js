@@ -15,7 +15,7 @@ if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const FEE = '0x' + 'fe'.repeat(20);
 const ERC20 = new ethers.Interface(['function transfer(address to, uint256 amount)', 'function approve(address spender, uint256 amount)']);
 // The fee wallets are pinned in the page's signing guard (public/guard.js), so its transfers pass.
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', CLAIM_FEE_WALLET_EVM: FEE});
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', CLAIM_FEE_WALLET_EVM: FEE});
 
 (async () => {
   const db = require('../../src/config/db');
@@ -46,7 +46,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
       ],
       summary: { claimable: 2, claimable_usd: 1000, not_priced: 1, chains: ['base'] },
       sources: [{ id: 'merkl', name: 'Merkl rewards', read: true }, { id: 'programs', name: 'Airdrops RektBull added', read: true }],
-      not_checked: [], fee: { bps: 500, rate: '5%', safety_pro: false, standard_rate: '5%', pro_rate: '5%' },
+      not_checked: [], fee: { bps: 500, rate: '5%' },
       note: 'Checking is free.',
     };
   };
@@ -64,7 +64,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
         { id: `merkl:8453:${RWD}`, token: { address: RWD, symbol: 'RWD', decimals: 6 }, receive: '1000.0', receive_usd: 1000, fee: '50.0', fee_raw: '50000000', fee_usd: 50, fee_reason: null, keep: '950.0' },
         { id: `merkl:8453:${PTS}`, token: { address: PTS, symbol: 'PTS', decimals: 6 }, receive: '500.0', receive_usd: null, fee: '0.0', fee_raw: '0', fee_usd: null, fee_reason: 'the token can\'t be transferred yet, so this claim is free', keep: '500.0' },
       ],
-      fee: { bps: 500, rate: '5%', safety_pro: false, to: FEE }, warnings: [],
+      fee: { bps: 500, rate: '5%', to: FEE }, warnings: [],
       note: 'Your wallet shows 2 calls.',
     };
   };

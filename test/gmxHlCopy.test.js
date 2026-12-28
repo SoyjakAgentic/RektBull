@@ -15,7 +15,7 @@ const RECEIVER = '0x' + 'b1'.repeat(20);
 const AUTO_FEE = '0x' + 'b2'.repeat(20);
 Object.assign(process.env, {
   GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10', GMX_AUTO_ENABLED: 'true',
-  GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE, JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '',
+  GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE, JWT_SECRET: 'test-secret',
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_COPY_ENABLED: 'true', HL_WEIGHT_PER_MINUTE: '100000', HL_AUTO_HIP3_DEXES: '',
   HL_COPY_MAX_DRIFT_BPS: '100',
 });
@@ -31,10 +31,14 @@ chainState.uints[C.uiFeeFactorKey(AUTO_FEE)] = 5n * 10n ** 26n;
 chainState.allowance = 10n ** 9n;
 
 /* Arbitrum's transaction methods: what's sent, its receipts and GMX's order events. */
-const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000 };
+const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, pool: new Set(), nonceOf: new Map() };
+// As a real node's: the pending count goes past what's in its pool (each transaction it took, by nonce), on from the
+// last mined; a transaction it didn't take isn't counted (GX2-2).
+const pendingNonce = () => { let n = node.nonce; while (node.pool.has(n)) n += 1; return n; };
+
 const reads = rpc.evmRpc;
 rpc.evmRpc = async (chain, method, params) => {
-  if (method === 'eth_getTransactionCount') return ethers.toQuantity(node.nonce);
+  if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'pending' ? pendingNonce() : node.nonce);
   if (method === 'eth_estimateGas') return ethers.toQuantity(3000000n);
   if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
   if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
@@ -61,9 +65,10 @@ signerClient.gmxSign = async req => {
   signer.kept.set(ethers.keccak256(raw), raw);
   if (req.intent) signer.intents.set(req.intent, ethers.keccak256(raw));
   node.sent.push(raw);
+  node.pool.add(req.gas?.nonce); node.nonceOf.set(ethers.keccak256(raw), req.gas?.nonce);
   return { tx_hash: ethers.keccak256(raw), sent: true };
 };
-signerClient.gmxRebroadcast = async ({ tx_hash: hash }) => { if (signer.kept.has(hash)) node.sent.push(signer.kept.get(hash)); return { sent: signer.kept.has(hash) }; };
+signerClient.gmxRebroadcast = async ({ tx_hash: hash }) => { if (signer.kept.has(hash)) { node.sent.push(signer.kept.get(hash)); node.pool.add(node.nonceOf.get(hash)); } return { sent: signer.kept.has(hash) }; };
 signerClient.gmxIntent = async ({ intent }) => {
   if (!signer.intents.has(intent)) { const e = new Error('This service signed nothing for that intent.'); e.refused = true; e.code = 'unknown_intent'; e.status = 404; throw e; }
   return { tx_hash: signer.intents.get(intent) };

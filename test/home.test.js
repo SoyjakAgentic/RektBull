@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ...(DB ? { DATABASE_URL: DB } : {}) });
 const home = require('../src/services/home');
 const rpc = require('../src/providers/rpc');
 const explorer = require('../src/providers/explorer');
@@ -67,7 +67,7 @@ test('identify: a token, a governor, a Safe, an NFT collection, a contract, a wa
   assert.equal(r.kind, 'token');
   assert.equal(r.summary, 'A token on Base');
   assert.deepEqual(r.chains, [{ chain: 'base', kind: 'token', name: 'Test Dollar', symbol: 'TUSD', decimals: 6, total_supply: '1000.0' }]);
-  assert.equal(r.next[0].href, `/safety?chain=base&token=${A('1')}`);
+  assert.equal(r.next[0].href, `/token?chain=base&token=${A('1')}`);
   assert.match(r.source, /RPC/);
 
   r = await look(A('2'));

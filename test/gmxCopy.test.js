@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
 const RECEIVER = '0x' + 'b1'.repeat(20);
-Object.assign(process.env, { GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10', JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10', JWT_SECRET: 'test-secret' });
 delete process.env.GMX_MAX_LEVERAGE;
 if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
@@ -195,11 +195,42 @@ test('following GMX traders: reads, alerts, one-tap copies and the routes', { sk
   // The trader's leverage is read now, not the one recorded: they've since added collateral (5×).
   const btcShort = (collateral, collateralToken) => position({ account: L, market: BTC_MARKET, isLong: false, sizeUsd: 10000n * e30, tokens: 16666667n, collateral, collateralToken, at: now });
   chainState.accounts[L] = [btcShort(2000n * 10n ** 6n)];
-  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 2 });
+  // A stop-loss GMX's liquidation would come first at 40× is refused (GX2-7: under 100 / 40 less GMX's minimum collateral
+  // and fees); 1% is taken.
+  await assert.rejects(copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 2 }), err => err.status === 400 && /under 1\.5 at up to 40×/.test(err.message));
+  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: 1 });
   assert.deepEqual([(await copy.prepare(acct, openSig.id)).copy.trader_leverage, (await copy.prepare(acct, openSig.id)).summary.leverage], [5, 5]);
   // A higher cap takes the trader's leverage, brought down to what GMX allows on BTC (25×, less RektBull's room: 22.5×).
+  // There GMX liquidates within a 0.44% move (4% minimum collateral here), before any stop-loss: a copy with one is
+  // refused, never sent with a stop-loss that can't be reached (GX2-7). Without one, it's prepared.
   chainState.accounts[L] = [btcShort(300n * 10n ** 6n)];
+  await refused(copy.prepare(acct, openSig.id), 'stop_past_liquidation');
+  await copy.update(acct, follow.id, { stop_loss_pct: null });
   assert.equal((await copy.prepare(acct, openSig.id)).summary.leverage, 22.5);
+  // The stop-loss's room is worked out at the leverage the copy opens at, brought down to the market's (the #260
+  // review): at a 10% minimum collateral factor, the trader's 33× is opened at 9×, where GMX liquidates after a 1.11%
+  // move, so a 1% stop-loss is brought in to 0.61%, never refused for the 33× that isn't opened.
+  const btcMcf = C.minCollateralFactorKey(BTC_MARKET);
+  const wasMcf = chainState.uints[btcMcf];
+  chainState.uints[btcMcf] = 10n ** 29n;
+  try {
+    await copy.update(acct, follow.id, { stop_loss_pct: 1 });
+    const fitted = await copy.prepare(acct, openSig.id);
+    assert.deepEqual([fitted.summary.leverage, fitted.copy.stop_loss_pct], [9, 0.61]);
+  } finally { chainState.uints[btcMcf] = wasMcf; }
+  // Checked again on the order builder's own read of GMX's settings (the #260 review): GMX raises BTC's minimum
+  // collateral to 10% between the copy's read and the builder's, which still opens it at 5×, where GMX now liquidates
+  // after a 9.5% move: the copy's 10% stop-loss would come too late, so it's refused, never sent.
+  await copy.update(acct, follow.id, { max_leverage: 5, stop_loss_pct: 10 });
+  const gmxChain = require('../src/gmx/chain');
+  const settings = gmxChain.settings;
+  let reads = 0;
+  gmxChain.settings = async (...a) => { const r = await settings.apply(gmxChain, a); if (++reads === 1) chainState.uints[btcMcf] = 10n ** 29n; return r; };
+  try {
+    await refused(copy.prepare(acct, openSig.id), 'stop_past_liquidation');
+  } finally { gmxChain.settings = settings; chainState.uints[btcMcf] = wasMcf; }
+  assert.equal((await copy.prepare(acct, openSig.id)).copy.stop_loss_pct, 10, 'with no change between the reads, it\'s prepared');
+  await copy.update(acct, follow.id, { max_leverage: 40, stop_loss_pct: null });
   chainState.accounts[L] = [btcShort(1000n * 10n ** 6n)];
 
   // Read again before preparing: a trader who has closed (not yet read by the worker) isn't copied, nor one unread.

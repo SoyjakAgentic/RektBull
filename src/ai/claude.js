@@ -6,14 +6,14 @@
  * Server-side refusal fallback is on: if the model declines, the API re-runs
  * the request on a fallback model it picks by refusal category. A request
  * that every model declines comes back with stop_reason "refusal", which is
- * reported as an error so the run is refunded.
+ * reported as an error.
  */
 const Anthropic = require('@anthropic-ai/sdk');
 const env = require('../config/env');
 
 let client = null;
 function getClient() {
-  if (!env.anthropicApiKey) throw Object.assign(new Error('AI reports are not set up: ANTHROPIC_API_KEY is not configured'), { status: 503 });
+  if (!env.anthropicApiKey) throw Object.assign(new Error('AI is not set up: ANTHROPIC_API_KEY is not configured'), { status: 503 });
   if (!client) client = new Anthropic({ apiKey: env.anthropicApiKey });
   return client;
 }
@@ -103,12 +103,11 @@ async function write({ system, prompt, maxTokens = 4000 }) {
     messages: [{ role: 'user', content: prompt }],
   });
   await recordUsage(response.model, response.usage); // billed even when refused
-  require('../payments/aiAllowance').add(costOf(response.model, response.usage)); // the run's AI cost (Safety Pro's allowance)
   if (response.stop_reason === 'refusal') {
-    throw Object.assign(new Error('The report could not be written for this token'), { status: 502 });
+    throw Object.assign(new Error('The AI declined to write it'), { status: 502 });
   }
   const text = response.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-  if (!text) throw Object.assign(new Error('The report came back empty'), { status: 502 });
+  if (!text) throw Object.assign(new Error('The AI\'s answer came back empty'), { status: 502 });
   return { text, model: response.model, usage: response.usage };
 }
 
@@ -134,7 +133,6 @@ async function analyze({ model, system, prompt, maxTokens = 8000, webSearches = 
   await recordUsage(response.model, response.usage);
   const searches = Number(response.usage?.server_tool_use?.web_search_requests || 0);
   const usd = (costOf(response.model, response.usage) || 0) + searches * 0.01; // $10 per 1,000 searches
-  require('../payments/aiAllowance').add(usd);
   if (response.stop_reason === 'refusal') throw Object.assign(new Error('The analysis was declined'), { status: 502 });
   const urls = [];
   for (const b of response.content) {

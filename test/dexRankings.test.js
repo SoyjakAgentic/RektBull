@@ -8,7 +8,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '' });
 
 const gt = require('../src/providers/geckoterminal');
 const dr = require('../src/services/dexRankings');

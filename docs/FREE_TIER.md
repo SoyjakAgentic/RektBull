@@ -74,12 +74,12 @@ explorer calls), whether each of the 60 largest early receivers is a contract
 calls each), each funder's funding up to 3 steps back toward the deployer
 (shared funders are read once), balances and supply (RPC). That is roughly
 60 to 120 explorer calls and 100 RPC reads on EVM chains, and about 150
-Solana RPC calls. It's cached 30 minutes per token, sold at 2 points or $0.50
-(30 a day in Safety Pro), and the agent reads only the flagged wallets'
+Solana RPC calls. It's cached 30 minutes per token, runs for a young coin's buy and for Launch Safety (free), and
+the agent reads only the flagged wallets'
 balances after its first check. Explorer free plans allow about 5 calls a
 second, so a check takes 10 to 30 seconds. **Set `RPC_URLS_SOLANA`** (a free
 Helius or Alchemy plan): the public Solana endpoint rate-limits hard, and a
-check that reads too little is refused and not charged, rather than guessed.
+check that reads too little is refused, rather than guessed.
 
 ## What's not on free data yet
 
@@ -113,17 +113,14 @@ paid plan (from about $20 a month for 50,000 emails).
 
 Every AI call's tokens are recorded per model and day, with an estimated
 cost from list prices (`GET /v1/admin/provider-usage`, under `ai`), so the
-real cost per report can be read rather than guessed.
+real cost of each AI feature can be read rather than guessed.
 
 
-At the default model (Opus 5.5: $4 per million input tokens, $20 per million
-output), a report costs at most about $0.11 of AI usage (it is capped at 4,000
-output tokens) against a $3 price; a proposal summary is capped at 1,500
-output tokens. Quick checks and the AI agents' scheduled runs use no AI. Each
-run's AI cost is stored (`runs.ai_cost_usd`). Safety Pro's AI runs come out
-of a $2 allowance every 30 days (PAYMENTS.md), so one Pro user can't cost
-more than about $2 a month in AI. To lower cost further, set `REPORT_MODEL`
-and `REPORT_EFFORT`; no code change needed.
+Nothing users run costs RektBull AI: the AI writes the weekly digest (`REPORT_MODEL`, capped at 1,600 output
+tokens a draft), the Polymarket forecasts (`FORECAST_SCREEN_MODEL`, `FORECAST_MODEL`, behind their admin switch)
+and the meme picks' explanations (`MEME_PROPOSAL_MODEL`, 600 tokens each); token checks and the AI agents'
+scheduled runs use none. All of it is capped by the admin panel's daily AI budget. To lower cost further, change
+those models or `REPORT_EFFORT`; no code change needed.
 
 ## Paid plans chosen for launch (Chainstack)
 

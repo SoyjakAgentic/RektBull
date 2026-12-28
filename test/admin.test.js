@@ -14,7 +14,7 @@ const ADMIN = '0x' + 'ad'.repeat(20);
 const USER = '0x' + 'ab'.repeat(20);
 
 test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, TRADING_ENABLED: 'true' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', ADMIN_WALLETS: ADMIN, TRADING_ENABLED: 'true' });
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
@@ -43,8 +43,8 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   /* ── who may use it ── */
   assert.equal((await call('GET', '/v1/admin/overview', null, null)).status, 401);
   assert.equal((await call('GET', '/v1/admin/overview', null, issueToken(user))).status, 403, 'not an admin wallet');
-  assert.equal((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' }, issueToken(user))).status, 403);
-  const old = await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' }, stale);
+  assert.equal((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, reason: 'launch offer' }, issueToken(user))).status, 403);
+  const old = await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, reason: 'launch offer' }, stale);
   assert.equal(old.status, 401);
   assert.equal(old.body.error, 'sign_in_again', 'a change needs a sign-in from the last 15 minutes');
   const ov = await call('GET', '/v1/admin/overview', null, stale);
@@ -53,41 +53,27 @@ test('admin panel: prices, agents and emergency stops', { skip: !DB && 'set TEST
   assert.equal(ov.body.agents.length, 9, 'the eight agents and Channel Poster');
   assert.match(await page('/admin'), /<meta name="robots" content="noindex">/);
 
-  /* ── prices: checked, logged, and everywhere at once ── */
-  assert.equal((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900 })).status, 400, 'a reason is required');
-  assert.match((await call('PUT', '/v1/admin/prices/launch_check', { price_cents: -1, reason: 'oops' })).body.message, /from \$0 to \$1,000/);
-  assert.match((await call('PUT', '/v1/admin/prices/token_report', { points: 3, reason: 'try' })).body.message, /only price_cents/);
-  assert.match((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, pro_fee_bps: 500, reason: 'try' })).body.message, /Safety Pro fee can't be more/);
+  /* ── fees: checked, logged, and everywhere at once ── */
+  assert.equal((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400 })).status, 400, 'a reason is required');
+  assert.match((await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 1500, reason: 'oops' })).body.message, /from 0% to 10%/);
+  assert.match((await call('PUT', '/v1/admin/prices/airdrop_claim', { price_cents: 300, reason: 'try' })).body.message, /Nothing to change: send fee_bps/, 'a price is no field here');
+  for (const gone of ['launch_check', 'token_report', 'pro_30d']) assert.equal((await call('PUT', `/v1/admin/prices/${gone}`, { fee_bps: 1, reason: 'try' })).status, 404, `${gone}: nothing is sold`);
+  for (const gone of ['/v1/admin/ai-allowance', '/v1/admin/free-points']) assert.equal((await call('PUT', gone, { reason: 'try' })).status, 404, gone);
 
-  const set = await call('PUT', '/v1/admin/prices/launch_check', { price_cents: 4900, reason: 'launch offer' });
+  const set = await call('PUT', '/v1/admin/prices/airdrop_claim', { fee_bps: 400, reason: 'launch offer' });
   assert.equal(set.status, 200);
-  assert.deepEqual(set.body.product.current, { price_cents: 4900, points: 2 });
-  assert.equal((await call('GET', '/v1/catalog', null, null)).body.products.find(p => p.id === 'launch_check').price_cents, 4900);
-  assert.match(await page('/agents/launch-safety'), /or \$49 on the Safety page/);
-  assert.match(await page('/llms.txt'), /launch check \$49\)/);
-  const unpaid = await call('POST', '/v1/launch/check', { chain: 'base', token: '0x' + '12'.repeat(20) }, null);
-  assert.equal(unpaid.status, 402);
-  assert.equal(unpaid.body.message, 'Launch check costs $49.00.', 'the paid route reads the price on each request');
+  assert.deepEqual(set.body.product.current, { fee_bps: 400 });
+  assert.equal((await call('GET', '/v1/catalog', null, null)).body.products.find(p => p.id === 'airdrop_claim').fee_bps, 400);
+  // The built pages name the rate in a slot their script fills from /v1/site (src/pages/siteState.js).
+  assert.equal((await call('GET', '/v1/site', null, null)).body.fills['fee:airdrop_claim'], '4%');
+  assert.equal((await call('GET', '/v1/catalog', null, null)).body.free_points, undefined);
 
-  await call('PUT', '/v1/admin/prices/pro_30d', { price_cents: 1200, reason: 'new price' });
-  assert.match(await page('/agents/token-watch'), /part of Safety Pro \(\$12 for 30 days\)/);
-  assert.match((await call('PUT', '/v1/admin/ai-allowance', { cents_per_30_days: 1300, reason: 'more AI' })).body.message, /from \$0 to \$12/, 'never more than the pass costs');
-  assert.equal((await call('PUT', '/v1/admin/ai-allowance', { cents_per_30_days: 300, reason: 'more AI' })).status, 200);
-  assert.equal(require('../src/payments/catalog').SAFETY_PRO.ai_allowance.cents_per_30_days, 300);
-  assert.equal((await call('PUT', '/v1/admin/free-points', { per_month: 40, reason: 'launch' })).status, 200);
-  assert.equal((await call('GET', '/v1/catalog', null, null)).body.free_points.per_month, 40);
-  // The built page names the figure in a slot its script fills from /v1/site (src/pages/siteState.js).
-  assert.match(await page('/safety'), /for <span data-fill="free_points">\d+<\/span> free points a month/);
-  assert.equal((await call('GET', '/v1/site', null, null)).body.fills.free_points, '40');
-  assert.match((await call('PUT', '/v1/admin/free-points', { new_wallet: 50, reason: 'more for new' })).body.message, /new wallet can't get more/);
-
-  const back = await call('DELETE', '/v1/admin/prices/launch_check', { reason: 'offer over' });
-  assert.deepEqual(back.body.product.current, { price_cents: 50, points: 2 });
+  const back = await call('DELETE', '/v1/admin/prices/airdrop_claim', { reason: 'offer over' });
+  assert.deepEqual(back.body.product.current, { fee_bps: 500 });
   const { body: { log } } = await call('GET', '/v1/admin/log?key=price', null);
-  assert.deepEqual(log.map(l => [l.action, l.key, l.before, l.after, l.reason, l.wallet]).slice(0, 3), [
-    ['price_default', 'price:launch_check', { price_cents: 4900 }, null, 'offer over', ADMIN],
-    ['price', 'price:pro_30d', null, { price_cents: 1200 }, 'new price', ADMIN],
-    ['price', 'price:launch_check', null, { price_cents: 4900 }, 'launch offer', ADMIN],
+  assert.deepEqual(log.map(l => [l.action, l.key, l.before, l.after, l.reason, l.wallet]).slice(0, 2), [
+    ['price_default', 'price:airdrop_claim', { fee_bps: 400 }, null, 'offer over', ADMIN],
+    ['price', 'price:airdrop_claim', null, { fee_bps: 400 }, 'launch offer', ADMIN],
   ]);
 
   /* ── an agent hidden: unlisted, still working by its link ── */

@@ -9,13 +9,10 @@ const logger = require('../config/logger');
 
 /** Every job, how often it runs, and what it does (for the panel). */
 const JOBS = {
-  deposits: { every_ms: null, role: 'worker', what: 'Credits stablecoin deposits (every WATCHER_INTERVAL_MS)' },
   cache_purge: { every_ms: 60 * 60 * 1000, role: 'worker', what: 'Clears expired cache rows' },
   retention: { every_ms: 60 * 60 * 1000, role: 'worker', what: 'Deletes data past the privacy page\'s periods' },
-  nowpayments: { every_ms: 5 * 60 * 1000, role: 'worker', what: 'Re-checks hosted checkouts under way' },
   newsletter: { every_ms: 5 * 60 * 1000, role: 'worker', what: 'Sends the weekly newsletter' },
   research: { every_ms: 60 * 60 * 1000, role: 'worker', what: 'Drafts the weekly digest' },
-  pass_reminders: { every_ms: 60 * 60 * 1000, role: 'worker', what: 'Safety Pro renewal reminders' },
   agents: { every_ms: 5 * 60 * 1000, role: 'worker', what: 'Scheduled AI agents' },
   channel_poster: { every_ms: 30 * 60 * 1000, role: 'worker', what: 'Channel Poster drafts' },
   wallet_tracker: { every_ms: 5 * 1000, role: 'worker', what: 'Reads followed wallets\' trades (Wallet Tracker): due chains only, once a minute where they\'re pushed' },
@@ -64,7 +61,7 @@ async function status() {
   const now = Date.now();
   return Object.entries(JOBS).map(([name, j]) => {
     const r = by[name] || {};
-    const every = j.every_ms ?? (j.role === 'trade' ? env.tradeTickMs : env.watcherIntervalMs);
+    const every = j.every_ms ?? env.tradeTickMs; // the trade service's jobs run on its tick
     const lastOk = r.last_ok_at ? new Date(r.last_ok_at).getTime() : null;
     return {
       name, ...j, every_ms: every, runs: Number(r.runs || 0), last_ok_at: r.last_ok_at || null, last_error_at: r.last_error_at || null, last_error: r.last_error || null,

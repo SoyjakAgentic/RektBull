@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 
 (async () => {
   const db = require('../../src/config/db');
@@ -41,10 +41,8 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     await page.locator('#p-find', { hasText: 'Free to check; 5% of what you claim' }).waitFor();
     assert.doesNotMatch(await page.textContent('#p-find'), /Safety Pro/, 'one claim fee for everyone: no Safety Pro rate named');
     const pricing = await page.textContent('#plans');
-    assert.match(pricing, /30 free points a month/);
-    assert.match(pricing, /\$9 for 30 days · \$79 a year/);
     assert.match(pricing, /5% of a claim/);
-    assert.doesNotMatch(pricing, /with Safety Pro|claim fee instead/);
+    assert.doesNotMatch(pricing, /Safety Pro|free points|for 30 days|claim fee instead/, 'no plans to buy: free, and fees on results');
     assert.doesNotMatch(pricing, /yield/i);
     assert.match(pricing, /1% of each trade/);
     await page.locator('#p-trade', { hasText: '1% per trade' }).waitFor();
@@ -62,15 +60,14 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     assert.deepEqual(await page.locator('#ask-result a.go').evaluateAll(as => as.map(a => a.getAttribute('href'))), [`/portfolio?wallet=${WALLET}`, `/find?wallet=${WALLET}`]);
     console.log('✔ a wallet: what it is, with its source and the chain that couldn\'t be read, then its holdings and rewards');
 
-    // A token: sent to the safety check, which opens filled in.
+    // A token: sent to its token page (the checks run there and before every trade).
     await page.fill('#ask', TOKEN);
     await page.getByRole('button', { name: 'Check for free' }).click();
     await page.locator('#ask-result', { hasText: 'A token on Base' }).waitFor();
     assert.match(await page.textContent('#ask-result'), /Base: a token: Test Dollar \(TUSD\)/);
     await page.getByRole('link', { name: /Check TUSD on Base before you buy it/ }).click();
-    await page.waitForURL(/\/safety\?chain=base/);
-    await page.waitForFunction(t => document.getElementById('token').value === t && document.getElementById('chain').value === 'base', TOKEN);
-    console.log('✔ a token: opens the safety check, filled in (checking is still a click)');
+    await page.waitForURL(u => u.pathname === '/token' && u.searchParams.get('chain') === 'base' && u.searchParams.get('token') === TOKEN);
+    console.log('✔ a token: opens its token page');
 
     // A governor (from a link): said what it is; RektBull has no desk for it.
     await page.goto(url + '/?q=' + GOV);

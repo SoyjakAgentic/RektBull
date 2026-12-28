@@ -1,5 +1,5 @@
 /* Launches: AI picks. Coins RektBull's rules picked, after its safety checks, with the AI's short explanation of the facts;
- * a public scorecard against everything else the rules let through. Acting on a pick costs AI credits and opens the
+ * a public scorecard against everything else the rules let through. Picks are free; acting on one opens the
  * Trade desk, whose checks run again before the wallet signs. */
 (function () {
   'use strict';
@@ -57,12 +57,10 @@
       const out = await api('GET', '/v1/ai/proposals');
       const m = out.meme;
       rules(m.rules, m.thresholds, m.refresh_minutes);
-      const cost = m.price_usd > 0 ? `Acting on a pick costs $${m.price_usd} of AI credits; the trade itself has RektBull's usual 1% fee.` : 'Picks are free; the trade itself has RektBull\'s usual 1% fee.';
+      const cost = 'Picks are free; the trade itself has RektBull\'s usual 1% fee.';
       $('p-about').textContent = `${m.about} ${cost}${out.offered.meme ? '' : ' Picks aren\'t switched on yet: RektBull is building the scorecard first.'}`;
       $('p-settings').hidden = false;
       $('p-on').checked = !!out.settings.meme;
-      const c = out.ai_credits;
-      $('p-credits').textContent = m.price_usd > 0 ? (c ? `AI credits: ${c.left_pct}% of this month's allowance left, $${Number(c.topup_usd).toFixed(2)} top-up.` : 'Acting on a pick needs AI credits (Safety Pro).') : '';
       // Live picks first; expired and dismissed ones after, one line each.
       const live = p => ['offered', 'approved'].includes(p.status);
       const picks = out.proposals.filter(p => p.venue === 'meme' && p.signal).sort((a, b) => live(b) - live(a));
@@ -76,14 +74,14 @@
         return el('div', { class: 'row proposal' },
           el('div', {},
             el('strong', {}, `${s.symbol || s.token.slice(0, 8)} on ${NAMES[p.chain] || p.chain}`), ' ',
-            el('span', { class: 'small muted' }, `· ${p.status} · picked ${new Date(s.picked_at).toLocaleString()} at ${price(s.price_usd)}${p.paid_from ? ` · $${p.price_usd} from your ${p.paid_from === 'topup' ? 'top-up' : 'allowance'}` : ''}`),
+            el('span', { class: 'small muted' }, `· ${p.status} · picked ${new Date(s.picked_at).toLocaleString()} at ${price(s.price_usd)}`),
             nowLine(p, s, m.expiry_hours),
             el('p', { class: 'small' }, s.reason),
             el('div', { class: 'small' }, `Liquidity ${money(f.liquidity_usd)}, ${money(f.volume_24h_usd)} traded in 24 hours, ${f.buys_24h} buys to ${f.sells_24h} sells, ${pct(f.change_1h_pct)} in the last hour (${f.source}).`),
             s.risks?.length ? el('ul', { class: 'small' }, ...s.risks.map(r => el('li', { class: 'warn' }, r))) : '',
             el('div', { class: 'small muted' }, 'Checks passed: ', (s.checks || []).map(ch => `${CHECKS[ch.check] || ch.check} (${ch.source})`).join('; ') || 'none recorded', s.model ? ` · explained by ${s.model}` : '')),
           p.status === 'offered' ? el('div', {},
-            el('button', { class: 'btn primary', type: 'button', onclick: () => act(p, 'approve') }, p.price_usd > 0 ? `Review the trade ($${p.price_usd})` : 'Review the trade'),
+            el('button', { class: 'btn primary', type: 'button', onclick: () => act(p, 'approve') }, 'Review the trade'),
             el('button', { class: 'btn ghost', type: 'button', onclick: () => act(p, 'dismiss') }, 'Dismiss'))
             : p.status === 'approved' ? el('a', { class: 'btn', href: s.trade }, 'Open the trade') : '');
       }) : [el('p', { class: 'muted' }, 'No picks yet.')]));
