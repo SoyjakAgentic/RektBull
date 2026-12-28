@@ -8,13 +8,11 @@
  * file come from a bucket only CI writes (docs/SIGNING_GUARD.md, "Hosting"), so the API can't change these rules.
  *
  * The rules, for every chain:
- *   approvals     only to pinned spenders (an approval of 0, a revoke, of a pinned spender, or of any on the approvals
- *                 page); an unlimited one only to a spender pinned for it; to GMX's Router and CoW's vault relayer at
+ *   approvals     only to pinned spenders (an approval of 0, a revoke, only of a pinned spender); an unlimited one only to a spender pinned for it; to GMX's Router and CoW's vault relayer at
  *                 most what the page registered; setApprovalForAll only to a pinned operator; no permits and no
  *                 Permit2 allowances, as a transaction or a signature (RektBull's pages never give one).
  *   gas           a transaction's gas limit × most fee per gas at most the chain's pinned cap.
- *   transfers     only to the user's own wallet, RektBull's pinned fee wallets and treasuries, or the user's deposit
- *                 address (checked against the pinned xpub).
+ *   transfers     only to the user's own wallet, or RektBull's pinned fee wallets.
  *   contracts     a call to a pinned contract must be one of the functions its kind allows, with the arguments that
  *                 matter checked (recipients are the user, executors and checkers are RektBull's pinned keys); a call
  *                 to any other contract only in a few shapes that can't move the user's money (votes, a claim for
@@ -32,8 +30,7 @@
  *                 the page registered.
  *
  * A page tells the guard what the user chose (RBGuard.expect()): a trading key it generated, a Safe address the user
- * typed, a deposit address it verifies against the xpub, the order and the limits the user chose, what they approve to
- * GMX's Router. The one kind of value from the API: an automatic-trading key the signing service made, which only the
+ * typed, the order and the limits the user chose, what they approve to GMX's Router. The one kind of value from the API: an automatic-trading key the signing service made, which only the
  * API can name ('given': Aster's and GMX's), held to RektBull's own terms for it (docs/SIGNING_GUARD.md, "Values the
  * page registers").
  */
@@ -256,7 +253,7 @@
     // the API can name: audit GD-6, docs/SIGNING_GUARD.md). A given key's approval is held to RektBull's own terms for
     // it: Aster's IP lock and at most 30 days (audit GD-7).
     // allowance: what the page asked you to let GMX's Router take (audit GD-9), for 10 minutes.
-    const registered = { agents: new Set(), given: new Set(), wallets: new Set(), deposits: new Set(), order: null, limits: null, allowance: null };
+    const registered = { agents: new Set(), given: new Set(), wallets: new Set(), order: null, limits: null, allowance: null };
     // The order the user chose (audit GD-5), from the page's own inputs and the plan it showed: one CoW or Polymarket
     // order is signed against it, then it's gone. A page that registered none gets no order signed.
     // One at a time: a later order replaces an earlier one, so an order you changed your mind about can't be signed.
@@ -303,15 +300,15 @@
       // A Deposit Wallet batch's inner context shares its request's set, so its calls' Settlers are confirmed too.
       return { ...c, users, settlers, isUser: a => users.has(lower(a)), isAgent: a => registered.agents.has(lower(a)) };
     }
-    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a) || registered.deposits.has(lower(a));
+    const mayReceive = (ctx, a) => ctx.isUser(a) || payee(a);
 
     /* ── approvals and transfers, on any contract ── */
     function approval(ctx, spender, amount, what, token) {
       const s = spenderOf(ctx.chainId, spender);
-      // A revoke (0): to a pinned spender, or on the Safety page, whose approval cleanup revokes anyone's. Elsewhere it may be
-      // an NFT's approve(to, tokenId), which shares the selector and approves token #0 (audit GD-13).
+      // A revoke (0): only to a pinned spender. To any other it may be an NFT's approve(to, tokenId), which shares the
+      // selector and approves token #0 (audit GD-13). RektBull's pages no longer clean up other approvals.
       if (amount === 0n) {
-        if (!s && !(location && String(location.pathname || '').startsWith('/safety'))) no(`${what} names ${short(spender)}, and on an NFT it would let it take one of yours`);
+        if (!s) no(`${what} names ${short(spender)}, and on an NFT it would let it take one of yours`);
         return;
       }
       if (!s) no(`${what} lets ${short(spender)} take your tokens, and that isn't one of the contracts RektBull's pages use on this chain`);
@@ -1120,16 +1117,6 @@
       else if (kind === 'order') registered.order = value && ['cow', 'polymarket'].includes(value.venue) ? { ...value, at: Date.now() } : null; // null: none any more
       else throw new Error(`RBGuard.expect: unknown ${kind}`);
     }
-    /** A deposit address, accepted only once it derives from the pinned xpub at `index`. */
-    async function expectDeposit(address, index) {
-      ready();
-      await eth();
-      if (!pins.xpub) no('no deposit key is pinned, so a deposit address can\'t be checked');
-      let derived = null;
-      try { derived = lower(E.HDNodeWallet.fromExtendedKey(pins.xpub).deriveChild(Number(index)).address); } catch { derived = null; }
-      if (!derived || derived !== lower(address)) no(`the deposit address ${short(address)} isn't yours: it doesn't come from RektBull's pinned deposit key`);
-      registered.deposits.add(derived);
-    }
 
     /**
      * Checks typed data the page will ask the wallet to sign later, without asking it: so a page can find out before an
@@ -1143,7 +1130,7 @@
       try { checkTyped(ctx, td); } finally { peeking = false; }
     }
 
-    return { evm, solana, solanaMessage, typed, expect, expectDeposit, ready: () => eth(), SIGNING, GuardRefused };
+    return { evm, solana, solanaMessage, typed, expect, ready: () => eth(), SIGNING, GuardRefused };
   }
 
   async function loadEthersFromVendor() {

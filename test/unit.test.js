@@ -2,58 +2,24 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
-const { rawToCents, centsToRaw, stablecoin } = require('../src/payments/stablecoins');
 const catalog = require('../src/payments/catalog');
-const x402 = require('../src/payments/x402');
 const siwe = require('../src/auth/siwe');
-const { parseXpub, addressAt } = require('../src/payments/depositAddress');
-const watcher = require('../src/payments/watcher');
 const usage = require('../src/providers/usage');
 const { refusedForPlan, blockscoutSourceRow } = require('../src/providers/explorer');
 const { evmFlags, disagreements } = require('../src/services/tokenRisk');
 const { parseTarget } = require('../src/services/dueDiligence');
 const cache = require('../src/lib/cache');
 
-test('stablecoin amounts convert to whole cents, rounding down', () => {
-  assert.equal(rawToCents('25000000', 6), 2500);           // 25 USDC
-  assert.equal(rawToCents('1999999', 6), 199);             // $1.999999 -> 199 cents, never 200
-  assert.equal(rawToCents('5000000000000000000', 18), 500); // 5 BSC USDT
-  assert.equal(centsToRaw(25, 6).toString(), '250000');
-  assert.throws(() => stablecoin('base', 'USDT'), /not accepted/);
-});
-
-test('catalog: runs try Safety Pro, points, credits, then x402; reports take no points; passes are credits only', () => {
-  assert.deepEqual(catalog.rails(catalog.product('token_quick_check')), ['pass', 'points', 'credits', 'x402']);
-  // The report is free (the owner, 22 November 2026): signed in, capped a day. At a price an admin sets, no points (each costs real AI money).
-  assert.deepEqual(catalog.rails(catalog.product('token_report')), ['free']);
-  assert.deepEqual(catalog.rails({ ...catalog.product('token_report'), price_cents: 300 }), ['pass', 'credits', 'x402'], 'each report costs real AI money: no points');
-  assert.deepEqual(catalog.rails(catalog.product('pro_30d')), ['credits']);
-  for (const id of ['token_quick_check', 'launch_check']) assert.ok(catalog.product(id).price_cents <= catalog.X402_DEFAULT_CLIENT_CAP_CENTS, `${id} must work with default x402 clients`);
-  const pro = catalog.product('pro_30d');
-  assert.deepEqual([...pro.covers].sort(), ['airdrop_claim', 'launch_check', 'risk_monitor', 'token_quick_check', 'token_report'], 'airdrop_claim: the claim fee; launch_check; risk_monitor: the key the Pro agents check');
-  assert.deepEqual(catalog.rails(catalog.product('launch_check')), ['pass', 'points', 'credits', 'x402']);
-  assert.deepEqual(pro.ai_allowance, { cents_per_30_days: 200, uses: ['token_report'] }, '$2 of AI every 30 days, at real cost');
-  assert.equal(catalog.publicCatalog().find(p => p.id === 'token_report').in_pro_ai_allowance, true);
-  assert.equal(catalog.product('token_quick_check').points, 1);
-  assert.equal(catalog.FREE_POINTS.per_month, 30);
-  const report = catalog.publicCatalog().find(p => p.id === 'token_report');
-  assert.equal(report.price_cents, 0);
-  assert.equal(report.x402_note, undefined, 'free: no x402');
-  assert.equal(catalog.fill('{{price:token_report}}'), 'free');
-});
-
-test('x402 requirements ask for the exact USDC amount on Base', () => {
-  const r = x402.requirements(catalog.product('token_quick_check'), 'https://rektbull.com/v1/tokens/quick-check');
-  assert.equal(r.maxAmountRequired, '250000');
-  assert.equal(r.scheme, 'exact');
-  assert.equal(r.asset, '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913');
-  assert.deepEqual(r.extra, { name: 'USD Coin', version: '2' });
-});
-
-test('x402 header decoding rejects garbage with a payment error', () => {
-  assert.throws(() => x402.decodeHeader('not-base64-json'), e => e.isPaymentInvalid && e.status === 402);
-  const good = Buffer.from(JSON.stringify({ x402Version: 1, payload: { authorization: { from: '0xABC' } } })).toString('base64');
-  assert.equal(x402.payerOf(x402.decodeHeader(good)), '0xabc');
+test('catalog: RektBull\'s only rates are fees on what goes through, and pages name them', () => {
+  assert.deepEqual(Object.keys(catalog.PRODUCTS).sort(), ['airdrop_claim', 'polymarket_profit']);
+  assert.equal(catalog.product('airdrop_claim').fee_bps, 500);
+  assert.equal(catalog.product('polymarket_profit').fee_bps, 1000);
+  assert.deepEqual(catalog.editable('airdrop_claim'), ['fee_bps']);
+  assert.equal(catalog.fill('{{fee:airdrop_claim}} of what arrives'), '5% of what arrives');
+  assert.equal(catalog.fill('{{fee:nope}}'), '{{fee:nope}}', 'an unknown fee is left as it is, never guessed');
+  assert.equal(catalog.fill('{{price:token_report}}'), '{{price:token_report}}', 'prices are gone: nothing fills them');
+  assert.ok(catalog.publicCatalog().every(p => !('price_cents' in p) && typeof p.fee_bps === 'number'));
+  assert.throws(() => catalog.product('pro_30d'), /unknown product/);
 });
 
 test('sign-in: only the wallet that signed the exact message passes', async () => {
@@ -169,28 +135,6 @@ test('explorer logs: paged by block range, without duplicates, and incomplete wh
   }
 });
 
-test('free points: a wallet with no transactions anywhere checked is new; a failed check never punishes the user', async () => {
-  const points = require('../src/payments/points');
-  const rpc = require('../src/providers/rpc');
-  const real = rpc.evmRpc;
-  const prev = process.env.NEW_WALLET_CHECK_CHAINS;
-  process.env.NEW_WALLET_CHECK_CHAINS = 'ethereum,base';
-  const w = '0x' + '12'.repeat(20);
-  try {
-    rpc.evmRpc = async (chain, method) => (method === 'eth_getTransactionCount' ? '0x0' : '0x');
-    assert.equal(await points.isNewWallet(w), true);
-    rpc.evmRpc = async (chain, method) => (method === 'eth_getTransactionCount' ? (chain === 'base' ? '0x3' : '0x0') : '0x');
-    assert.equal(await points.isNewWallet(w), false, 'transactions on any chain checked');
-    rpc.evmRpc = async (chain, method) => (method === 'eth_getCode' ? '0x6000' : '0x0');
-    assert.equal(await points.isNewWallet(w), false, 'a deployed smart wallet is not new');
-    rpc.evmRpc = async () => { throw new Error('rpc down'); };
-    assert.equal(await points.isNewWallet(w), null, 'could not tell: the caller gives the full allowance');
-  } finally {
-    rpc.evmRpc = real;
-    if (prev === undefined) delete process.env.NEW_WALLET_CHECK_CHAINS; else process.env.NEW_WALLET_CHECK_CHAINS = prev;
-  }
-});
-
 test('AI cost estimate: list prices per million tokens; unknown models are recorded without a guess', () => {
   const claude = require('../src/ai/claude');
   assert.equal(claude.estimateUsd('claude-opus-5-5', { input_tokens: 5000, output_tokens: 2500 }), 0.07, '5K in + 2.5K out on Opus 5.5 is 7 cents');
@@ -220,40 +164,6 @@ test('alert transports: a blocked bot or a missing chat switches the channel off
   } finally {
     axios.post = real;
   }
-});
-
-test('deposit xpub: public key only, at the right path, same addresses as the mnemonic', () => {
-  const mnemonic = ethers.Mnemonic.fromPhrase('test test test test test test test test test test test junk');
-  const account = ethers.HDNodeWallet.fromMnemonic(mnemonic, "m/44'/60'/0'/0");
-  const xpub = account.neuter().extendedKey;
-  const node = parseXpub(xpub);
-  assert.equal(addressAt(0, node), ethers.HDNodeWallet.fromMnemonic(mnemonic, "m/44'/60'/0'/0/0").address.toLowerCase());
-  assert.equal(addressAt(7, node), ethers.HDNodeWallet.fromMnemonic(mnemonic, "m/44'/60'/0'/0/7").address.toLowerCase());
-  assert.throws(() => parseXpub(account.extendedKey), /private key/);
-  assert.throws(() => parseXpub(ethers.HDNodeWallet.fromMnemonic(mnemonic, "m/44'/60'/0'").neuter().extendedKey), /not the key at/);
-});
-
-test('watcher reads Transfer logs and checks receipts exactly', () => {
-  const to = '0x1111111111111111111111111111111111111111';
-  const token = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-  const log = {
-    address: token,
-    topics: [watcher.TRANSFER, watcher.padTopic('0x2222222222222222222222222222222222222222'), watcher.padTopic(to)],
-    data: ethers.toBeHex(25000000n, 32),
-    transactionHash: '0xAB',
-    logIndex: '0x3',
-    blockNumber: '0x10',
-  };
-  const t = watcher.parseTransferLog(log);
-  assert.deepEqual(t, { token, from: '0x2222222222222222222222222222222222222222', to, raw: '25000000', txHash: '0xab', logIndex: 3, blockNumber: 16 });
-  assert.equal(watcher.parseTransferLog({ ...log, topics: [ethers.id('Approval(address,address,uint256)'), ...log.topics.slice(1)] }), null);
-
-  const coin = { address: token };
-  const d = { log_index: 3, to_address: to, amount_raw: '25000000' };
-  assert.equal(watcher.receiptHasTransfer({ status: '0x1', logs: [log] }, d, coin), true);
-  assert.equal(watcher.receiptHasTransfer({ status: '0x0', logs: [log] }, d, coin), false, 'a reverted transaction pays nothing');
-  assert.equal(watcher.receiptHasTransfer({ status: '0x1', logs: [] }, d, coin), false, 'a reorged-out transfer pays nothing');
-  assert.equal(watcher.receiptHasTransfer({ status: '0x1', logs: [{ ...log, address: '0x0000000000000000000000000000000000000bad' }] }, d, coin), false, 'a fake token pays nothing');
 });
 
 test('provider limits: warn at 80%, block at 100%', () => {
@@ -286,7 +196,7 @@ test('token risk flags: honeypot is critical; a renounced owner-only power is in
   assert.match(disagreements({ sellable: true }, { honeypot: true })[0], /GoPlus calls it a honeypot/);
 });
 
-test('due diligence input: chain and address are checked before anyone pays', () => {
+test('due diligence input: chain and address are checked before anything is read', () => {
   assert.deepEqual(parseTarget({ chain: 'BASE', token_address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' }), { chain: 'base', token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' });
   assert.match(parseTarget({ chain: 'base', token_address: 'nope' }).error, /contract address/);
   assert.match(parseTarget({ chain: 'tron', token_address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' }).error, /chain must be one of/);
@@ -299,16 +209,7 @@ test('memory cache expires entries', () => {
   assert.equal(cache._memGet('k', 11001), undefined);
 });
 
-test('AI allowance: 30-day periods from the pass start; a run is metered at its real AI cost; unknown models never count as free', async () => {
-  const ai = require('../src/payments/aiAllowance');
-  const day = 86400000, start = Date.UTC(2026, 0, 1);
-  const pass = { id: 7, starts_at: new Date(start).toISOString(), ends_at: new Date(start + 365 * day).toISOString() };
-  assert.deepEqual(ai.period(pass, start + 5 * day), { key: 'pass:7:0', resets_at: new Date(start + 30 * day).toISOString() });
-  assert.equal(ai.period(pass, start + 31 * day).key, 'pass:7:1', 'a year\'s pass gets a fresh allowance every 30 days');
-  assert.equal(ai.period(pass, start + 361 * day).resets_at, pass.ends_at, 'the last period ends with the pass');
-  const { result, usd, calls } = await ai.meter(async () => { ai.add(0.08); await new Promise(r => setTimeout(r, 1)); ai.add(0.02); return 'ok'; });
-  assert.deepEqual([result, Math.round(usd * 100) / 100, calls], ['ok', 0.1, 2]);
-  ai.add(5); // outside a metered run: counted nowhere
+test('AI cost: a call is priced at its model\'s list price; an unknown model at the dearest listed one', () => {
   const claude = require('../src/ai/claude');
   assert.equal(claude.costOf('claude-opus-5-5', { input_tokens: 10000, output_tokens: 4000 }), 0.12);
   assert.equal(claude.costOf('some-new-model', { input_tokens: 10000, output_tokens: 4000 }), 0.12, 'priced at the dearest listed model');

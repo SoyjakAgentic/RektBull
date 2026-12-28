@@ -15,7 +15,7 @@
 
   window.RB.catalog.ready.then(c => {
     const p = c.products.airdrop_claim;
-    if (p) $('fee-what').textContent = `Checking is free. When you claim through RektBull, ${p.fee_bps / 100}% of what you receive${p.pro_fee_bps < p.fee_bps ? ` (${p.pro_fee_bps / 100}% with Safety Pro)` : ''} goes to RektBull.`;
+    if (p) $('fee-what').textContent = `Checking is free. When you claim through RektBull, ${p.fee_bps / 100}% of what you receive goes to RektBull.`;
   });
 
   const wallet = () => $('f-wallet').value.trim();
@@ -73,7 +73,7 @@
       el('div', { class: 'facts' },
         el('div', {}, 'Claimable now', el('strong', {}, String(s.claimable))),
         el('div', {}, 'Worth about', el('strong', {}, money(s.claimable_usd))),
-        el('div', {}, 'Fee if you claim here', el('strong', {}, r.fee.rate + (r.fee.safety_pro ? ' (Safety Pro)' : ''))),
+        el('div', {}, 'Fee if you claim here', el('strong', {}, r.fee.rate)),
       ),
       s.not_priced ? el('p', { class: 'small muted' }, `${s.not_priced} of them have no market price yet, so they're not in the total.`) : null,
       r.items.length ? groups : el('p', {}, 'Nothing to claim in these sources.'),

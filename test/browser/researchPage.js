@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', OPERATOR_POSTAL_ADDRESS: '1 Test Street' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', OPERATOR_POSTAL_ADDRESS: '1 Test Street' });
 
 (async () => {
   const db = require('../../src/config/db');

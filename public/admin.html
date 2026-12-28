@@ -62,19 +62,15 @@
 
         <section class="card" id="switches-card">
           <h2>Services</h2>
-          <p class="muted small">Pause any service without a deploy, or pause it and hide it from the site's menus, pages and search. Pausing stops new work only: selling, closing, cancelling, withdrawing, redeeming and revoking always stay open, and a paused paid check is refused before any charge. AI agents, the emergency stops and the AI forecasts and picks have their own switches.</p>
+          <p class="muted small">Pause any service without a deploy, or pause it and hide it from the site's menus, pages and search. Pausing stops new work only: selling, closing, cancelling, withdrawing, redeeming and revoking always stay open. AI agents, the emergency stops and the AI forecasts and picks have their own switches.</p>
           <div id="switches"></div>
           <p id="switches-msg" class="msg"></p>
         </section>
 
         <section class="card" id="prices-card">
-          <h2>Prices</h2>
-          <p class="muted small">New prices apply to new purchases only; passes already bought keep what they paid for. Pages, the API's 402 answers and search results show the new price within a minute. The 1% trade fee and the 0.1% yield fee are fixed in the audited contracts and can't be changed here.</p>
-          <div class="tablewrap"><table class="rank" id="prices"><thead><tr><th>Product</th><th>Now</th><th>Default</th><th>Change</th><th></th></tr></thead><tbody></tbody></table></div>
-          <h3>Free points</h3>
-          <div class="row" id="points"></div>
-          <h3>Safety Pro AI allowance</h3>
-          <div class="row" id="ai"></div>
+          <h2>Fees</h2>
+          <p class="muted small">The shares of a claim and of Polymarket winnings RektBull takes. New rates apply to new claims and redemptions; pages and search results show the new rate within a minute. The 1% trade fee is fixed in the audited contracts and can't be changed here.</p>
+          <div class="tablewrap"><table class="rank" id="prices"><thead><tr><th>Fee</th><th>Now</th><th>Default</th><th>Change</th><th></th></tr></thead><tbody></tbody></table></div>
           <p id="prices-msg" class="msg"></p>
         </section>
 
@@ -87,14 +83,14 @@
 
         <section class="card" id="forecasts-card">
           <h2>AI forecasts and proposals</h2>
-          <p class="muted small">Forecasts cost AI usage RektBull pays for; proposals and automated entries cost users AI credits. Turn proposals on, and automated entries after them, only once the public track record shows the AI beating the market.</p>
+          <p class="muted small">Forecasts cost AI usage RektBull pays for; proposals and automated entries are paid for only by the AI builder fee Polymarket charges on their fills. Turn proposals on, and automated entries after them, only once the public track record shows the AI beating the market.</p>
           <div id="forecasts"></div>
           <p id="forecasts-msg" class="msg"></p>
         </section>
 
         <section class="card" id="rewards-card">
           <h2>RektBull Points</h2>
-          <p class="muted small">A rebate of trading-fee revenue in points, spendable on subscriptions. At most 600,000,000 points are ever issued as rewards, 60% of the 1,000,000,000 total supply (fixed in the code). Changes apply to rebates from now on; points already earned keep their number.</p>
+          <p class="muted small">A rebate of trading-fee revenue in points, held until the token launch. At most 600,000,000 points are ever issued as rewards, 60% of the 1,000,000,000 total supply (fixed in the code). Changes apply to rebates from now on; points already earned keep their number.</p>
           <div id="rewards"></div>
           <p id="rewards-msg" class="msg"></p>
         </section>
@@ -124,12 +120,6 @@
           <p id="acct-msg" class="msg"></p>
           <div id="acct"></div>
         </section>
-        <section class="card" id="unmatched-card">
-          <h2>Unmatched top-ups</h2>
-          <p class="muted small">Transfers to the treasury that look like a direct top-up but weren't credited by themselves: a waiting top-up's exact amount from a wallet that isn't the account's, or a reported transaction that doesn't pay it. Credit adds what arrived to the account the top-up was made for, once (a transfer already credited can't be credited again). Dismiss when it isn't a top-up, or you refunded it from the treasury yourself. No money moves here.</p>
-          <div id="unmatched"></div>
-          <p id="unmatched-msg" class="msg"></p>
-        </section>
         <section class="card" id="referrals-card">
           <h2>Referrals</h2>
           <p class="muted small">What referrers and referred users have earned and withdrawn, the payout wallets' float, and withdrawals waiting. Release sends a held withdrawal to the wallet that signed for it (nothing else can be named); Refuse puts it back in their balance. Freeze stops an account's new referral earnings and withdrawals. A partner rate replaces a referrer's cash share. Top up the float from the fee wallet yourself: nothing here moves money.</p>
@@ -158,8 +148,6 @@
           <p>The weekly digest's drafts and sponsored posts are reviewed on <a href="/research#review">the Research page</a>.</p>
           <h3>Airdrops RektBull added</h3>
           <div class="tablewrap"><table class="rank" id="airdrops"><thead><tr><th>Airdrop</th><th>Chain</th><th class="num">Entries</th><th>Ends</th><th></th></tr></thead><tbody></tbody></table></div>
-          <h3>Hosted crypto checkouts (latest 50)</h3>
-          <div class="tablewrap"><table class="rank" id="invoices"><thead><tr><th>When</th><th>Wallet</th><th class="num">Amount</th><th>For</th><th>Status</th></tr></thead><tbody></tbody></table></div>
           <p id="tools-msg" class="msg"></p>
         </section>
       </div>

@@ -41,7 +41,7 @@ function createApp() {
   }));
   app.use((req, res, next) => (isProtective(req) ? require('./providers/usage').protective(next) : next()));
   // What the owners set in the admin panel (prices, agents, switches): read again at most once a minute, and put into
-  // the server-rendered pages and text files as they're sent (today's prices: {{price:...}}, payments/catalog fill()).
+  // the server-rendered pages and text files as they're sent (today's fee rates: {{fee:...}}, payments/catalog fill()).
   // The built pages get the same from /v1/site in the browser (src/pages/siteState.js).
   const adminSettings = require('./admin/settings');
   const { fill } = require('./payments/catalog');

@@ -15,10 +15,13 @@ function reasons(alert) {
   return (alert.detail?.reasons || []).slice(0, 4).map(r => `• ${r.text} (${r.source})`);
 }
 
+const tokenOf = a => require('../services/tokenLink').tokenLink(a.detail?.token?.chain, a.detail?.token?.token);
+
 /** Where the AI agents' own alerts link (src/services/myAgents.js). */
 const AGENT_LINKS = {
-  token_watch: { action: 'See the token check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
-  launch_safety: { action: 'See the launch check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
+  // A token on a chain with no token page (Optimism, Polygon: services/tokenLink.js) opens the agent instead (#257 review).
+  token_watch: { action: a => (tokenOf(a) ? 'See the token' : 'See your agents'), path: a => tokenOf(a) || '/agents#yours' },
+  launch_safety: { action: a => (tokenOf(a) ? 'See the token' : 'See your agents'), path: a => tokenOf(a) || '/agents#yours' },
   trade_exit: { action: 'See the trade', path: () => '/trade' },
   agent_paused: { action: 'See your agents', path: () => '/agents#yours' },
   meme_watch: { action: 'Review the sell', path: a => a.detail?.sell || '/trade' },
@@ -34,9 +37,6 @@ const AGENT_LINKS = {
 
 /** { subject, text, url } for an alert. */
 function message(alert) {
-  if (alert.kind === 'pass_renewal') {
-    return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/safety#pro-card`, action: 'Renew Safety Pro' };
-  }
   if (alert.kind === 'digest_draft') {
     return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/research#review`, action: 'Review and publish' };
   }

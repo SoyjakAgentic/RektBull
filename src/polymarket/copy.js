@@ -22,7 +22,7 @@
  *     wallet: the key can't withdraw (Polymarket enforces that). These limits
  *     are kept by RektBull's trade service, not onchain. The fee is the AI
  *     builder code on every copy (1% taker by default), charged by Polymarket on
- *     fills only; no AI credits.
+ *     fills only.
  *
  * What isn't copied automatically: a trade read more than POLYMARKET_COPY_MAX_AGE_S
  * after it happened, a buy smaller than the user's `min_leader_usd`, a market that
@@ -137,7 +137,7 @@ function status() {
     automatic: 'Automatic copies use your automatic-trading key (the Session Key) and its limits: your per-order and 24-hour limits and stop date apply to every copied buy, together with the AI\'s entries if you take them. A buy is fill-and-kill at no more than the trader\'s price plus your limit. If you follow sales, a sale is fill-and-kill at no less than the trader\'s price minus your limit, of what copying bought for that trader only, in the same share as the trader sold of theirs. Selling copied shares yourself ends copying\'s claim to them: what you sell of that outcome by hand counts against what copying bought first, so buying it again yourself later never makes those shares copying\'s to sell. The money from a sale stays in your Polymarket wallet.',
     doesnt_copy: `A trade read more than ${Math.round(env.polymarketCopyMaxAgeS / 60)} minutes after it happened, a buy smaller than your minimum, a market closing within your minimum hours, a buy whose price has moved past your limit (it isn't chased), an automatic copy where the book is thin (unless you opt in for that trader) or has no bid or no ask, and anything the trader did before you followed them.`,
     opt_ins: optIns(),
-    fee: `Automatic copies carry RektBull's AI builder fee: ${builders.feeText(ai)}, charged by Polymarket on fills only; no AI credits. One-tap copies carry the usual ${builders.pct(builders.main().takerBps)}.`,
+    fee: `Automatic copies carry RektBull's AI builder fee: ${builders.feeText(ai)}, charged by Polymarket on fills only. One-tap copies carry the usual ${builders.pct(builders.main().takerBps)}.`,
     enforced_by_rektbull: 'Which trades are copied, your limits, your stop date and your region are kept by RektBull\'s trade service, not onchain: Polymarket enforces only that the key can trade and never withdraw.',
     most_you_can_lose: auto.disclosures().most_you_can_lose,
     not_advice: 'RektBull doesn\'t vet traders: any wallet can be followed. Past results don\'t predict future ones. Not financial advice.',

@@ -48,7 +48,7 @@ Both follow the rules the rest of RektBull follows:
 - Keeps a **queue** of posts for the X account and sends each at its scheduled time.
 - Drafts come from:
   - the same events as the Telegram agent (digest, large hacks, depegs);
-  - the launch calendar ([LAUNCH_CAMPAIGN.md](LAUNCH_CAMPAIGN.md)), for example memes, guides and the x402 data story;
+  - the launch calendar ([LAUNCH_CAMPAIGN.md](LAUNCH_CAMPAIGN.md)), for example memes and guides;
   - the owner, who writes their own.
 - Every draft waits for the owner's approval on the admin page, with edit, reschedule and delete. The owner can switch the digest post to automatic.
 - Threads are supported (for the launch thread and the digest), and so are images from `brand/`.
