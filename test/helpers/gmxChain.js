@@ -125,7 +125,10 @@ function install({ U, RECEIVER }) {
         if (chainState.failAccounts.has(who)) throw new Error('the node refused the call');
         return C.READER.encodeFunctionResult('getAccountPositions', [who === U ? chainState.positions : (chainState.accounts[who] || [])]);
       }
-      return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders]);
+      // Read as GMX's Reader does: the orders from start to end, at the block asked for (recorded).
+      (chainState.orderReads ||= []).push(params[1]);
+      if (chainState.ordersFail) throw new Error(chainState.ordersFail);
+      return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders.slice(Number(d.args[2]), Number(d.args[3]))]);
     }
     if (to === C.ADDRESSES.referralStorage) {
       const d = C.REFERRAL_STORAGE.parseTransaction({ data });

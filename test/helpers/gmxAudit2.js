@@ -38,7 +38,10 @@ function install(extraEnv = {}) {
   const pendingNonce = () => { let n = node.nonce; while (node.pool.has(n)) n += 1; return n; };
   const reads = rpc.evmRpc;
   rpc.evmRpc = async (chain, method, params) => {
-    if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'latest' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
+    // The mined count ('latest' or at a block; node.blockBehind: an endpoint whose block read is from before the last one
+    // mined), or the pending one.
+    if (method === 'eth_getTransactionCount' && node.blockBehind && /^0x/.test(params[1])) return ethers.toQuantity(Math.max(0, (node.minedNonce ?? node.nonce) - 1));
+    if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] !== 'pending' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
     if (method === 'eth_estimateGas') { if (node.estimateFails) throw new Error(node.estimateFails); return ethers.toQuantity(node.estimate); }
     if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
     if (method === 'eth_getTransactionReceipt' && node.notYet === params[0]) { node.notYet = null; return null; } // read just before it was mined

@@ -107,9 +107,21 @@ async function positionsMany(owners) {
   return out;
 }
 
-/** The wallet's open GMX orders, through GMX's Reader. */
-async function orders(owner) {
-  const [list] = await call(C.ADDRESSES.reader, C.READER, 'getAccountOrders', [C.ADDRESSES.dataStore, owner, 0, 100]);
+const ORDERS_PAGE = 100;
+const ORDERS_MOST = 1000;
+/**
+ * The wallet's open GMX orders, through GMX's Reader: every page of them (an order past the first hundred is never
+ * missed), all at one block (`block`, or the latest). More than ORDERS_MOST throws: never taken as all of them.
+ */
+async function orders(owner, { block = null } = {}) {
+  const tag = block === null ? 'latest' : ethers.toQuantity(block);
+  const list = [];
+  for (let start = 0; ; start += ORDERS_PAGE) {
+    if (start >= ORDERS_MOST) throw new Error(`the account has more than ${ORDERS_MOST} GMX orders`);
+    const [page] = await call(C.ADDRESSES.reader, C.READER, 'getAccountOrders', [C.ADDRESSES.dataStore, owner, start, start + ORDERS_PAGE], tag);
+    list.push(...page);
+    if (page.length < ORDERS_PAGE) break;
+  }
   return list.map(({ orderKey, order: o }) => ({
     key: orderKey, market: o.addresses.market.toLowerCase(), collateral_token: o.addresses.initialCollateralToken.toLowerCase(),
     receiver: o.addresses.receiver.toLowerCase(), ui_fee_receiver: o.addresses.uiFeeReceiver.toLowerCase(),

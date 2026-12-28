@@ -243,10 +243,11 @@ test('#265 review: with another stop-loss of the account still being read back, 
      SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, NULL, 'sent', '0x' || repeat('d1', 32), 999, now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
   chainState.orders = [heldStop('0x' + 'c5'.repeat(32))];
   try {
-    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours', nonce_gone_at = now() - interval '1 hour' WHERE id = $1`, [stop.id]);
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
     await auto.tick();
     const r = await T.intent(stop.id);
     assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(r.nonce_gone_at, null, 'the wait before signing it again starts over');
     assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0);
   } finally { node.lagging = null; chainState.orders = []; }
 });
@@ -263,10 +264,113 @@ test('#265 review: with an earlier stop-loss mined but logged no order (GMX may 
        'Not placed: GMX logged no order for it.', now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
   chainState.orders = [heldStop('0x' + 'c6'.repeat(32))]; // that one's, perhaps
   try {
-    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours', nonce_gone_at = now() - interval '1 hour' WHERE id = $1`, [stop.id]);
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
     await auto.tick();
     const r = await T.intent(stop.id);
     assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(r.nonce_gone_at, null, 'the wait before signing it again starts over');
     assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0);
   } finally { node.lagging = null; chainState.orders = []; }
+});
+
+/* CodeRabbit's review 6525561193 on #265. */
+
+/** The stop-loss sent, its nonce since used by another transaction, the receipt endpoint never showing it. */
+async function takenStop() {
+  const { node } = T;
+  const { stop } = await copyWithStop();
+  node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1);
+  node.lagging = new Set([stop.tx_hash]);
+  return stop;
+}
+const reset = () => { T.node.lagging = null; T.node.blockBehind = false; T.chainState.orders = []; T.chainState.ordersFail = null; };
+const signedAgain = stop => T.signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length;
+
+test('#265 review 3: GMX\'s orders are read past the first hundred: a stop-loss held there is found, never signed again', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'c7'.repeat(32);
+  // A hundred orders of the user's own come first; the key's stop-loss is the hundred and first.
+  chainState.orders = [...Array.from({ length: 100 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY)];
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['done', 0, KEY], r.error);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset(); }
+});
+function ethersKey(i) { return T.ethers.zeroPadValue(T.ethers.toBeHex(i + 1), 32); }
+
+test('#265 review 3: GMX\'s orders are read at a block whose count shows the nonce used; one that doesn\'t yet leaves it waiting', { skip }, async () => {
+  const { auto, db, chainState, node } = T;
+  const stop = await takenStop();
+  chainState.orderReads = [];
+  node.blockBehind = true; // the endpoint answering for that block doesn't show the nonce used there yet
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    let r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.nonce_gone_at], ['sent', 0, null], r.error);
+    assert.equal(signedAgain(stop), 0, 'not signed again on a read that doesn\'t show the nonce used');
+    node.blockBehind = false;
+    await auto.tick();
+    r = await T.intent(stop.id);
+    assert.ok(chainState.orderReads.length && chainState.orderReads.every(tag => /^0x[0-9a-f]+$/.test(tag)), `read at a block: ${chainState.orderReads}`);
+    assert.deepEqual([r.status, r.attempt], ['sent', 0]);
+    assert.ok(r.nonce_gone_at, 'the wait starts again from this read');
+  } finally { reset(); }
+});
+
+test('#265 review 3: a read that fails restarts the wait: it\'s signed again only after 15 minutes of reads that all agree', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    chainState.ordersFail = 'the node refused the call';
+    await auto.tick();
+    chainState.ordersFail = null;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt], ['sent', 0], r.error);
+    assert.ok(Date.now() - new Date(r.nonce_gone_at).getTime() < 60000, 'started over');
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset(); }
+});
+
+test('#265 review 3: another stop-loss of the account still being signed or sent counts as a possible owner: never adopted for this one', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  // Another copy's stop-loss, claimed and being sent (the signing service sends before its hash is recorded).
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, status, nonce, unanswered_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, 'sending', 997, now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+  chainState.orders = [heldStop('0x' + 'c8'.repeat(32))]; // that one's, perhaps
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset(); }
+});
+
+test('#265 review 3: a taken nonce that stays unresolved is given up on after an hour, the user told, so copies aren\'t held for good', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  // An earlier stop-loss mined with no order logged: whose the order GMX holds is can't be told.
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, status, tx_hash, nonce, mined_block, error, finished_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, 'failed', '0x' || repeat('d3', 32), 996, 900,
+       'Not placed: GMX logged no order for it.', now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+  chainState.orders = [heldStop('0x' + 'c9'.repeat(32))];
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '61 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.equal(r.status, 'failed', r.error);
+    assert.ok(r.stop_gave_up_at, 'the 24-hour hold starts, and ends');
+    assert.match(r.error, /Not known: whether its stop-loss was placed couldn't be told from GMX within 60 minutes.*Check the GMX page/);
+    assert.equal(signedAgain(stop), 0, 'never signed again');
+  } finally { reset(); }
 });

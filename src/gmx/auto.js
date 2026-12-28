@@ -59,6 +59,7 @@ const STOP_HOLD_MS = 5 * 60 * 1000; // a copy's stop-loss waiting this long hold
 // STOP_GAVE_UP_HOLD_MS unless that copy is closed first (#260 review).
 const STOP_ATTEMPTS = 3;
 const STOP_GAVE_UP_HOLD_MS = 24 * 60 * 60 * 1000;
+const STOP_UNRESOLVED_MS = 60 * 60 * 1000; // a stop-loss whose taken nonce can't be resolved this long after it was sent: the user is told
 const LOCK_ID = 727071; // one trade service sends at a time (each lock's number is its own: test/advisoryLocks.test.js)
 const ACCOUNT_LOCK_ID = 727072;
 const GAS_HEADROOM = 13n; // tenths: the gas estimate times 1.3
@@ -978,9 +979,24 @@ async function readBack(row) {
  */
 async function takenNonce(row, g) {
   const sent = { id: row.id, status: 'sent' };
+  // Not resolved by this pass (a read failed or was behind, or whose order it is can't be told): the wait before it's
+  // signed again starts over, so it's only ever signed again after NEVER_MINED_MS of reads that all say the same. And it
+  // never holds copies up for good: STOP_UNRESOLVED_MS after it was sent, the user is told (#265 review).
+  const unsure = async () => {
+    await db.query('UPDATE gmx_auto_intents SET nonce_gone_at = NULL WHERE id = $1 AND status = \'sent\'', [row.id]);
+    if (Date.now() - new Date(row.sent_at).getTime() <= STOP_UNRESOLVED_MS) return sent;
+    return fail(row, `Not known: whether its stop-loss was placed couldn't be told from GMX within ${STOP_UNRESOLVED_MS / 60000} minutes, so RektBull doesn't track or cancel it. Check the GMX page: if it shows no automatic stop-loss for this position, set one; if it does, cancel it yourself when you close. No new copy is opened for ${STOP_GAVE_UP_HOLD_MS / 3600000} hours, unless copying closes this one first.`, 'failed', { gaveUp: true });
+  };
   if (await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.tx_hash])) return sent;
   let held;
-  try { held = await chain.orders(g.wallet); } catch { return sent; }
+  try {
+    // GMX's orders as of one block whose count already shows the nonce used: an order the transaction that used it made
+    // is among them (or GMX has since executed or cancelled it), whichever endpoint answers (#265 review).
+    const at = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', [])));
+    const used = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, ethers.toQuantity(at)])));
+    if (!(used > Number(row.nonce))) return unsure();
+    held = await chain.orders(g.wallet, { block: at });
+  } catch { return unsure(); }
   const mine = held.filter(o => o.order_type === C.ORDER_TYPE.StopLossDecrease && o.market === lower(row.market) && o.is_long === row.is_long
     && o.collateral_token === lower(C.ADDRESSES.usdc) && o.ui_fee_receiver === lower(env.gmxAutoUiFeeReceiver));
   if (mine.length) {
@@ -988,13 +1004,16 @@ async function takenNonce(row, g) {
       `SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE order_key IS NOT NULL AND account_id = $1 AND kind IN ('stop', 'cancel')`, [row.account_id]);
     const lost = mine.filter(o => !known.some(x => x.k === lower(o.key)));
     if (lost.length) {
-      // Any other stop-loss of the account there whose order isn't known could own it: one still being read back, or one
-      // mined that GMX logged no order for (failed so, though GMX may hold it after all).
+      // Any other stop-loss of the account there whose order isn't known could own it: one being signed or sent (the
+      // signing service sends before the trade service records it), one still being read back, one mined that GMX
+      // logged no order for (failed so, though GMX may hold it after all), or one given up on in the last day whose
+      // order was never known (#265 review).
       const { rows: [other] } = await db.query(
         `SELECT 1 FROM gmx_auto_intents WHERE account_id = $1 AND kind = 'stop' AND id <> $2 AND market = $3 AND is_long = $4 AND order_key IS NULL
-           AND (status = 'sent' OR (status = 'failed' AND mined_block IS NOT NULL)) LIMIT 1`,
-        [row.account_id, row.id, row.market, row.is_long]);
-      if (other || lost.length > 1) return sent; // can't tell which is this one's yet
+           AND (status IN ('sending', 'sent') OR (status = 'queued' AND nonce IS NOT NULL)
+             OR (status = 'failed' AND (mined_block IS NOT NULL OR (tx_hash IS NOT NULL AND stop_gave_up_at > now() - ($5 || ' milliseconds')::interval)))) LIMIT 1`,
+        [row.account_id, row.id, row.market, row.is_long, String(STOP_GAVE_UP_HOLD_MS)]);
+      if (other || lost.length > 1) return unsure(); // can't tell which is this one's
       await db.tx(async c => {
         const { rows: [r] } = await c.query(
           `UPDATE gmx_auto_intents SET status = 'done', order_key = $2, nonce_gone_at = NULL, finished_at = now() WHERE id = $1 AND status = 'sent' RETURNING *`,
