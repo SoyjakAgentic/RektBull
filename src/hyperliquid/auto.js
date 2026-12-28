@@ -823,8 +823,8 @@ function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent), { liq = nu
       const brought = [H.formatPrice(inside, m.sz_decimals, isBuy ? 'up' : 'down'), H.formatPrice(inside, m.sz_decimals, isBuy ? 'down' : 'up')].find(fits);
       if (brought) {
         t = brought;
-        notes.push(liqStop.broughtIn(asked, t, liq));
-      } else notes.push(liqStop.noRoom(asked, liq));
+        notes.push(liqStop.broughtIn(asked, t, liq, isBuy));
+      } else notes.push(liqStop.noRoom(asked, liq, isBuy));
     }
     return H.orderWire({ asset: m.asset, isBuy: !isBuy, px: H.slippagePrice(Number(t), !isBuy, 0.1, m.sz_decimals), sz, reduceOnly: true, trigger: { triggerPx: t, isMarket: true, tpsl: kind }, cloid: exitCloid(intent, kind) });
   });

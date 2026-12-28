@@ -320,7 +320,7 @@ test('#264 review 2: a stop-loss rounded inside the liquidation stays strictly i
   const intent = { side: 'long', stop_loss_pct: 15 };
   const coarse = auto._exitTrigger(intent, 'STOP_MARKET', 10, { tick: '1' }, 9.2);
   assert.equal(coarse.stopPrice, '8');
-  assert.match(coarse.note, /couldn't be brought inside the position's liquidation \(at 9\.2\)/);
+  assert.match(coarse.note, /couldn't be brought in: no price the market allows lies between the position's liquidation \(at 9\.2\) and the entry/);
   // A finer tick: rounded up, towards the entry, never onto the liquidation.
   const fine = auto._exitTrigger(intent, 'STOP_MARKET', 10, { tick: '0.1' }, 9.2);
   assert.equal(fine.stopPrice, '9.3');
@@ -335,7 +335,7 @@ test('#264 review 2: a stop-loss rounded inside the liquidation stays strictly i
   const hl = { id: '00000000-0000-4000-8000-000000000002', side: 'long', stop_loss_pct: 20, take_profit_pct: null };
   const [sl] = hlAuto._exitOrders(hl, { asset: 1, sz_decimals: 5 }, 1.5, '1', ['sl'], { liq: 1.4, notes });
   assert.equal(sl.t.trigger.triggerPx, '1.2');
-  assert.match(notes[0], /couldn't be brought inside the position's liquidation \(at 1\.4\)/);
+  assert.match(notes[0], /couldn't be brought in: no price the market allows lies between the position's liquidation \(at 1\.4\) and the entry/);
   // CodeRabbit's follow-up: liquidation 1.39. Up is 1.5 (the entry), but down, 1.4, is strictly inside: that one.
   const notes2 = [];
   const [sl2] = hlAuto._exitOrders(hl, { asset: 1, sz_decimals: 5 }, 1.5, '1', ['sl'], { liq: 1.39, notes: notes2 });
@@ -784,4 +784,48 @@ test('#264 review 6: a sweep never looked for within 30 minutes sends nothing: t
   const r = await row(s, c.id);
   assert.equal(r.exits_missing_since, null);
   assert.match(r.error, /couldn't be checked within 30 minutes: cancel it on the Aster page if it is/);
+});
+
+test('#264 review 7: a hold lost while a recovery request\'s key and terms are read sends nothing', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  const db = require('../src/config/db');
+  const keys = require('../src/aster/agentKeys');
+  const realHold = db.holdTx; const realKey = keys.keyFor;
+  let lost = false;
+  // The hold's connection is lost while the stop-loss's own key is read, after the hold was last checked.
+  keys.keyFor = (g, o) => { if (!o?.read) lost = true; return realKey(g, o); };
+  db.holdTx = fn => realHold(async (c, alive) => fn(c, async () => { if (lost) throw new db.HoldLost(new Error('connection lost')); return alive(); }));
+  t.after(() => { db.holdTx = realHold; keys.keyFor = realKey; });
+  await due(s, i.id);
+  await auto.restoreExits();
+  db.holdTx = realHold; keys.keyFor = realKey;
+  assert.ok(lost, 'the stop-loss\'s key was read');
+  assert.equal(heldStops(s).length, 0, 'nothing handed to the signing service once the hold was lost');
+  assert.ok((await row(s, i.id)).exits_missing_since, 'placed by a later pass');
+});
+
+test('#264 review 7: a stop-loss brought in from the buffer before the liquidation says so, not that it would never fire', () => {
+  const long = { entry: 3000, liq: 2800, long: true };
+  // 2810 is before the liquidation, but within its last tenth (2820 to 2800): brought in, and the note says why.
+  assert.equal(liqStop.stopInside(2810, long), 2820);
+  assert.equal(liqStop.past(2810, long), false);
+  assert.match(liqStop.broughtIn(2810, 2820, 2800, true), /placed at 2820, not 2810: 2810 is within the last 10% of the way from the entry to the position's liquidation \(at 2800\), where a stop that triggers may not close the position before the liquidation does\./);
+  assert.doesNotMatch(liqStop.broughtIn(2810, 2820, 2800, true), /never trigger/);
+  // Past it: never fires.
+  assert.match(liqStop.broughtIn(2550, 2820, 2800, true), /at 2550 the position's liquidation \(at 2800\) would come first, so the stop would never trigger/);
+  assert.match(liqStop.broughtIn(2800, 2820, 2800, true), /never trigger/, 'at it');
+  // A short: the liquidation above.
+  assert.match(liqStop.broughtIn(108, 109, 110, false), /108 is within the last 10%/);
+  assert.match(liqStop.broughtIn(112, 109, 110, false), /never trigger/);
+  // No room: placed as asked, said as it is.
+  assert.match(liqStop.noRoom(2810, 2800, true), /placed as asked, at 2810, where it may not close the position before the liquidation does/);
+  assert.match(liqStop.noRoom(2550, 2800, true), /placed as asked, at 2550, where the liquidation comes first/);
+  const hlAuto = require('../src/hyperliquid/auto');
+  const notes = [];
+  hlAuto._exitOrders({ id: '00000000-0000-4000-8000-000000000001', side: 'long', stop_loss_pct: 6.5, take_profit_pct: null }, { asset: 1, sz_decimals: 2 }, 3000, '0.1', ['sl'], { liq: 2800, notes });
+  assert.match(notes[0], /placed at 2820, not 2805: 2805 is within the last 10%/);
 });

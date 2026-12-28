@@ -145,7 +145,7 @@ const inFlight = (x, st) => !!x?.attempt && Date.now() - Number(x.at || 0) < ATT
 /** The names (exitName) of an open's retry exits that may still be in flight. */
 const freshNames = results => new Set((Array.isArray(results) ? results : []).filter(x => hasExitRef(x) && inFlight(x, null)).map(x => exitName(exitRef(x))));
 
-async function call(g, action, params, purpose, { before } = {}) {
+async function call(g, action, params, purpose, { before, last } = {}) {
   const key = await keys.keyFor(g, { read: relay.ACTIONS[action]?.kind === 'read' }).catch(err => { if (err instanceof keys.KeyRefused) no(err.message, err.status, err.code); throw err; });
   // The grant's terms as they are now: new terms are written to the grant before they're sent to the signing service,
   // so a request checked against older ones is refused there (terms_not_current), never signed under them.
@@ -157,7 +157,9 @@ async function call(g, action, params, purpose, { before } = {}) {
       action, params, account: g.wallet, agent: g.agent_address, key_id: key.key_id, terms_issued_at: t ? Number(t.issued_at) : null, purpose: String(purpose).slice(0, 80),
       send_by: Date.now() + SEND_BY_MS,
     };
-    if (!before) return (await signerClient.asterSend(asked)).answer;
+    // last: a one-step request's check of its hold, after the key and terms reads, just before it's handed to the
+    // signing service, so a hold lost while those were read sends nothing (#264 review 7).
+    if (!before) { if (last) await last(); return (await signerClient.asterSend(asked)).answer; }
     const { held } = await signerClient.asterSend({ ...asked, hold: true });
     try {
       await before();
@@ -642,8 +644,9 @@ async function cancelExits(refs, intent, g, purpose, results, { fresh = new Set(
   const left = [];
   for (const ref of refs) {
     try {
-      if (before) await before(); // the grant still held (#264 review): the signing service holds only opens to send later
-      const r = await call(g, 'cancel', { symbol: intent.symbol, ...ref }, purpose);
+      // The grant still held (#264 review), checked just before the hand-off (#264 review 7): the signing service holds
+      // only opens to send later.
+      const r = await call(g, 'cancel', { symbol: intent.symbol, ...ref }, purpose, { last: before });
       if (r?.status !== 'CANCELED') left.push(exitName(ref));
     } catch (err) {
       if (err instanceof db.HoldLost) throw err;
@@ -678,8 +681,8 @@ function exitTrigger(intent, type, avg, m, liq) {
   const down = A.toStep(inside, m.tick);
   const upTick = Number(down) < inside ? A.toStep(Number(down) + Number(m.tick) * 1.5, m.tick) : down;
   const stopPrice = (buy ? [upTick, down] : [down, upTick]).find(px => liqStop.inside(px, { entry: avg, liq, long: buy }));
-  if (!stopPrice) return { stopPrice: asked, up, note: liqStop.noRoom(asked, liq) };
-  return { stopPrice, up, note: liqStop.broughtIn(asked, stopPrice, liq) };
+  if (!stopPrice) return { stopPrice: asked, up, note: liqStop.noRoom(asked, liq, buy) };
+  return { stopPrice, up, note: liqStop.broughtIn(asked, stopPrice, liq, buy) };
 }
 
 /**
@@ -706,9 +709,10 @@ async function placeExits(g, intent, m, { types, qty, avg, liq, results, purpose
     // A stop closes at a loss: no fee. On a trade RektBull decided, the take-profit closes at a profit and carries that fee.
     const exitFee = type === 'TAKE_PROFIT_MARKET' && decided(intent) ? { builder: relay.builder()?.address, feeRate: relay.decidedRates().profitClose } : null;
     const clientOrderId = cids[type] || exitCid(intent.id, type);
-    if (before) await before(); // the grant still held (#264 review): nothing sent once a revoke may have gone through
     try {
-      results.push({ exit: type, clientOrderId, ...(await call(g, 'order', { symbol: intent.symbol, side: buy ? 'SELL' : 'BUY', type, quantity: qty, stopPrice, reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: clientOrderId, ...(exitFee || {}) }, purpose)) });
+      // The grant still held (#264 review), checked just before the hand-off, after the key and terms reads (#264 review
+      // 7): nothing sent once a revoke may have gone through.
+      results.push({ exit: type, clientOrderId, ...(await call(g, 'order', { symbol: intent.symbol, side: buy ? 'SELL' : 'BUY', type, quantity: qty, stopPrice, reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: clientOrderId, ...(exitFee || {}) }, purpose, { last: before })) });
     } catch (err) {
       results.push({ exit: type, clientOrderId, error: err.message });
       throw err;

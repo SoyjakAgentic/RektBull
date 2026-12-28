@@ -255,11 +255,13 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   rejected or cancelled isn't sent again under that client id (the user is
   told). The rest are placed, at the size the open filled less what a copy's
   closes took (never more than the position now), from its fill price. A
-  stop-loss the position's liquidation would come before (on isolated margin
-  it's liquidated before its loss reaches the whole margin, so a stop near
-  100 / leverage percent may never fire) is brought in to 90% of the way from
-  the fill price to the liquidation price Hyperliquid shows for the position
-  (`src/lib/liqStop.js`), here and when an open's exits are first placed,
+  stop-loss at or past 90% of the way from the fill price to the liquidation
+  price Hyperliquid shows for the position (on isolated margin it's liquidated
+  before its loss reaches the whole margin, so a stop near 100 / leverage
+  percent may never fire, and one in the last tenth before the liquidation,
+  triggered on the mark and closing at the market, may not close it first: a
+  buffer) is brought in to that 90% point (`src/lib/liqStop.js`), the user told
+  which of the two it was, here and when an open's exits are first placed,
   rounded towards the entry (the other way if that lands on the entry), and
   only strictly between the liquidation and the entry, and the user is told (only once Hyperliquid confirms that
   stop-loss, kept though a take-profit after it fails, and kept when only the take-profit is placed later); with no price tick between them, or that price

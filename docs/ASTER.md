@@ -189,9 +189,11 @@ orders for them, within the terms their wallet signed. The key is free.
   `ASTER_AUTO_MAX_LEVERAGE` (10) and the user's cap; not into a position on the other side or a cross-margin one; not
   from a place on the `aster` or `aster_auto` region lists (where the user was last seen: RektBull's servers send it).
   Stops and take-profits are reduce-only, triggered by the mark price, and only on the side where they don't fire at
-  once. A stop-loss the position's liquidation would come before (on isolated margin it's liquidated before its loss
-  reaches the whole margin, so a stop near 100 / leverage percent may never fire) is brought in to 90% of the way from
-  the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), rounded to the market's
+  once. A stop-loss at or past 90% of the way from the fill price to the liquidation price Aster shows for the position
+  (on isolated margin it's liquidated before its loss reaches the whole margin, so a stop near 100 / leverage percent
+  may never fire, and one in the last tenth before the liquidation, triggered on the mark and closing at the market, may
+  not close it first: a buffer) is brought in to that 90% point (`src/lib/liqStop.js`), the user told which of the two
+  it was, rounded to the market's
   tick towards the entry (the other way if that lands on the entry) and only strictly between the liquidation and the
   entry, and the user is told (once that stop-loss is placed, kept though a take-profit after it fails, and recorded on
   it so the message when the take-profit is placed later keeps it); with no
@@ -359,7 +361,9 @@ shredded either way).
   sent twice, and handed back to the user when it can't be (refused, the position reduced since, 30 minutes, the grant
   ended), or not needed once a copy's close took it all; a copy's stop-loss that couldn't be cancelled is cancelled by
   the next pass (not while RektBull has paused automatic trading); a position is closed in a market new terms no
-  longer cover; a stop-loss past the liquidation price is brought in, on Aster and on Hyperliquid.
+  longer cover; a stop-loss past the liquidation price, or in the buffer before it, is brought in, on Aster and on
+  Hyperliquid, and the note says which (#264 review 7). Each request a recovery pass sends checks the grant's hold
+  after its key and terms are read, just before it's handed to the signing service (#264 review 7).
 
 ## Not yet
 
