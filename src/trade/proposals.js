@@ -145,7 +145,7 @@ function seenPreview(input) {
   }
   // Solana mints are case-sensitive; EVM addresses aren't.
   const sameToken = isSolana(input.chain) ? String(s.token || '') === String(input.token || '') : String(s.token || '').toLowerCase() === String(input.token || '').toLowerCase();
-  const same = String(s.chain) === String(input.chain) && String(s.side) === String(input.side) && sameToken;
+  const same = String(s.chain).toLowerCase() === String(input.chain || '').toLowerCase() && String(s.side) === String(input.side) && sameToken; // chains as inputOf names them
   if (!same) throw Object.assign(new Error('seen is a preview of a different trade'), { status: 400 });
   if (Date.now() - quotedAt > PREVIEW_MAX_AGE_MS) {
     throw Object.assign(new Error('The price you saw is over 30 seconds old. Look at the new one, then click again.'), { status: 409, code: 'preview_stale' });

@@ -605,7 +605,8 @@ test('trading', async t => {
     // preview did (still within what was shown).
     seen.length = 0;
     buyOut = 995000n;
-    const one = await proposals.trade(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv.seen });
+    // Sent as "Base" on a preview that names it "base": the same trade, as inputOf names it.
+    const one = await proposals.trade(account, { chain: 'Base', side: 'buy', token: TOKEN, amount_usd: 100, seen: pv.seen });
     buyOut = 1000000n;
     assert.equal(one.status, 'approved');
     assert.deepEqual(one.calls.calls.map(c => c.step), ['approve', 'swap']);
