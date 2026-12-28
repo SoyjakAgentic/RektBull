@@ -1113,3 +1113,96 @@ test('a copy\'s close looks for an exit recorded without its order id, and waits
   assert.match(c.error, /Nothing to close: your ETH position was reduced outside copying since the copy opened, by at least what copying opened, so what's held now is your own/);
   assert.equal(s.sent.slice(n).filter(b => b.action.type === 'order').length, 0, 'the user\'s ETH isn\'t touched');
 });
+
+// A BTC long filled at 65000 with its liquidation at 60000: a 15% stop-loss (55250) is brought in to 60500 (AS2-4).
+const liqAt = liq => { const p = pos('BTC', 0.0015, 65000); p.position.liquidationPx = String(liq); return p; };
+const fill65k = x => ({ filled: { totalSz: x.s, avgPx: '65000', oid: 55 } });
+const BROUGHT_IN = /stop-loss was placed at 60500, not 55250/;
+
+test('#264 review 3: a brought-in stop-loss\'s note is kept when its take-profit is placed later', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.held[s.wallet] = [liqAt(60000)];
+  s.onOrder = x => (!x.t.trigger ? fill65k(x) : x.t.trigger.tpsl === 'sl' ? { resting: { oid: 900 } } : { error: 'Order has invalid price.' });
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 15, take_profit_pct: 10 });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.match(r.error, BROUGHT_IN);
+  assert.ok(r.exits_missing_since);
+  s.onOrder = x => (x.t.trigger ? { resting: { oid: 901 } } : fill65k(x));
+  s.orderStatus = b => (b.oid === auto.exitCloid(r, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 900, origSz: '0.0015', sz: '0.0015' } } } : { status: 'unknownOid' });
+  await s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [r.id]);
+  await auto.restoreExits();
+  const u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null);
+  assert.match(u.error, /take-profit was placed after a delay/);
+  assert.match(u.error, BROUGHT_IN, 'the page still shows the stop-loss as asked: the note that it was moved stays');
+});
+
+test('#264 review 3: a brought-in stop-loss is said to be placed only once Hyperliquid confirms it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.held[s.wallet] = [liqAt(60000)];
+  s.onOrder = x => (!x.t.trigger ? fill65k(x) : x.t.trigger.tpsl === 'sl' ? { error: 'Order has invalid price.' } : { resting: { oid: 901 } });
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 15, take_profit_pct: 10 });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.doesNotMatch(r.error, /stop-loss was placed at/, 'Hyperliquid refused it');
+  assert.match(r.error, /isn't placed yet: RektBull is placing it/);
+});
+
+test('#264 review 3: an automatic trade\'s brought-in stop-loss keeps its note though its take-profit can\'t be sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.held[s.wallet] = [liqAt(60000)];
+  // RektBull's own trade: the stop-loss and the take-profit go separately (each with its own fee), the take-profit
+  // gets no answer.
+  s.onOrder = x => { if (x.t.trigger?.tpsl === 'tp') throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); return x.t.trigger ? { resting: { oid: 900 } } : fill65k(x); };
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 15, take_profit_pct: 10 }, { source: 'agent', reason: 'test' });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.equal(r.status, 'done', r.error);
+  assert.ok(r.result.some(x => x.exit && x.tpsl === 'sl' && x.oid), 'the stop-loss was placed');
+  assert.match(r.error, BROUGHT_IN);
+  assert.match(r.error, /isn't placed yet: RektBull is placing it/);
+});
+
+test('#264 review 3: what the user sold before the open filled is their own: its missing exits are still placed', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const r = await openWithLostExits(s);
+  const entry = r.result.find(x => x.filled && !x.exit);
+  assert.equal(Number(entry.oid), 55);
+  // Queued ten minutes ago; the user sold some of their own BTC five minutes ago; the open filled a minute ago.
+  await s.db.query(`UPDATE hl_auto_intents SET created_at = now() - interval '10 minutes' WHERE id = $1`, [r.id]);
+  s.fills = [
+    { coin: 'BTC', side: 'A', sz: '0.5', px: '65000', oid: 777, tid: 1, time: Date.now() - 5 * 60000 },
+    { coin: 'BTC', side: 'B', sz: String(entry.size), px: String(entry.avg_px), oid: 55, tid: 2, time: Date.now() - 60000 },
+  ];
+  const n = s.sent.length;
+  await auto.restoreExits();
+  assert.equal(triggersSent(s, n).length, 1, 'placed: nothing reduced the position since the open filled');
+  assert.match((await row(s, r.id)).error, /stop-loss and take-profit were placed after a delay/);
+});
+
+test('#264 review 4: a stop-loss placed by a later pass keeps its note when its take-profit\'s answer is lost there', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.held[s.wallet] = [liqAt(60000)];
+  const lost = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  // RektBull's own trade: the stop-loss and the take-profit are sent apart. Neither gets an answer at the open.
+  s.onOrder = x => (x.t.trigger ? lost() : fill65k(x));
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 15, take_profit_pct: 10 }, { source: 'agent', reason: 'test' });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.ok(r.exits_missing_since);
+  const due2 = () => s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [r.id]);
+  // The next pass: the stop-loss is placed (brought in), the take-profit's answer is lost.
+  s.onOrder = x => (x.t.trigger?.tpsl === 'tp' ? lost() : { resting: { oid: 900 } });
+  await due2();
+  await auto.restoreExits().catch(() => {});
+  // The one after: the take-profit is placed; the stop-loss is read back.
+  s.onOrder = () => ({ resting: { oid: 901 } });
+  s.orderStatus = b => (b.oid === auto.exitCloid(r, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 900, origSz: '0.0015', sz: '0.0015' } } } : { status: 'unknownOid' });
+  await due2();
+  await auto.restoreExits();
+  const u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null, u.error);
+  assert.match(u.error, /take-profit was placed after a delay/);
+  assert.match(u.error, BROUGHT_IN);
+});
