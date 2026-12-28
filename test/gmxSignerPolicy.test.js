@@ -505,3 +505,17 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
   for (const k of KINDS) assert.ok(tally.signed[k] > 0, `seed ${seed}: no ${k} signed: ${JSON.stringify(tally)}`);
   t.diagnostic(`seed ${seed}: ${JSON.stringify(tally)}`);
 });
+
+test('#265 review 4: with the automatic fee receiver set to the manual one, nothing is signed: the user\'s own orders can\'t be told from automatic ones', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const env = require('../src/config/env');
+  const s = await setup(t);
+  await sendTerms(s);
+  const key = '0x' + 'ab'.repeat(32);
+  s.orders = [{ key, ui_fee_receiver: AUTO_FEE }]; // the user's own stop-loss, wallet-signed with the same receiver
+  const was = env.gmxUiFeeReceiver;
+  env.gmxUiFeeReceiver = AUTO_FEE;
+  t.after(() => { env.gmxUiFeeReceiver = was; });
+  await assert.rejects(gmx.sign(base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } })), refused('not_enabled'), 'no cancel');
+  env.gmxUiFeeReceiver = '0x' + '11'.repeat(20);
+  assert.equal(decode(rawOf(s, await gmx.sign(base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } })))).fn, 'cancelOrder');
+});

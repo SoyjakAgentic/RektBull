@@ -68,7 +68,7 @@ const n = (v, d) => C.toNumber(v, d);
 router.get('/v1/gmx/account', requireEvmWallet, refusal(async (req, res) => {
   if (!env.gmxEnabled) return off(res);
   const wallet = req.account.wallet;
-  const [list, pos, ords, w] = await Promise.all([markets.read(), chain.positions(wallet), chain.orders(wallet), chain.wallet(wallet)]);
+  const [list, pos, ords, w] = await Promise.all([markets.read(), chain.positions(wallet), chain.orders(wallet, { partial: true }), chain.wallet(wallet)]);
   const byMarket = new Map(list.map(m => [m.market, m]));
   const positions = pos.filter(p => p.size_usd > 0n).map(p => {
     const m = byMarket.get(p.market);
@@ -98,6 +98,8 @@ router.get('/v1/gmx/account', requireEvmWallet, refusal(async (req, res) => {
   });
   res.json({
     wallet, positions, orders: openOrders,
+    // Past the first page, one that couldn't be read (or over GMX's thousand) leaves the list short: said so (#265 review).
+    ...(ords.complete === false ? { orders_note: `Only the first ${openOrders.length} of this wallet's GMX orders could be read just now: see the rest on GMX's page.` } : {}),
     balances: { usdc: n(w.usdc, C.USDC_DECIMALS), eth: n(w.eth, 18), usdc_allowance: n(w.allowance, C.USDC_DECIMALS) },
     note: 'Profit or loss is at GMX\'s price now, before GMX\'s fees, borrowing and funding; GMX\'s own page shows the liquidation price.',
     source: C.SOURCE, read_at: new Date().toISOString(),

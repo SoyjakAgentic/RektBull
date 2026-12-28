@@ -111,18 +111,39 @@ const ORDERS_PAGE = 100;
 const ORDERS_MOST = 1000;
 /**
  * The wallet's open GMX orders, through GMX's Reader: every page of them (an order past the first hundred is never
- * missed), all at one block (`block`, or the latest). More than ORDERS_MOST throws: never taken as all of them.
+ * missed), all at one block (`block`; else the latest, and once there's more than one page, a block read then, from the
+ * first page again). More than ORDERS_MOST, or a page that can't be read, throws: never taken as all of them. With `key`,
+ * it stops at the page that has that order (found is found, whatever later pages hold: a cancel never waits on them);
+ * not found still means a complete read. With `partial`, a later page that can't be read, or more than ORDERS_MOST,
+ * returns what was read, `complete: false` on the list (to show, never to decide an order is gone) (#265 review).
  */
-async function orders(owner, { block = null } = {}) {
-  const tag = block === null ? 'latest' : ethers.toQuantity(block);
-  const list = [];
+async function orders(owner, { block = null, key = null, partial = false } = {}) {
+  let tag = block === null ? 'latest' : ethers.toQuantity(block);
+  const want = key ? String(key).toLowerCase() : null;
+  let list = [];
+  let complete = true;
   for (let start = 0; ; start += ORDERS_PAGE) {
-    if (start >= ORDERS_MOST) throw new Error(`the account has more than ${ORDERS_MOST} GMX orders`);
-    const [page] = await call(C.ADDRESSES.reader, C.READER, 'getAccountOrders', [C.ADDRESSES.dataStore, owner, start, start + ORDERS_PAGE], tag);
+    let page;
+    try {
+      [page] = await call(C.ADDRESSES.reader, C.READER, 'getAccountOrders', [C.ADDRESSES.dataStore, owner, start, start + ORDERS_PAGE], tag);
+    } catch (err) {
+      if (partial && start > 0) { complete = false; break; }
+      throw err;
+    }
+    if (start >= ORDERS_MOST && page.length) { // exactly ORDERS_MOST is all of them; one more is too many
+      if (partial) { complete = false; break; }
+      throw new Error(`the account has more than ${ORDERS_MOST} GMX orders`);
+    }
     list.push(...page);
+    if (want && page.some(x => String(x.orderKey).toLowerCase() === want)) break;
     if (page.length < ORDERS_PAGE) break;
+    if (tag === 'latest') { // more than one page: every page at one block, so none moves between two reads
+      tag = ethers.toQuantity(Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', []))));
+      list = [];
+      start = -ORDERS_PAGE;
+    }
   }
-  return list.map(({ orderKey, order: o }) => ({
+  const out = list.map(({ orderKey, order: o }) => ({
     key: orderKey, market: o.addresses.market.toLowerCase(), collateral_token: o.addresses.initialCollateralToken.toLowerCase(),
     receiver: o.addresses.receiver.toLowerCase(), ui_fee_receiver: o.addresses.uiFeeReceiver.toLowerCase(),
     type: C.ORDER_TYPE_NAME[Number(o.numbers.orderType)] || String(o.numbers.orderType), order_type: Number(o.numbers.orderType),
@@ -130,6 +151,8 @@ async function orders(owner, { block = null } = {}) {
     trigger_price: o.numbers.triggerPrice, acceptable_price: o.numbers.acceptablePrice, ui_fee_factor: o.numbers.uiFeeFactor,
     frozen: o.flags.isFrozen, updated_at: Number(o.numbers.updatedAtTime),
   }));
+  out.complete = complete;
+  return out;
 }
 
 /**

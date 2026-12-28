@@ -249,7 +249,9 @@ by the signing service, which builds every transaction itself from what the trad
   (`position_changed`) when the position it reads has a different one, as when the user closed it and opened it again
   or added to it since. GMX cancels a stop-loss when its position closes, but not one created after it reopens. The
   trade service then sizes it again on a new read;
-- a **cancel** of one of the account's open automatic orders (never the user's own);
+- a **cancel** of one of the account's open automatic orders (never the user's own: an order is automatic by naming
+  `GMX_AUTO_UI_FEE_RECEIVER`, so nothing is signed while that's the same as `GMX_UI_FEE_RECEIVER`, the receiver the
+  user's own orders name; the order is looked for page by page until found);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
 Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
@@ -335,17 +337,23 @@ loses none):
   the market's minimum collateral so its liquidation comes first: it waits; once the position is closed, it's failed as
   not needed). One whose transaction can never place it (refused onchain, or another transaction of the key took its
   nonce: neither created an order) is built and signed again. A taken nonce first establishes which transaction used
-  it, so a stop-loss is never placed twice: its receipt is read again after the nonce; then GMX's own orders for the
-  account (every page of them, not just the first hundred), at one block whose transaction count already shows the
-  nonce used, where a stop-loss of the key's own (the automatic fee receiver, that market, USDC and side) that no row
-  tracks is this one's, landed, and recorded as placed (with another stop-loss of the account there whose order isn't
-  known, being signed or sent, still being read back, mined with no order logged, or given up on in the last day with
-  its order never known, or more than one such order, or GMX unread or behind, it waits: which is whose can't be told,
-  and one is never taken for another's); with none, it's signed again only once that has held for 15 minutes of reads
-  that all agree (`nonce_gone_at`, started over by any read that doesn't; a node behind would show its receipt by
-  then). A wait that hasn't resolved an hour after it was sent ends: the user is told RektBull doesn't know whether it
-  was placed, to check the GMX page (set one if there's none, cancel it on closing if there is), and the 24-hour hold
-  above starts, so copies aren't held up for good. A stop-loss is signed again up to 3 more times, each as its own intent at the signing
+  it, so a stop-loss is never placed twice: one whose own receipt was read before (its order's key recorded, the write
+  after that interrupted) is placed with that key, and one seen mined without one waits for its receipt; otherwise its
+  receipt is read again after the nonce; then GMX's own orders for the account (every page of them, up to a thousand),
+  at one block whose transaction count already shows the nonce used, where a stop-loss of the key's own (the automatic
+  fee receiver, that market, USDC and side) that no row tracks is this one's, landed, and recorded as placed, with its
+  key in the same write that marks it done (with another stop-loss of the account there whose order isn't known, being
+  signed or sent, still being read back, mined with no order logged, or given up on unresolved (below, for as long as
+  it's so, not just its day's hold), or more than one such order, or GMX unread or behind, it waits: which is whose
+  can't be told, and one is never taken for another's); with none, it's signed again only once that has held for 15
+  minutes of reads that all agree (`nonce_gone_at`, started over by any read that doesn't: a receipt or count read that
+  fails, or a count that shows the nonce free again; a node behind would show its receipt by then). A wait that hasn't
+  resolved an hour after it was sent ends: the user is told RektBull doesn't know whether it was placed, to check the GMX
+  page (set one if there's none, cancel it on closing if there is), it's recorded as unresolved
+  (`stop_unresolved`), and the 24-hour hold above starts, so copies aren't held up for good. One whose nonce is still
+  free can still be mined, so it's never forgotten: an hour after it was sent the user is told so (and to set one if GMX
+  shows none), it's still read back (and recorded as placed if it lands), and a retry of it holds new copies for a day
+  after that, no longer. A stop-loss is signed again up to 3 more times, each as its own intent at the signing
   service (`gmx:<id>:<attempt>`, migration 116); one mined with no order logged isn't, as GMX might hold it after all.
   After that the user is told to set one on the GMX page;
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader

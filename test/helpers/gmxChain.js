@@ -81,6 +81,7 @@ function install({ U, RECEIVER }) {
     calls.push(method);
     if (method === 'eth_gasPrice') return '0x' + GAS_PRICE.toString(16);
     if (method === 'eth_getBalance') return '0x' + chainState.eth.toString(16);
+    if (method === 'eth_blockNumber') return ethers.toQuantity(chainState.block); // the block a read of many pages pins
     assert.equal(method, 'eth_call');
     const { to, data } = params[0];
     if (to === '0xca11bde05977b3631167028862be2a173976ca11') {
@@ -127,7 +128,7 @@ function install({ U, RECEIVER }) {
       }
       // Read as GMX's Reader does: the orders from start to end, at the block asked for (recorded).
       (chainState.orderReads ||= []).push(params[1]);
-      if (chainState.ordersFail) throw new Error(chainState.ordersFail);
+      if (chainState.ordersFail && (!chainState.ordersFailFrom || Number(d.args[2]) >= chainState.ordersFailFrom)) throw new Error(chainState.ordersFail);
       return C.READER.encodeFunctionResult('getAccountOrders', [chainState.orders.slice(Number(d.args[2]), Number(d.args[3]))]);
     }
     if (to === C.ADDRESSES.referralStorage) {

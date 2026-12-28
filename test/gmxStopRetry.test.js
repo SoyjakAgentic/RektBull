@@ -374,3 +374,145 @@ test('#265 review 3: a taken nonce that stays unresolved is given up on after an
     assert.equal(signedAgain(stop), 0, 'never signed again');
   } finally { reset(); }
 });
+
+/* CodeRabbit's review 6526418914 on #265. */
+
+const reset4 = () => { reset(); T.node.receiptFails = null; T.node.minedNonce = undefined; T.chainState.ordersFailFrom = null; T.chainState.orderReads = []; };
+
+test('#265 review 4: a stop-loss whose own order key was recorded before an interrupted write is placed with it, never signed again', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'e1'.repeat(32);
+  // Its receipt was read and its key written; the service stopped before the write that marks it done. Since then, the
+  // receipt endpoint doesn't show it, and GMX holds its order.
+  await db.query(`UPDATE gmx_auto_intents SET order_key = $2, mined_block = 1001, sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id, KEY]);
+  chainState.orders = [heldStop(KEY)];
+  try {
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['done', 0, KEY], r.error);
+    assert.equal(signedAgain(stop), 0, 'no second stop-loss beside its own');
+  } finally { reset4(); }
+});
+
+test('#265 review 4: a receipt read that fails restarts the wait: never signed again on the next read', { skip }, async () => {
+  const { auto, db, node } = T;
+  const stop = await takenStop();
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    node.receiptFails = 'the endpoint timed out';
+    await auto.tick();
+    assert.equal((await T.intent(stop.id)).nonce_gone_at, null, 'started over');
+    node.receiptFails = null;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt], ['sent', 0], r.error);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset4(); }
+});
+
+test('#265 review 4: a nonce read that shows it free again (an endpoint behind) restarts the wait', { skip }, async () => {
+  const { auto, db, node } = T;
+  const stop = await takenStop();
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    node.minedNonce = Number(stop.nonce); // this endpoint's count doesn't show the nonce used yet
+    await auto.tick();
+    assert.equal((await T.intent(stop.id)).nonce_gone_at, null, 'started over');
+    node.minedNonce = undefined;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt], ['sent', 0], r.error);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset4(); }
+});
+
+test('#265 review 4: one given up on unresolved still counts as a possible owner after its day\'s hold: never adopted for a later one', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, status, tx_hash, nonce, error, finished_at, stop_gave_up_at, stop_unresolved)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, 'failed', '0x' || repeat('d4', 32), 995,
+       'Not known: …', now() - interval '25 hours', now() - interval '25 hours', true FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+  chainState.orders = [heldStop('0x' + 'e2'.repeat(32))]; // that one's, perhaps
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset4(); }
+});
+
+test('#265 review 4: a retry sent but never mined tells the user after an hour, is still read back, and holds new copies for a day after that', { skip }, async () => {
+  const { auto, db } = T;
+  const { stop } = await copyWithStop();
+  refuse();
+  await auto.tick();
+  if ((await T.intent(stop.id)).status === 'queued') { await T.ready(); await auto.tick(); }
+  let r = await T.intent(stop.id);
+  assert.deepEqual([r.status, r.attempt], ['sent', 1], r.error);
+  // Its nonce stays free: it can still be mined. An hour on, the user is told.
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '61 minutes' WHERE id = $1`, [stop.id]);
+  await auto.tick();
+  r = await T.intent(stop.id);
+  assert.equal(r.status, 'sent', 'never forgotten while it can land');
+  assert.match(r.error, /Not known yet: whether its stop-loss is placed hasn't been told from GMX within 60 minutes.*set one/);
+  // It lands later: placed, the note cleared.
+  T.mine({ key: '0x' + 'e3'.repeat(32), executed: false });
+  await auto.tick();
+  r = await T.intent(stop.id);
+  assert.equal(r.status, 'done');
+  assert.doesNotMatch(r.error || '', /Not known yet/);
+});
+
+test('#265 review 4: a retry still unmined holds new copies for a day after the user is told, then no longer', { skip }, async () => {
+  const { auto, db } = T;
+  const { stop } = await copyWithStop();
+  refuse();
+  await auto.tick();
+  if ((await T.intent(stop.id)).status === 'queued') { await T.ready(); await auto.tick(); }
+  assert.equal((await T.intent(stop.id)).status, 'sent');
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '24 hours' WHERE id = $1`, [stop.id]);
+  assert.equal((await openAgain()).sent, false, 'still within the day after the hour');
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '25 hours 1 minute' WHERE id = $1`, [stop.id]);
+  assert.equal((await openAgain()).sent, true);
+});
+
+test('#265 review 4: exactly a thousand orders are all of them: a stop-loss held as the thousandth is found', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'e4'.repeat(32);
+  chainState.orders = [...Array.from({ length: 999 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY)];
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key], ['done', KEY], r.error);
+  } finally { reset4(); }
+});
+
+test('#265 review 4: orders read without a block are read at one block once there is more than a page; one key found needs no later page', { skip }, async () => {
+  const { chainState, U } = T;
+  const chain = require('../src/gmx/chain');
+  const KEY = '0x' + 'e5'.repeat(32);
+  chainState.orders = [heldStop(KEY), ...Array.from({ length: 149 }, (_, i) => T.order(ethersKey(i)))];
+  try {
+    chainState.orderReads = [];
+    const all = await chain.orders(U);
+    assert.equal(all.length, 150);
+    assert.equal(all.complete, true);
+    assert.ok(chainState.orderReads.slice(1).every(tag => /^0x[0-9a-f]+$/.test(tag)) && chainState.orderReads.length === 3, `every page at one block: ${chainState.orderReads}`);
+    // A later page that can't be read: the key on the first is still found (a cancel isn't held up), and a list to show
+    // is said to be short; without either, it's never taken as all of them.
+    chainState.ordersFail = 'the node refused the call';
+    chainState.ordersFailFrom = 100;
+    assert.equal((await chain.orders(U, { key: KEY })).some(o => o.key === KEY), true);
+    const prepared = await require('../src/gmx/orders').cancel(U, { key: KEY });
+    assert.equal(prepared.summary.key, KEY);
+    const shown = await chain.orders(U, { partial: true });
+    assert.deepEqual([shown.length, shown.complete], [100, false]);
+    await assert.rejects(chain.orders(U), /refused/);
+    await assert.rejects(chain.orders(U, { key: '0x' + 'e6'.repeat(32) }), /refused/, 'not found on the pages read is never gone');
+  } finally { reset4(); }
+});

@@ -7,3 +7,6 @@
 ALTER TABLE gmx_auto_intents ADD COLUMN attempt INT NOT NULL DEFAULT 0 CHECK (attempt >= 0);
 ALTER TABLE gmx_auto_intents ADD COLUMN stop_gave_up_at TIMESTAMPTZ;
 ALTER TABLE gmx_auto_intents ADD COLUMN nonce_gone_at TIMESTAMPTZ;
+-- stop_unresolved: given up on with its nonce taken and whether it placed its stop-loss never told from GMX. It may own
+-- a stop-loss GMX holds, so no later stop-loss of the account in that market and side takes one as its own while it's set.
+ALTER TABLE gmx_auto_intents ADD COLUMN stop_unresolved BOOLEAN NOT NULL DEFAULT false;

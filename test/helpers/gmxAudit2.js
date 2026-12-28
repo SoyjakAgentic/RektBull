@@ -44,6 +44,7 @@ function install(extraEnv = {}) {
     if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] !== 'pending' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
     if (method === 'eth_estimateGas') { if (node.estimateFails) throw new Error(node.estimateFails); return ethers.toQuantity(node.estimate); }
     if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
+    if (method === 'eth_getTransactionReceipt' && node.receiptFails) throw new Error(node.receiptFails); // the endpoint failed
     if (method === 'eth_getTransactionReceipt' && node.notYet === params[0]) { node.notYet = null; return null; } // read just before it was mined
     if (method === 'eth_getTransactionReceipt' && node.lagging?.has(params[0])) return null; // an endpoint behind, that never shows it
     if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
