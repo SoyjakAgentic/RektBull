@@ -261,7 +261,9 @@ by the signing service, which builds every transaction itself from what the trad
   proof, and isn't needed: a cancel is signed whatever receiver the order names, so a stop-loss placed before a change of
   `GMX_AUTO_UI_FEE_RECEIVER` is still cancelled (#265 review 7). Every new order (an open, close or stop-loss) names
   `GMX_AUTO_UI_FEE_RECEIVER`, so none is signed while that's the same as `GMX_UI_FEE_RECEIVER` (a misconfiguration:
-  automatic trading is shown off): set them apart, and the queued work resumes;
+  automatic trading is shown off): set them apart, and the queued work resumes. Queued cancels of the copies' own
+  stop-losses are still sent meanwhile (or with the automatic receiver unset), so a copy closed just before never leaves
+  its stop-loss resting on the user's position (#265 review 9);
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
 Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
@@ -377,7 +379,7 @@ loses none):
   while another copy's stop-loss is given up on unresolved, is that copy's, not counted against this one's close, only
   when the transaction that created it is that copy's stop-loss's own (the account's key at that stop-loss's nonce); at
   this copy's own nonce it's this copy's, and at a nonce no copy's stop-loss has, the close waits rather than guess
-  (#265 review 7, review 8). The creation log is read back in spans of 10,000 blocks, newest first, and a span the
+  (#265 review 7, review 8). That holds when this copy's own stop-loss is unresolved too (#265 review 9). The creation log is read back in spans of 10,000 blocks, newest first, and a span the
   configured endpoint refuses is asked of the endpoints that answer log queries (#265 review 8);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less

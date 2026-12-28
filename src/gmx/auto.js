@@ -596,12 +596,13 @@ async function leftOfCopy(row, g) {
   if (red.wait) return { wait: red.wait };
   // Another copy's stop-loss given up on unresolved may own a stop-loss GMX held (#265 review 7): one that executed is
   // that copy's reduction, not this one's. An executed decrease whose order no row knows is looked up: created by one of
-  // the account's keys, it can only be such a stop-loss, so it isn't counted here. (This copy's own unresolved one, if
-  // any, keeps every such decrease counted as this copy's: it can't be told whose.)
+  // the account's keys, it's matched to the stop-loss sent at that key's nonce (below).
   const { rows: [lost] } = await db.query(
-    `SELECT min(created_at) AS at, bool_or(close_of = $4) AS own FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'stop'
-       AND order_key IS NULL AND status = 'failed' AND stop_unresolved`, [row.account_id, row.market, row.is_long, open.id]);
-  if (lost?.at && !lost.own) {
+    `SELECT min(created_at) AS at FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'stop'
+       AND order_key IS NULL AND status = 'failed' AND stop_unresolved`, [row.account_id, row.market, row.is_long]);
+  // This copy's own unresolved stop-loss among them too: each decrease is still matched by the transaction that made it,
+  // so another copy's is never counted as this one's (#265 review 9).
+  if (lost?.at) {
     const { rows: known } = await db.query(`SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE account_id = $1 AND order_key IS NOT NULL`, [row.account_id]);
     const { rows: subs } = await db.query(`SELECT lower(subaccount) AS s FROM gmx_auto_grants WHERE account_id = $1 AND subaccount IS NOT NULL`, [row.account_id]);
     // The stop-losses of this position whose order no row knows, by the key and nonce that sent them: a decrease is
@@ -1313,9 +1314,14 @@ async function tick() {
           logger.warn('gmx auto: what was signed for a row left sending couldn\'t be read; asked again next pass', { id: r.id, error: err.message });
         }
       }
-      if (!whyOff()) {
+      // Off for its fee receivers (unset, or the same as the user's own): no new order is sent, but queued cancels of
+      // the copies' own stop-losses still are (the signing service checks them without the receivers), so a copy closed
+      // meanwhile never leaves its stop-loss resting on the user's position (#265 review 9).
+      const off = whyOff();
+      if (!off || env.gmxAutoEnabled) {
         const { rows: queued } = await db.query(
-          `SELECT * FROM gmx_auto_intents WHERE status = 'queued' AND (tried_at IS NULL OR tried_at < now() - interval '15 seconds') ORDER BY tried_at NULLS FIRST, created_at LIMIT 20`);
+          `SELECT * FROM gmx_auto_intents WHERE status = 'queued' AND (tried_at IS NULL OR tried_at < now() - interval '15 seconds') ${off ? "AND kind = 'cancel'" : ''}
+            ORDER BY tried_at NULLS FIRST, created_at LIMIT 20`);
         for (const r of queued) out.push(await withAccount(r.account_id, () => execute(r)).catch(err => ({ id: r.id, error: err.message })));
       }
       await cleanup();

@@ -738,9 +738,11 @@ test('#265 review 7: a decrease another copy\'s unresolved stop-loss made (creat
 
 /** A copy (A) with its stop-loss sent, and a second copy (B) of the same position whose stop-loss was given up on
  *  unresolved (at nonce 996); then a decrease of half of A's size by an order no row knows, created by the key at `nonce`. */
-async function unkeyedDecrease(nonce, { head = null, refuseOver = null } = {}) {
+async function unkeyedDecrease(nonce, { head = null, refuseOver = null, ownLost = false } = {}) {
   const { db, chainState, node, squid, position, e30, ethers } = T;
   const { acct, open: queued, stop } = await copyWithStop();
+  // This copy's own stop-loss given up on unresolved too (#265 review 9).
+  if (ownLost) await db.query(`UPDATE gmx_auto_intents SET status = 'failed', order_key = NULL, stop_unresolved = true, stop_gave_up_at = now(), finished_at = now() WHERE id = $1`, [stop.id]);
   const open = await T.intent(queued.id);
   const { rows: [b] } = await db.query(
     `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status, exec_block, filled_usd, finished_at)
@@ -788,4 +790,42 @@ test('#265 review 8: its creation log is read back a day in spans an endpoint an
   const { left } = await unkeyedDecrease(996, { head: 400000, refuseOver: 20000 });
   assert.equal(left.wait, undefined, JSON.stringify(left));
   assert.deepEqual(left.charged, [], 'the other copy\'s');
+});
+
+/* CodeRabbit's ninth review of #265 (6537319897). */
+
+test('#265 review 9: with this copy\'s own stop-loss unresolved too, another copy\'s stop-loss that executed isn\'t counted as this copy\'s', { skip }, async () => {
+  const { open, half, left } = await unkeyedDecrease(996, { ownLost: true });
+  assert.equal(left.wait, undefined, JSON.stringify(left));
+  assert.deepEqual(left.charged, [], 'the other copy\'s');
+  assert.equal(left.size, Number(open.filled_usd) - half, 'all of what\'s left is closed: none of it counted as closed already');
+});
+
+test('#265 review 9: with the fee receivers made the same, a closed copy\'s stop-loss is still cancelled, and no new order is sent', { skip }, async () => {
+  const { auto, db, chainState, signer } = T;
+  const env = require('../src/config/env');
+  const stop = await takenStop();
+  const KEY = '0x' + 'f3'.repeat(32);
+  const was = env.gmxUiFeeReceiver;
+  try {
+    chainState.orders = [heldStop(KEY, stop)];
+    await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, status, signal_id)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'close', size_usd, source, follow_id, id, 'done', 996 FROM gmx_auto_intents WHERE id = $1`, [stop.close_of]);
+    // The stop-loss known placed, and its cancel queued as the copy's close executed (as cancelStopOf queues it).
+    await db.query(`UPDATE gmx_auto_intents SET status = 'done', order_key = $2, order_tx = tx_hash, finished_at = now() WHERE id = $1`, [stop.id, KEY]);
+    await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, order_key, order_tx)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'cancel', size_usd, source, follow_id, id, order_key, order_tx FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+    // A queued open beside it, and then the receivers made the same.
+    const { rows: [o] } = await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'open', size_usd, source, follow_id, 'queued' FROM gmx_auto_intents WHERE id = $1 RETURNING id`, [stop.close_of]);
+    env.gmxUiFeeReceiver = env.gmxAutoUiFeeReceiver;
+    signer.signed.length = 0;
+    await auto.tick();
+    assert.deepEqual(signer.signed.find(x => x.kind === 'cancel')?.cancel, { order_key: KEY, order_tx: stop.tx_hash }, 'the cancel is signed');
+    assert.equal(signer.signed.filter(x => x.kind !== 'cancel').length, 0, 'nothing else');
+    assert.equal((await T.intent(o.id)).status, 'queued', 'the open waits');
+  } finally { env.gmxUiFeeReceiver = was; reset5(); }
 });
