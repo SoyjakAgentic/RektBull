@@ -911,25 +911,28 @@ async function restoreExitsOf(r) {
         // again on the same side while the first was placed is another position, and no exit is placed on it (#264
         // review 8).
         let held;
-        const same = async () => {
+        // A read here that fails, refused or not, refused no exit: it's tried again next pass, never taken for one
+        // refused (#264 review 9).
+        const reading = f => async () => { try { return await f(); } catch (err) { err.beforeSend = true; throw err; } };
+        const same = reading(async () => {
           const seen = await readExits(g, r.symbol, [...past, ...results], purpose); // their Aster ids: their own fills aren't the user's
           const p = await positionOf(g, r.symbol, purpose);
           held = Number(p?.positionAmt || 0);
           if (!held || (held > 0) !== buy) return { gone: true };
           if (await reducedElsewhere(seen)) return { reduced: true };
           return null;
-        };
+        });
         // Read once more after those reads, and sized from that: one that filled during them is counted (#264 review).
         // Sized again before each exit, the ones placed this pass included: one that fills while the next is sent leaves
         // that one only what's still the copy's, or nothing (#264 review).
-        const sized = async () => {
+        const sized = reading(async () => {
           const now = await readExits(g, r.symbol, [...past, ...results], purpose);
           const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
           const raw = Math.min(opened - closed - took, Math.abs(held));
           const q = A.toStep(raw, m.step);
           if (now.some(({ st }) => st?.status === 'FILLED') || !(raw > opened * 1e-9)) return null;
           return Number(q) > 0 ? q : { dust: true }; // some left, under the lot size (#264 review 8)
-        };
+        });
         for (const type of placeNow) {
           const changed = await same();
           if (changed) return { ...changed, after: results.some(y => y.orderId && !y.read_back) };
@@ -954,7 +957,9 @@ async function restoreExitsOf(r) {
       }
       notes.push(...placedNotes);
     } catch (err) {
-      if (!(err instanceof AutoRefused) && !err.isAster && !(err instanceof relay.RelayRefused)) { // no answer: next pass, keeping what was placed
+      // No answer, or a read before a send that failed: next pass, keeping what was placed. Only an exit's own send refused
+      // is told to the user as not placed (#264 review 9).
+      if (err.beforeSend || (!(err instanceof AutoRefused) && !err.isAster && !(err instanceof relay.RelayRefused))) {
         await recordExits(r, results, placedNotes.length ? placedNotes.join(' ') : null, false);
         throw err;
       }

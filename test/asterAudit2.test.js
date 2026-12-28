@@ -981,3 +981,52 @@ test('#264 review 8: a resumed sweep whose 30 minutes run out while it reads sen
   assert.equal(r.exits_missing_since, null);
   assert.match(r.error, /couldn't be cancelled: cancel it on the Aster page/);
 });
+
+/* CodeRabbit's ninth review of #264. */
+
+test('#264 review 9: a read Aster refuses while missing exits are restored is tried again next pass, never taken for an exit refused', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  // The position read inside the hold, just before the first exit, is refused (a clock out of Aster's window).
+  let reads = 0;
+  s.onPositions = async () => (++reads === 2 ? { status: 400, data: { code: -1021, msg: 'Timestamp for this request is outside of the recvWindow.' } } : null);
+  await due(s, i.id);
+  await auto.restoreExits();
+  s.onPositions = null;
+  let r = await row(s, i.id);
+  assert.ok(r.exits_missing_since, 'still to be restored');
+  assert.equal(heldStops(s).length, 0, 'nothing placed this pass');
+  assert.doesNotMatch(r.error || '', /couldn't be placed/);
+  await due(s, i.id);
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.equal(heldStops(s).length, 1, 'placed on the next pass');
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 1);
+});
+
+test('#264 review 9: an exit Aster rate-limits as it\'s sent is tried again next pass, never taken for a refusal', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  s.limitExit = true;
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(s.limitExit, false, 'the stop-loss was sent and rate-limited');
+  let r = await row(s, i.id);
+  assert.ok(r.exits_missing_since, 'still to be restored');
+  assert.doesNotMatch(r.error || '', /couldn't be placed/);
+  // Once its attempt has had its time to settle (read back: not taken), it's sent again.
+  const real = Date.now; const later = real() + 3 * 60000;
+  Date.now = () => later; t.after(() => { Date.now = real; });
+  await due(s, i.id);
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.equal(heldStops(s).length, 1, 'placed on the next pass');
+});

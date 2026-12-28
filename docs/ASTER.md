@@ -286,7 +286,9 @@ orders for them, within the terms their wallet signed. The key is free.
   more just before each one is
   placed (those placed in that pass included), so one that filled more since (even during those reads, or as the one
   before it was placed) is subtracted, and none is placed once nothing of the copy is left (a fill in the moment after
-  that read is the one gap left). A cancel sent again is
+  that read is the one gap left). A read there that fails, even one Aster refuses, refused no exit: the pass is tried
+  again, and only an exit's own send that Aster or RektBull refuses is told to the user as not placed (#264 review 9).
+  A cancel sent again is
   held the same way. A copy's close also cancels a retry recorded under 2 minutes ago that Aster doesn't show yet (the
   signing service may still send it: within 15 seconds, never after `send_by`), and keeps cancelling it until then;
   after that, Aster's unknown-order answer, or the signing service's `no_order`, means it's gone. The signing service
