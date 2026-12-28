@@ -40,7 +40,16 @@ const why = (asked, liq, long) => past(asked, { liq, long })
 /** The note when no price the market allows lies strictly between the liquidation and the entry (#264 review). */
 const noRoom = (asked, liq, long) => `Its stop-loss couldn't be brought in: no price the market allows lies between the position's liquidation (at ${liq}) and the entry, so it was placed as asked, at ${asked}, ${past(asked, { liq, long }) ? 'where the liquidation comes first' : 'where it may not close the position before the liquidation does'}. Close the position or add margin on the venue's page to protect it.`;
 
+/** Whether a stop-loss of a long (or not) at `px` would trigger at once with the mark at `mark`: at or past it. */
+const firesAt = (px, mark, long) => (long ? Number(px) >= Number(mark) : Number(px) <= Number(mark));
+
+/**
+ * The note when the stop-loss brought in would trigger at once (the mark is already past it) though the one asked for
+ * wouldn't: it's placed as asked instead, so the position keeps a stop (#264 review 8).
+ */
+const markPast = (asked, brought, mark, liq, long) => `Its stop-loss couldn't be brought in: the price (${mark}) is already past where it would be brought to (${brought}), so it was placed as asked, at ${asked}, ${past(asked, { liq, long }) ? 'where the liquidation comes first' : 'where it may not close the position before the liquidation does'}. Close the position or add margin on the venue's page to protect it.`;
+
 /** The note for the user when a stop-loss was brought in (`asked` and `placed` as shown to them). */
 const broughtIn = (asked, placed, liq, long) => `Its stop-loss was placed at ${placed}, not ${asked}: ${why(asked, liq, long)}.`;
 
-module.exports = { LIQ_SHARE, stopInside, inside, past, broughtIn, noRoom };
+module.exports = { LIQ_SHARE, stopInside, inside, past, firesAt, broughtIn, noRoom, markPast };

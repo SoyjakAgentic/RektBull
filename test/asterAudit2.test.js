@@ -829,3 +829,80 @@ test('#264 review 7: a stop-loss brought in from the buffer before the liquidati
   hlAuto._exitOrders({ id: '00000000-0000-4000-8000-000000000001', side: 'long', stop_loss_pct: 6.5, take_profit_pct: null }, { asset: 1, sz_decimals: 2 }, 3000, '0.1', ['sl'], { liq: 2800, notes });
   assert.match(notes[0], /placed at 2820, not 2805: 2805 is within the last 10%/);
 });
+
+/* CodeRabbit's eighth review of #264 (6535269254). */
+
+test('#264 review 8: a stop-loss brought in past the mark is placed as asked where that still waits, and the user told', { skip }, () => {
+  // Aster: a long from 3000, liquidated at 2800; asked at 2805 (6.5%), brought in to 2820. With the mark at 2810, 2820
+  // would trigger at once (Aster refuses it), where 2805 still waits: placed as asked.
+  const intent = { side: 'long', stop_loss_pct: 6.5 };
+  const t = auto._exitTrigger(intent, 'STOP_MARKET', 3000, { tick: '0.1', mark: 2810 }, 2800);
+  assert.equal(t.stopPrice, '2805');
+  assert.match(t.note, /couldn't be brought in: the price \(2810\) is already past where it would be brought to \(2820\), so it was placed as asked, at 2805, where it may not close the position before the liquidation does/);
+  // The mark above both: brought in, as before. Below both: brought in too (neither waits; recovery says it passed).
+  assert.equal(auto._exitTrigger(intent, 'STOP_MARKET', 3000, { tick: '0.1', mark: 2990 }, 2800).stopPrice, '2820');
+  assert.equal(auto._exitTrigger(intent, 'STOP_MARKET', 3000, { tick: '0.1', mark: 2801 }, 2800).stopPrice, '2820');
+  // A short from 3000, liquidated at 3200: asked 3195, brought in to 3180, the mark at 3190.
+  const s = auto._exitTrigger({ side: 'short', stop_loss_pct: 6.5 }, 'STOP_MARKET', 3000, { tick: '0.1', mark: 3190 }, 3200);
+  assert.equal(s.stopPrice, '3195');
+  assert.match(s.note, /already past where it would be brought to \(3180\)/);
+  // Hyperliquid the same.
+  const hlAuto = require('../src/hyperliquid/auto');
+  const notes = [];
+  const [sl] = hlAuto._exitOrders({ id: '00000000-0000-4000-8000-000000000003', side: 'long', stop_loss_pct: 6.5, take_profit_pct: null }, { asset: 1, sz_decimals: 2, mark_px: 2810 }, 3000, '0.1', ['sl'], { liq: 2800, notes });
+  assert.equal(sl.t.trigger.triggerPx, '2805');
+  assert.match(notes[0], /already past where it would be brought to \(2820\), so it was placed as asked, at 2805/);
+});
+
+test('#264 review 8: a missing exit for what\'s left under Aster\'s lot size says so, never that it\'s still being placed', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  assert.match((await row(s, i.id)).error, /RektBull is placing it/);
+  s.positions.ETHUSDT.positionAmt = '0.0004'; // under the 0.001 lot size
+  await due(s, i.id);
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(heldStops(s).length, 0, 'nothing can be placed for it');
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /What's left of the copy \(0\.0004\) is less than Aster's smallest ETHUSDT order \(0\.001\), so its stop-loss couldn't be placed for it/);
+});
+
+test('#264 review 8: queued closes are sent before missing exits are restored (one account\'s recovery never holds up another\'s close)', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const b = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3 });
+  await auto.tick();
+  s.exitDown = true;
+  const e = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  await due(s, e.id);
+  await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'close' }, { closeOf: b.id });
+  const from = s.sent.length;
+  await auto.tick();
+  const sent = s.sent.slice(from);
+  const close = sent.findIndex(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.symbol === 'BTCUSDT');
+  const stop = sent.findIndex(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.type === 'STOP_MARKET');
+  assert.ok(close >= 0 && stop >= 0, 'both sent');
+  assert.ok(close < stop, 'the close first');
+});
+
+test('#264 review 8: a copy\'s close left unknown says its copy\'s stop-loss or take-profit may still rest', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  // Sent, then the service stopped before recording it.
+  await s.db.query(`UPDATE aster_auto_intents SET status = 'sending', created_at = now() - interval '11 minutes' WHERE id = $1`, [c.id]);
+  await auto.tick();
+  const r = await row(s, c.id);
+  assert.equal(r.status, 'unknown');
+  assert.match(r.error, /trade service stopped while sending this.*If it closed the copy, the copy's stop-loss or take-profit may still be resting on Aster: .*cancel it on the Aster page, or it could close part of your own ETHUSDT position\./);
+  // An open left unknown isn't told that.
+  const o = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3 });
+  await s.db.query(`UPDATE aster_auto_intents SET status = 'sending', created_at = now() - interval '11 minutes' WHERE id = $1`, [o.id]);
+  await auto.tick();
+  assert.doesNotMatch((await row(s, o.id)).error, /If it closed the copy/);
+});

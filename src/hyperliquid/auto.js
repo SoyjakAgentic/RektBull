@@ -821,7 +821,12 @@ function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent), { liq = nu
       // Towards the entry first; if that lands on it, the other way, if that's still inside the liquidation.
       const fits = px => liqStop.inside(px, { entry: avgPx, liq, long: isBuy });
       const brought = [H.formatPrice(inside, m.sz_decimals, isBuy ? 'up' : 'down'), H.formatPrice(inside, m.sz_decimals, isBuy ? 'down' : 'up')].find(fits);
-      if (brought) {
+      const mark = Number(m.mark_px);
+      if (brought && mark > 0 && liqStop.firesAt(brought, mark, isBuy) && !liqStop.firesAt(asked, mark, isBuy)) {
+        // Brought in past the mark it would trigger at once, where the one asked for still waits: placed as asked, so
+        // the position keeps a stop, and the user told (#264 review 8).
+        notes.push(liqStop.markPast(asked, brought, mark, liq, isBuy));
+      } else if (brought) {
         t = brought;
         notes.push(liqStop.broughtIn(asked, t, liq, isBuy));
       } else notes.push(liqStop.noRoom(asked, liq, isBuy));

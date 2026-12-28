@@ -193,7 +193,8 @@ orders for them, within the terms their wallet signed. The key is free.
   (on isolated margin it's liquidated before its loss reaches the whole margin, so a stop near 100 / leverage percent
   may never fire, and one in the last tenth before the liquidation, triggered on the mark and closing at the market, may
   not close it first: a buffer) is brought in to that 90% point (`src/lib/liqStop.js`), the user told which of the two
-  it was, rounded to the market's
+  it was (unless the mark is already past that point while the stop asked for still waits: then it's placed as asked,
+  so the position keeps a stop, and the user is told so: #264 review 8), rounded to the market's
   tick towards the entry (the other way if that lands on the entry) and only strictly between the liquidation and the
   entry, and the user is told (once that stop-loss is placed, kept though a take-profit after it fails, and recorded on
   it so the message when the take-profit is placed later keeps it); with no
@@ -255,6 +256,12 @@ orders for them, within the terms their wallet signed. The key is free.
   (`exits_missing_since`): each pass from a minute later sends the cancel again (one already gone is harmless), waiting
   while RektBull has paused automatic trading, for up to 30 minutes, and tells the user once it's done. Once the user
   has stopped automatic trading it isn't sent again.
+- **Queued closes come first in each pass**: a trade-service pass sends the queued closes (a copy's, or one asked for
+  directly) before it places or cancels any account's missing exits, so that recovery never holds a close up past its
+  two minutes (#264 review 8). A copy's close whose outcome isn't known (its answer lost, or the service stopped while
+  sending it) tells the user that the copy's stop-loss or take-profit may still rest: it's cancelled once the close is
+  read back, which needs a key of that Aster account, and if automatic trading has ended there, the user cancels it on
+  the Aster page.
 - **An open's stop-loss and take-profit are placed even when they weren't at first.** When an open fills but one of
   them isn't placed (Aster or the signing service didn't answer or refused, or the open's own answer was lost and read
   back later), the open is marked (`exits_missing_since`) and the user is told RektBull is placing it. From a minute
@@ -267,7 +274,8 @@ orders for them, within the terms their wallet signed. The key is free.
   open before it's sent, so if the service stops first the next pass reads it back and a copy's close cancels it), at
   what the open filled less what a copy's closes and its own exits already took (each exit counted once, though it may
   be recorded under its client and Aster's order ids; never more than the position now, and nothing once they used it
-  up, so a new exit never reduces the user's own position), from its fill price, with the stop-loss checked against
+  up, so a new exit never reduces the user's own position; what's left under Aster's lot size can't be protected, and
+  the user is told so, #264 review 8), from its fill price, with the stop-loss checked against
   the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
   until it's placed, so a revoke meanwhile waits for it, and the hold is checked again just before each request (lost,
   nothing more is sent: the next pass goes on); the position and the market's trades are read again inside that hold,

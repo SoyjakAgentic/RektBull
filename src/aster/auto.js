@@ -511,9 +511,13 @@ const openQty = (size, px, buy, step) => A.toStep(Number(size) / (buy ? Number(p
 const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 
 /** The order was sent, but what it did isn't known: it counts at its full amount until reconcile() reads it from Aster. */
+// A copy's close whose outcome isn't known: if it closed the copy, the copy's exits may still rest, and they're cancelled
+// only once the close is read back, which needs a key of that Aster account; the user is told which orders to look for
+// (#264 review 8).
+const closeExitsNote = symbol => ` If it closed the copy, the copy's stop-loss or take-profit may still be resting on Aster: RektBull cancels it once it can read the close back, but if automatic trading has ended for this account, cancel it on the Aster page, or it could close part of your own ${symbol} position.`;
 async function unknown(intent, message, results = []) {
   await db.query(`UPDATE aster_auto_intents SET status = 'unknown', result = $3, error = $2, finished_at = now() WHERE id = $1`,
-    [intent.id, `${message} It may have filled: RektBull is checking with Aster, and counts it at its full amount until then. Check your positions on the Aster page.`, JSON.stringify(results)]);
+    [intent.id, `${message} It may have filled: RektBull is checking with Aster, and counts it at its full amount until then. Check your positions on the Aster page.${intent.close_of ? closeExitsNote(intent.symbol) : ''}`, JSON.stringify(results)]);
   logger.warn('automatic Aster order outcome unknown', { intent: intent.id, reason: message });
 }
 
@@ -682,6 +686,11 @@ function exitTrigger(intent, type, avg, m, liq) {
   const upTick = Number(down) < inside ? A.toStep(Number(down) + Number(m.tick) * 1.5, m.tick) : down;
   const stopPrice = (buy ? [upTick, down] : [down, upTick]).find(px => liqStop.inside(px, { entry: avg, liq, long: buy }));
   if (!stopPrice) return { stopPrice: asked, up, note: liqStop.noRoom(asked, liq, buy) };
+  // Brought in past the mark it would trigger at once (Aster refuses it), where the one asked for still waits: placed as
+  // asked, so the position keeps a stop, and the user told (#264 review 8).
+  if (m.mark > 0 && liqStop.firesAt(stopPrice, m.mark, buy) && !liqStop.firesAt(asked, m.mark, buy)) {
+    return { stopPrice: asked, up, note: liqStop.markPast(asked, stopPrice, m.mark, liq, buy) };
+  }
   return { stopPrice, up, note: liqStop.broughtIn(asked, stopPrice, liq, buy) };
 }
 
@@ -878,6 +887,10 @@ async function restoreExitsOf(r) {
   const placeNow = missing.filter(type => !passed.includes(type));
   const notes = [];
   const placedNotes = []; // a stop-loss's note, kept though a take-profit after it fails (#264 review)
+  // What's left of the copy, though some, is under Aster's lot size: nothing can be placed for it, and the user is told,
+  // never left with the note that it's being placed (#264 review 8).
+  const dust = (x, how = '') => (x.length ? `What's left of the copy${how} is less than Aster's smallest ${r.symbol} order (${m.step}), so its ${exitNames(x)} couldn't be placed for it: close it on the Aster page if you don't want it held.` : null);
+  if (placeNow.length && !(Number(qty) > 0)) notes.push(dust(placeNow, ` (${Math.min(opened - closed - byExits, Math.abs(amt))})`));
   if (placeNow.length && Number(qty) > 0) {
     // Each new client order id is recorded before it's sent, so if the service stops before the answer is recorded, the
     // next pass reads it back (and a copy's close cancels it) rather than taking it for one never sent (#264 review).
@@ -901,12 +914,15 @@ async function restoreExitsOf(r) {
         const sized = async () => {
           const now = await readExits(g, r.symbol, [...past, ...results], purpose);
           const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
-          const q = A.toStep(Math.min(opened - closed - took, Math.abs(held)), m.step);
-          return now.some(({ st }) => st?.status === 'FILLED') || !(Number(q) > 0) ? null : q;
+          const raw = Math.min(opened - closed - took, Math.abs(held));
+          const q = A.toStep(raw, m.step);
+          if (now.some(({ st }) => st?.status === 'FILLED') || !(raw > opened * 1e-9)) return null;
+          return Number(q) > 0 ? q : { dust: true }; // some left, under the lot size (#264 review 8)
         };
         for (const type of placeNow) {
           const q = await sized();
           if (!q) return { spent: true };
+          if (q.dust) return { dust: placeNow.filter(t => !results.some(y => y.exit === t && y.orderId && !y.read_back)) };
           await placeExits(g, r, m, { types: [type], qty: q, avg, liq, results, purpose, triggers, cids, before: alive, notes: placedNotes });
         }
         return {};
@@ -914,6 +930,7 @@ async function restoreExitsOf(r) {
       if (h.ended) return handBack(x => left(x, 'automatic trading ended for this account first'));
       if (h.out.gone) return handBack(x => `The position was closed before its ${exitNames(x)} was placed: none is needed now.`);
       if (h.out.reduced) return handBack(reducedNote);
+      if (h.out.dust) return handBack(x => dust(x.filter(t => h.out.dust.includes(t))), placedNotes);
       if (h.out.spent) {
         // One placed this pass (and its note, a stop-loss brought inside the liquidation) may be what closed it.
         const unplaced = x => x.filter(t => !results.some(y => y.exit === t && y.orderId && !y.read_back));
@@ -1365,20 +1382,30 @@ async function tick() {
     try {
       await db.query(`UPDATE aster_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
       // Sent when a service stopped: unknown, never sent again, and counted at its full amount until Aster says.
-      await db.query(`UPDATE aster_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Aster. Check your positions on the Aster page.', finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`);
+      // A copy's close told, in the same write, which of its orders may still rest (#264 review 8).
+      const [pre, post] = closeExitsNote('\u0000').split('\u0000');
+      await db.query(`UPDATE aster_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Aster. Check your positions on the Aster page.'
+         || CASE WHEN close_of IS NULL THEN '' ELSE $1 || symbol || $2 END, finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`, [pre, post]);
       await reconcile();
+      const stopped = await stops.isStopped('auto_trading');
+      const sendQueued = async which => {
+        // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
+        const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' ${fixed(which, ["AND side = 'close'", "AND side <> 'close'"])} ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
+        for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+      };
+      // Queued closes before the recovery below, which can take a while: a direct close or a copy's is never held up
+      // past its time by other accounts' exits being placed or cancelled (#264 review 8).
+      if (!stopped) await sendQueued("AND side = 'close'");
       await restoreExits(); // an open's missing exits placed, a close's leftover ones cancelled (AS2-1, AS2-2)
       // Then the keys of grants that ended, and of keys left unapproved, are shredded (after the read-backs above, which
       // an ended grant's key may still make until now), alongside the work below: awaited before the pass ends, and one
       // that fails is tried next pass.
       retiring = keys.retire().catch(err => logger.error('aster agent keys not retired yet', { error: err.message }));
-      if (await stops.isStopped('auto_trading')) {
+      if (stopped || await stops.isStopped('auto_trading')) {
         await db.query(`UPDATE aster_auto_intents SET status = 'cancelled', error = 'Cancelled: automatic trading was paused by RektBull. Nothing was sent.', finished_at = now() WHERE status = 'queued'`);
         return;
       }
-      // Orders never tried first: a copy's close waiting to be sized (tried_at) never holds up the rest.
-      const { rows } = await db.query(`SELECT * FROM aster_auto_intents WHERE status = 'queued' ORDER BY tried_at NULLS FIRST, created_at LIMIT 10`);
-      for (const i of rows) await (i.side === 'close' ? usage.protective(() => execute(i)) : execute(i)).catch(err => logger.error('automatic Aster order failed', { intent: i.id, error: err.message }));
+      await sendQueued("AND side <> 'close'"); // closes queued since: the next pass, or sendNow
     } finally {
       await retiring;
       // Keys accounts asked for are made after the queued orders, so a slow make never holds those up.

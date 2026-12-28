@@ -261,7 +261,10 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   percent may never fire, and one in the last tenth before the liquidation,
   triggered on the mark and closing at the market, may not close it first: a
   buffer) is brought in to that 90% point (`src/lib/liqStop.js`), the user told
-  which of the two it was, here and when an open's exits are first placed,
+  which of the two it was, here and when an open's exits are first placed
+  (unless the mark is already past that point while the stop asked for still
+  waits: then it's placed as asked, so the position keeps a stop, and the user
+  is told so: #264 review 8),
   rounded towards the entry (the other way if that lands on the entry), and
   only strictly between the liquidation and the entry, and the user is told (only once Hyperliquid confirms that
   stop-loss, kept though a take-profit after it fails, and kept when only the take-profit is placed later); with no price tick between them, or that price
