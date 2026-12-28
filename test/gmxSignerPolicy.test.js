@@ -37,6 +37,7 @@ const PX = 1500n * 10n ** 12n; // $1,500 for an 18-decimal token, in GMX's 30-de
 const USD = n => BigInt(Math.round(n * 1e6)) * 10n ** 24n;
 const USDC = n => BigInt(Math.round(n * 1e6));
 const FEE = 300000000000000n;
+const AT = 1764000000; // the position's last increase (GMX's increasedAtTime) a close or stop-loss is sized against
 const GAS = { nonce: 0, max_fee_per_gas: '100000000', max_priority_fee_per_gas: '0', gas_limit: 4000000 };
 
 const real = { status: S.status, market: markets.market, settings: chain.settings, positions: chain.positions, orders: chain.orders, evmRpc: rpc.evmRpc };
@@ -96,7 +97,7 @@ async function sendTerms(s, o) {
 }
 
 let intents = 0;
-const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, [kind]: body });
+const base = (s, kind, body, o = {}) => ({ kind, account: s.account, subaccount: s.sub, key_id: s.keyId, terms_issued_at: s.termsAt, gas: { ...GAS, ...o.gas }, purpose: 'test', intent: o.intent || `test:${++intents}`, requested_at: o.requested_at || new Date().toISOString(), [kind]: body });
 const openReq = (s, o = {}) => base(s, 'open', {
   market: o.market || ETH, is_long: o.is_long ?? true, size_usd: String(o.size ?? 400), collateral_usdc: String(USDC(o.collateral ?? 100)),
   acceptable_price: String(o.acceptable ?? (PX * 10030n) / 10000n), execution_fee: String(o.fee ?? FEE),
@@ -195,6 +196,9 @@ test('an open: built here, to the SubaccountRouter, paying only the account, und
   await assert.rejects(gmx.sign(openReq(s, { size: 100 })), refused('needs_opt_in'), 'a thin market without the opt-in');
   await sendTerms(s, { markets: [ETH], thinMarkets: true, issuedAt: Date.now() + 1 });
   assert.ok((await gmx.sign(openReq(s, { size: 100 }))).tx_hash, 'with the opt-in');
+  // The very same open asked for again under another intent, at the same nonce (the node didn't take the first): a
+  // refusal, never a crash on the record of signed opens (CI's property test, seed 491607702).
+  await assert.rejects(gmx.sign(openReq(s, { size: 100 })), refused('already_signed'), 'the same open isn\'t signed twice');
   s.nonce = 1;
   await assert.rejects(gmx.sign(openReq(s, { size: 10, collateral: 10 })), refused('wrong_nonce'), 'only at the key\'s next nonce');
   assert.ok((await gmx.sign(openReq(s, { size: 10, collateral: 10, gas: { nonce: 1 } }))).tx_hash);
@@ -206,10 +210,10 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   const s = await setup(t);
   await sendTerms(s, { validUntil: Date.now() + 60 * 1000 });
   const later = Date.now() + 5 * 60 * 1000; // the terms have ended
-  const closeReq = size => base(s, 'close', { market: ETH, is_long: true, size_usd: String(size), acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE) });
+  const closeReq = size => base(s, 'close', { market: ETH, is_long: true, size_usd: String(size), acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE), position_increased_at: AT });
   await assert.rejects(gmx.sign(openReq(s), { now: later }), refused('terms_ended'));
   await assert.rejects(gmx.sign(closeReq(100), { now: later }), refused('no_position'));
-  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }];
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
   await assert.rejects(gmx.sign(closeReq(300), { now: later }), refused('over_position'));
   const d = decode(rawOf(s, await gmx.sign(closeReq(250), { now: later })));
   const p = d.calls[1].args[1];
@@ -218,7 +222,7 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   assert.equal(p.numbers.initialCollateralDeltaAmount, 0n);
 
   // A stop-loss: on the losing side only, at most 3% past its trigger, never over the position; ended terms don't stop it.
-  const stopReq = (o = {}) => base(s, 'stop', { market: ETH, is_long: true, size_usd: String(o.size ?? 250), trigger_price: String(o.trigger ?? (PX * 95n) / 100n), acceptable_price: String(o.acceptable ?? (PX * 95n * 99n) / 10000n), execution_fee: String(FEE) });
+  const stopReq = (o = {}) => base(s, 'stop', { market: ETH, is_long: true, size_usd: String(o.size ?? 250), trigger_price: String(o.trigger ?? (PX * 95n) / 100n), acceptable_price: String(o.acceptable ?? (PX * 95n * 99n) / 10000n), execution_fee: String(FEE), position_increased_at: AT });
   const st = decode(rawOf(s, await gmx.sign(stopReq(), { now: later }))).calls[1].args[1];
   assert.equal(Number(st.orderType), C.ORDER_TYPE.StopLossDecrease);
   assert.equal(st.numbers.triggerPrice, (PX * 95n) / 100n);
@@ -228,6 +232,15 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   await assert.rejects(gmx.sign(stopReq({ acceptable: (PX * 95n * 96n) / 10000n }), { now: later }), refused('outside_band'), '4% past the trigger');
   await assert.rejects(gmx.sign(stopReq({ size: 300 }), { now: later }), refused('over_position'));
   await assert.rejects(gmx.sign(stopReq({ trigger: 0, acceptable: 0 }), { now: later }), refused('bad_trigger'), 'a trigger of zero is no stop-loss (#219 review)');
+  // Only on the position it was sized against (the #260 review): the user closed it and opened the same position again
+  // (a later increase) before the stop-loss or close was signed, so neither lands on the new one; one sent without the
+  // position's last increase is refused too.
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT + 60 }];
+  await assert.rejects(gmx.sign(stopReq(), { now: later }), refused('position_changed'), 'a stop-loss on a position opened again since');
+  await assert.rejects(gmx.sign(closeReq(250), { now: later }), refused('position_changed'), 'a close of a position opened again since');
+  const { position_increased_at: _, ...unsized } = stopReq().stop;
+  await assert.rejects(gmx.sign({ ...stopReq(), stop: unsized }, { now: later }), refused('bad_request'), 'a stop-loss without the position it was sized on');
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
 
   const key = '0x' + 'ab'.repeat(32);
   const cancel = base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } });
@@ -274,9 +287,9 @@ test('a sweep goes only to the account, only what the key holds less its gas; a 
 test('it sends what it signs itself; sent again only as signed, and an open only for minutes, under its own terms', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
   const s = await setup(t);
   await sendTerms(s);
-  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250) }];
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
   const open = await gmx.sign(openReq(s));
-  const close = await gmx.sign(base(s, 'close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE) }));
+  const close = await gmx.sign(base(s, 'close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }));
   assert.equal(s.sent.length, 2, 'each sent once, by the signing service');
   // Sent again on the trade service's asking: exactly as signed.
   for (const r of [open, close]) {
@@ -304,6 +317,43 @@ test('it sends what it signs itself; sent again only as signed, and an open only
   // Each replacement is a signature like any other: logged first (the daily KMS check counts it).
   const { rows } = await s.ledger.query(`SELECT kind FROM signer.gmx_signatures WHERE kind = 'replace'`);
   assert.equal(rows.length, 1);
+});
+
+test('#260 review: a request is signed only within a minute of its claim; later, nothing is kept or sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
+  const closeReq = (o = {}) => base(s, 'close', { market: ETH, is_long: true, size_usd: '250', acceptable_price: String((PX * 9970n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }, o);
+  const { requested_at: _, ...unclaimed } = closeReq();
+  await assert.rejects(gmx.sign(unclaimed), refused('bad_request'), 'a close names when it was claimed');
+  await assert.rejects(gmx.sign({ ...closeReq(), requested_at: 'soon' }), refused('bad_request'));
+  // Claimed over a minute ago (the trade service's answer may have timed out, and its claim be given back since).
+  const late = closeReq({ intent: 'gmx:late-1', requested_at: new Date(Date.now() - gmx.SIGN_WITHIN_MS - 5000).toISOString() });
+  const before = s.sent.length;
+  await assert.rejects(gmx.sign(late), refused('request_expired'));
+  assert.equal(s.sent.length, before, 'nothing sent');
+  await assert.rejects(gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:late-1' }), refused('unknown_intent'), 'nothing kept for it');
+  // The same intent claimed afresh signs, at the same nonce.
+  const fresh = await gmx.sign(closeReq({ intent: 'gmx:late-1' }));
+  assert.equal(ethers.Transaction.from(rawOf(s, fresh)).nonce, GAS.nonce, 'at the nonce the late request would have used');
+  // One signed in time whose commit was held up past sendWithinMs (the trade service's lookup may have found nothing
+  // meanwhile): kept, but not sent by that request (#260 review). sendWithinMs is set to nothing here to stand for it.
+  const was = gmx.LIMITS.sendWithinMs;
+  gmx.LIMITS.sendWithinMs = 0;
+  s.nonce = GAS.nonce + 1; // the fresh close took the key's nonce
+  try {
+    const sentBefore = s.sent.length;
+    const r = await gmx.sign(closeReq({ intent: 'gmx:held-1', requested_at: new Date(Date.now() - 1000).toISOString(), gas: { nonce: GAS.nonce + 1 } }));
+    assert.equal(r.sent, false, 'not sent');
+    assert.equal(s.sent.length, sentBefore, 'nothing broadcast');
+    assert.deepEqual(await gmx.signedIntent({ subaccount: s.sub, intent: 'gmx:held-1' }), { tx_hash: r.tx_hash, kind: 'close' }, 'kept: asked again for this intent, it\'s this one');
+    // A request for that intent, itself held up past sendWithinMs (as one waiting on the account's lock while the
+    // first one's commit stalled), gets that transaction but doesn't send it either (#260 review).
+    const again = await gmx.sign(closeReq({ intent: 'gmx:held-1', requested_at: new Date(Date.now() - 1000).toISOString(), gas: { nonce: GAS.nonce + 1 } }));
+    assert.equal(again.tx_hash, r.tx_hash, 'the same transaction');
+    assert.equal(again.sent, false, 'not sent by a late request');
+    assert.equal(s.sent.length, sentBefore, 'still nothing broadcast');
+  } finally { gmx.LIMITS.sendWithinMs = was; }
 });
 
 test('#255 review: one transaction per intent: asked again (its answer lost), the same one, never a second at the next nonce', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
@@ -380,7 +430,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
   const keyId2 = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
   const s2 = { ...s, user: user2, account: user2.address.toLowerCase(), keyId: keyId2, sub: (await keystore.make({ venue: 'gmx', key_id: keyId2, account_id: '42' })).address };
   await sendTerms(s2, { maxTradeUsd: 500, maxDayUsd: 900, maxLeverage: 5 });
-  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(300) }];
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(300), increased_at: AT }];
   s.orders = [{ key: '0x' + 'ab'.repeat(32), ui_fee_receiver: AUTO_FEE }, { key: '0x' + 'cd'.repeat(32), ui_fee_receiver: '0x' + '11'.repeat(20) }];
   const { seed, runs, g } = gen();
   const opened = {};
@@ -394,12 +444,12 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
     const body = {
       open: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool()), size_usd: g.odd(() => String(g.pick([50, 200, 400, 499, 520, 900, 5000]))),
         collateral_usdc: g.odd(() => String(USDC(g.pick([5, 50, 100, 200])))), acceptable_price: g.odd(() => px(g.pick([1, 1.002, 0.998, 1.004, 1.02, 0.98, 1.5]))), execution_fee: g.odd(() => String(g.pick([FEE, FEE * 10n, FEE * 1000n]))) }),
-      close: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 301, 1000]))), acceptable_price: g.odd(() => px(g.pick([0.997, 1.003, 0.9, 1.1]))), execution_fee: String(FEE) }),
+      close: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 301, 1000]))), acceptable_price: g.odd(() => px(g.pick([0.997, 1.003, 0.9, 1.1]))), execution_fee: String(FEE), position_increased_at: g.odd(() => AT, [AT + 1, 0, 'x']) }),
       // The acceptable price is picked from the trigger (1-2% past it on a long's losing side, or wrong: above it, or
       // over 3% past it), so a valid stop comes up often enough that every seed signs one.
       stop: () => {
         const at = g.pick([0.95, 0.98, 1.05, 0.5, 0]);
-        return { market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(at)), acceptable_price: g.odd(() => px(at * g.pick([0.99, 0.98, 1.01, 0.96]))), execution_fee: String(FEE) };
+        return { market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(at)), acceptable_price: g.odd(() => px(at * g.pick([0.99, 0.98, 1.01, 0.96]))), execution_fee: String(FEE), position_increased_at: g.odd(() => AT, [AT + 1, 0, 'x']) };
       },
       cancel: () => ({ order_key: g.odd(() => g.pick(['0x' + 'ab'.repeat(32), '0x' + 'cd'.repeat(32), '0x' + 'ef'.repeat(32)])) }),
       sweep: () => ({ value: g.odd(() => String(g.pick([1000n, s.balance / 2n, s.balance, s.balance * 2n]))), to: g.bool(0.2) ? ethers.Wallet.createRandom().address : undefined }),
@@ -407,7 +457,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
     const mix = g.bool(0.15);
     const req = {
       kind, account: mix && g.bool() ? other.account : own.account, subaccount: mix && g.bool() ? other.sub : own.sub, key_id: mix && g.bool() ? other.keyId : own.keyId,
-      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), [kind]: body,
+      terms_issued_at: g.odd(() => own.termsAt, [own.termsAt - 1, 0]), purpose: 'fuzz', intent: g.odd(() => `fuzz:${seed}:${i}`, ['', 'not an intent!', undefined]), requested_at: new Date().toISOString(), [kind]: body,
       gas: { ...GAS, nonce: g.odd(() => 0, [1, 5, -1]), gas_limit: kind === 'sweep' ? 21000 : g.odd(() => GAS.gas_limit, [50_000_000]), max_fee_per_gas: g.odd(() => GAS.max_fee_per_gas, ['1000000000000']) },
     };
     const where = `seed ${seed}, case ${i}: ${JSON.stringify(req).slice(0, 300)}`;

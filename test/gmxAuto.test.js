@@ -31,10 +31,14 @@ const leaderHolds = () => [C.ADDRESSES.weth, C.ADDRESSES.usdc].map(t => position
 chainState.accounts[L] = leaderHolds();
 
 /* Arbitrum's transaction methods, on top of the helper's reads: what's sent, its receipts and GMX's order events. */
-const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, callTags: [] };
+const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, callTags: [], pool: new Set(), nonceOf: new Map() };
+// As a real node's: the pending count goes past what's in its pool (each transaction it took, by nonce), on from the
+// last mined; a transaction it didn't take isn't counted (GX2-2).
+const pendingNonce = () => { let n = node.nonce; while (node.pool.has(n)) n += 1; return n; };
+
 const reads = rpc.evmRpc;
 rpc.evmRpc = async (chain, method, params) => {
-  if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'latest' && node.minedNonce !== undefined ? node.minedNonce : node.nonce);
+  if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'latest' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
   if (method === 'eth_estimateGas') { if (node.estimateFails) throw new Error(node.estimateFails); return ethers.toQuantity(node.estimate); }
   if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
   if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
@@ -69,6 +73,7 @@ signerClient.gmxSign = async req => {
   signer.kept.set(ethers.keccak256(raw), raw);
   if (req.intent) signer.intents.set(req.intent, ethers.keccak256(raw));
   node.sent.push(raw);
+  node.pool.add(req.gas?.nonce); node.nonceOf.set(ethers.keccak256(raw), req.gas?.nonce);
   // Signed and sent, but its answer lost on the way back.
   if (signer.loseAnswer > 0) { signer.loseAnswer -= 1; throw new Error('the signing service didn\'t answer: socket hang up'); }
   return { tx_hash: ethers.keccak256(raw), sent: true };
@@ -81,7 +86,7 @@ signerClient.gmxIntent = async ({ subaccount, intent }) => {
 signerClient.gmxRebroadcast = async ({ subaccount, tx_hash: hash }) => {
   assert.equal(subaccount, SUB);
   signer.rebroadcasts.push(hash);
-  if (signer.kept.has(hash)) node.sent.push(signer.kept.get(hash));
+  if (signer.kept.has(hash)) { node.sent.push(signer.kept.get(hash)); node.pool.add(node.nonceOf.get(hash)); }
   return { sent: signer.kept.has(hash) };
 };
 signerClient.gmxShredKey = async body => { signer.shredded.push(body); return { ok: true }; };
@@ -127,15 +132,8 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   const prep = await auto.prepare(acct, { max_trade_usd: 2000, max_day_usd: 5000, max_leverage: 5, days: 7, max_orders: 100, float_eth: 0.003, top_up_eth: 0.0005 });
   assert.equal(prep.grant.status, 'pending');
   assert.equal(prep.grant.subaccount, SUB);
-  const calls = S.ROUTER.decodeFunctionData('multicall', prep.approval.data)[0].map(d => S.ROUTER.parseTransaction({ data: d }));
-  assert.deepEqual(calls.map(c => c.name), ['sendNativeToken', 'addSubaccount', 'setSubaccountExpiresAt', 'setMaxAllowedSubaccountActionCount', 'setSubaccountAutoTopUpAmount']);
-  assert.ok(calls.every(c => c.args[0].toLowerCase() === SUB), 'every call names the key, nothing else');
-  assert.equal(prep.approval.to.toLowerCase(), S.SUBACCOUNT_ROUTER);
-  assert.equal(prep.approval.value, ethers.parseEther('0.003').toString(), 'the float, sent to the key in the same transaction');
-  assert.equal(calls[0].args[1], ethers.parseEther('0.003'));
-  assert.equal(Number(calls[2].args[2]) * 1000, prep.terms.validUntil - (prep.terms.validUntil % 1000), 'GMX\'s expiry is the terms\' end');
-  assert.equal(calls[3].args[2], 100n);
-  assert.equal(calls[4].args[1], ethers.parseEther('0.0005'));
+  // No approval until the terms are signed: it sends the key ETH only they let the signing service send back (GX2-8).
+  assert.equal(prep.approval, undefined, 'no approval before the terms are signed');
   assert.equal(prep.terms.subaccount.toLowerCase(), SUB);
   await refused(auto.prepare({ ...acct, wallet: null }, {}), 'no_wallet');
   await refused(auto.prepare(acct, { max_trade_usd: 2000, max_day_usd: 5000, max_leverage: 99 }), 'bad_request');
@@ -145,7 +143,16 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   const other = ethers.Wallet.createRandom();
   await refused(auto.signTerms(acct, { grant_id: prep.grant.id, issued_at: td.message.issuedAt, signature: await other.signTypedData(td.domain, td.types, td.message) }), 'wrong_signer');
   await refused(auto.activate(acct, { grant_id: prep.grant.id }), 'no_terms');
-  await auto.signTerms(acct, { grant_id: prep.grant.id, issued_at: td.message.issuedAt, signature: await user.signTypedData(td.domain, td.types, td.message) });
+  const signedTerms = await auto.signTerms(acct, { grant_id: prep.grant.id, issued_at: td.message.issuedAt, signature: await user.signTypedData(td.domain, td.types, td.message) });
+  const calls = S.ROUTER.decodeFunctionData('multicall', signedTerms.approval.data)[0].map(d => S.ROUTER.parseTransaction({ data: d }));
+  assert.deepEqual(calls.map(c => c.name), ['sendNativeToken', 'addSubaccount', 'setSubaccountExpiresAt', 'setMaxAllowedSubaccountActionCount', 'setSubaccountAutoTopUpAmount']);
+  assert.ok(calls.every(c => c.args[0].toLowerCase() === SUB), 'every call names the key, nothing else');
+  assert.equal(signedTerms.approval.to.toLowerCase(), S.SUBACCOUNT_ROUTER);
+  assert.equal(signedTerms.approval.value, ethers.parseEther('0.003').toString(), 'the float, sent to the key in the same transaction');
+  assert.equal(calls[0].args[1], ethers.parseEther('0.003'));
+  assert.equal(Number(calls[2].args[2]) * 1000, prep.terms.validUntil - (prep.terms.validUntil % 1000), 'GMX\'s expiry is the terms\' end');
+  assert.equal(calls[3].args[2], 100n);
+  assert.equal(calls[4].args[1], ethers.parseEther('0.0005'));
   assert.equal(signer.terms.length, 1);
   assert.equal(signer.terms[0].terms.account.toLowerCase(), U);
 
@@ -228,7 +235,10 @@ test('automatic GMX trading: the grant, copies sent and read back, stop-losses, 
   // The user has since closed $200 of that position by hand (GMX's indexer), and holds $800 in all.
   chainState.positions = [position({ sizeUsd: 800n * e30 })];
   squid.changes = [{ id: 'own', sizeDeltaUsd: (200n * e30).toString(), block: Number(copied.exec_block) + 1 }];
-  squid.height = node.head - 100; // behind the chain: a close is never sized on old data
+  // Behind the chain, since before the copy executed, by more than the chain's own logs are read for alone
+  // (LOGS_ONLY_BLOCKS): a close is never sized on old data.
+  squid.height = node.head - 100;
+  node.head += 20000;
   out = await auto.tick();
   assert.match(out.find(o => o.id === closes[0].id).error, /indexer hasn't caught up/);
   squid.height = node.head;
@@ -766,8 +776,9 @@ test('#255 review: a signature whose answer was lost is read back, never signed 
   assert.equal(g.shredded_at, null, 'the key, and the user\'s ETH on it, kept');
   assert.equal(signer.shredded.length, shred0);
   assert.equal(signer.signed.filter(x => x.kind === 'sweep').length, sweeps0, 'no sweep it can\'t pay for');
-  // Once what was stuck lands, the sweep needs only today's fee: swept.
+  // Once what was stuck lands (all the key's transactions mined), the sweep needs only today's fee: swept.
   node.minedNonce = undefined;
+  node.nonce = pendingNonce();
   await auto.tick();
   assert.equal(signer.signed.filter(x => x.kind === 'sweep').length, sweeps0 + 1, 'swept once nothing is stuck');
 });
