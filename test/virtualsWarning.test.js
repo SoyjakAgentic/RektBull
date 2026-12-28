@@ -374,7 +374,12 @@ test('a coin known by its own code: AgentToken\'s controls, whoever made it', as
   const plain = async () => { throw node(); };
   assert.equal(await virtuals.isAgentToken(plain, '0x' + 'a2'.repeat(20)), false, 'a call the coin refuses: not an AgentToken');
   const fallback = async () => { throw Object.assign(new Error('could not decode result data'), { code: 'BAD_DATA' }); };
-  assert.equal(await virtuals.isAgentToken(fallback, '0x' + 'a3'.repeat(20)), false, 'an answer that isn\'t one: not an AgentToken');
+  // A node answers "0x" for an address with no code: then the code is read. None there: a no.
+  assert.equal(await virtuals.isAgentToken(fallback, '0x' + 'a3'.repeat(20), async () => '0x'), false, 'no contract at the address: not an AgentToken');
+  // Code that gave an answer that doesn't decode: a failed read, not a no, and not kept.
+  const ODD = '0x' + 'a8'.repeat(20);
+  await assert.rejects(virtuals.isAgentToken(fallback, ODD, async () => '0x6080'), /doesn't decode/);
+  assert.equal(await virtuals.isAgentToken(agent, ODD), true, 'read again, not kept as "no"');
   const partly = async (chain, to, iface, fn) => { if (fn === 'blacklists') throw node(); return fn.startsWith('project') ? 100n : false; };
   assert.equal(await virtuals.isAgentToken(partly, '0x' + 'a4'.repeat(20)), false, 'all three, or not one');
   const COIN5 = '0x' + 'a5'.repeat(20);

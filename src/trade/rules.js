@@ -199,6 +199,7 @@ const acknowledgedIn = checks => [...new Set((checks || []).flatMap(c => c.ackno
 
 async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, timer = untimed }) {
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
+  chainName = String(chainName || '').toLowerCase(); // "Base" and "base" alike: the chain gates below compare names
   const chain = tradeChain(chainName);
   if (!['buy', 'sell'].includes(side)) throw new TradeBlocked('side must be "buy" or "sell".');
   if (!/^0x[0-9a-fA-F]{40}$/.test(String(token || ''))) throw new TradeBlocked('token must be a contract address.');

@@ -29,8 +29,11 @@ const WETH = '0x4200000000000000000000000000000000000006';
 const LOCKER = '0x' + '1c'.repeat(20);
 
 test('the token page', async t => {
-  const saved = { market: dexscreener.market, gp: tokenSignals.goplusReport, id: launchpads.identify, phish: goplus.phishingSite, mc: mc.multicall, get: axios.get, retry: gt.RETRY_MS };
+  const vcontrols = require('../src/trade/virtualsControls');
+  const saved = { market: dexscreener.market, gp: tokenSignals.goplusReport, id: launchpads.identify, phish: goplus.phishingSite, mc: mc.multicall, get: axios.get, retry: gt.RETRY_MS, agent: vcontrols.isAgentToken };
+  vcontrols.isAgentToken = async () => false; // the coin's own code: not an AgentToken (no node in this test)
   t.after(() => {
+    vcontrols.isAgentToken = saved.agent;
     dexscreener.market = saved.market; tokenSignals.goplusReport = saved.gp; launchpads.identify = saved.id;
     goplus.phishingSite = saved.phish; mc.multicall = saved.mc; axios.get = saved.get; gt.RETRY_MS = saved.retry;
   });
@@ -123,7 +126,7 @@ test('the token page', async t => {
       fresh();
       const q = await tokenPage.page({ chain: 'base', token: TOKEN });
       assert.match(q.launchpad.not_checked, /launchpads couldn't be read/, 'not an AgentToken, launchpads unread: says so');
-    } finally { vc.isAgentToken = savedAgent; launchpads.identify = async () => ({ launchpad: null }); }
+    } finally { vc.isAgentToken = savedAgent; launchpads.identify = async () => ({ launchpad: null }); } // savedAgent: this test's own stub
   });
 
   await t.test('a source that couldn\'t be read says why; the rest of the page stands', async () => {

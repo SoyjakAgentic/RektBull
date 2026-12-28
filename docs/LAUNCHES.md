@@ -108,7 +108,9 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   launchpads, or the coin's code, couldn't be read), that is a risk to confirm,
   saying why, and a failed lookup isn't kept as "no launchpad". Only the
   contract's own refusal (a revert) counts as "not there": a node's other errors,
-  such as a rate limit, are failed reads. Sales skip all of
+  such as a rate limit, and answers that don't decode are failed reads (a coin
+  that answers "0x" is checked for code: none there is "not an AgentToken"). One
+  launchpad's failed read doesn't hide another's record of the coin. Sales skip all of
   it: a sale is how you get out.
 - **A token not open yet** (made with `preLaunch`, `launchExecuted` false) is
   refused: Virtuals' contract refuses its buys and sells until it launches.

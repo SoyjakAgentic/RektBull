@@ -31,7 +31,7 @@ test('Soyjak swap checks, on RektBull', { skip: !DB && 'set TEST_DATABASE_URL' }
       const { method, params, id } = JSON.parse(b);
       res.setHeader('content-type', 'application/json');
       // A plain token: its node reverts AgentToken's calls (test/helpers/agentToken.js).
-      if (method === 'eth_call' && require('./helpers/agentToken').isAgentCall(params[0].data)) return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted' } }));
+      if (method === 'eth_call' && require('./helpers/agentToken').plainReverts(params[0])) return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted' } }));
       const result = method === 'eth_call' ? ethers.toBeHex(chain.balance, 32) : method === 'eth_getTransactionReceipt' ? chain.receipts[params[0]] || null : null;
       res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
     });

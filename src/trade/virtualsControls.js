@@ -98,20 +98,34 @@ async function forWallet(read, token, wallet) {
 /**
  * Does the coin's own code have AgentToken's controls (a blacklist, "pools" and their tax)? A Virtuals agent token that
  * a graduation made, at its own address, isn't in the curve's records, so it's known by its code: every coin that
- * answers these is warned of them, whoever made it. A call the coin refuses (a revert), or an answer that isn't one,
- * is a no; a read that fails (no endpoint answered, or a node's own error such as a rate limit) throws and isn't
- * kept. Kept a day.
+ * answers these is warned of them, whoever made it. A call the coin refuses (a revert) is a no, kept a day. A node
+ * answers "0x" for an address with no code, so an answer that doesn't decode is checked against the address's code:
+ * none is a no (not kept: code may be put there); code that gave it, like any read that fails (no endpoint answered,
+ * a node's own error such as a rate limit), throws and isn't kept, and the buy is asked to confirm that it couldn't
+ * be told.
  */
-const isAgentToken = (read, token) => require('../lib/cache').cached(`virtuals:agent_token:${token}`, 86400, async () => {
+async function isAgentToken(read, token, codeAt = t => require('../providers/rpc').evmRpc('base', 'eth_getCode', [t, 'latest'])) {
+  const cache = require('../lib/cache');
+  const key = `virtuals:agent_token:${token}`;
+  const hit = await cache.get(key);
+  if (hit !== null && hit !== undefined) return hit;
   const answers = (fn, args) => read('base', token, AGENT, fn, args).then(() => true, err => {
-    if (require('../providers/rpc').isRevert(err) || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return false;
+    if (require('../providers/rpc').isRevert(err) || err.code === 'CALL_EXCEPTION') return false;
+    if (err.code === 'BAD_DATA') return 'undecoded';
     throw err;
   });
-  const [tax, pool, list] = await Promise.all([
+  const got = await Promise.all([
     answers('projectBuyTaxBasisPoints'), answers('isLiquidityPool', [ZERO]), answers('blacklists', [ZERO]),
   ]);
-  return tax && pool && list;
-});
+  if (got.includes('undecoded')) {
+    const code = await codeAt(token);
+    if (!code || code === '0x') return false; // no contract there: nothing to have controls
+    throw Object.assign(new Error('the coin\'s contract gave an answer to AgentToken\'s calls that doesn\'t decode'), { code: 'BAD_DATA' });
+  }
+  const yes = got.every(Boolean);
+  await cache.set(key, yes, 86400);
+  return yes;
+}
 const ZERO = '0x0000000000000000000000000000000000000000';
 
 /** A view call on Base through RektBull's RPC (providers/rpc, counted like every call), for callers without their own. */

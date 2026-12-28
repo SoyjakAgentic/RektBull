@@ -95,7 +95,7 @@ const { acknowledgedIn } = require('./rules');
 const planView = p => ({ summary: p.summary, checks: p.checks, value_usd: p.valueUsd });
 
 const inputOf = (account, input) => ({
-  accountId: account.id, wallet: walletFor(account, input.chain), chain: isSolana(input.chain) ? 'solana' : input.chain, side: input.side, token: input.token,
+  accountId: account.id, wallet: walletFor(account, input.chain), chain: String(input.chain || '').toLowerCase(), side: input.side, token: input.token,
   base: input.base, amountUsd: input.amount_usd, sellFraction: input.sell_fraction, acknowledgeRisks: !!input.acknowledge_risks,
   // "Snipe now" (Solana only): the buy goes before the risk checks, once the user has confirmed it (trade/solana.js).
   snipe: isSolana(input.chain) && input.side === 'buy' && !!input.snipe,

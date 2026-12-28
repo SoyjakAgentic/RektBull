@@ -19,6 +19,10 @@ const rpc = http.createServer((req, res) => {
   req.on('end', () => {
     const { method, params, id } = JSON.parse(body);
     let result = null;
+    if (method === 'eth_call' && !AGENT_CALLS.has(String(params[0].data).slice(0, 10)) && require('./helpers/agentToken').plainReverts(params[0])) {
+      res.setHeader('content-type', 'application/json'); // a launchpad registry: not its coin
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted' } }));
+    }
     if (method === 'eth_call' && AGENT_CALLS.has(String(params[0].data).slice(0, 10))) {
       const agent = chain.agentTokens[params[0].to.toLowerCase()];
       res.setHeader('content-type', 'application/json');
@@ -448,6 +452,8 @@ test('trading', async t => {
     const riskWas = risk;
     risk = { verdict: 'low', flags: [], disagreements: [] };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
+    // Spelled "Base": the same checks, not a way round them.
+    await assert.rejects(proposals.propose(account, { chain: 'Base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
     assert.deepEqual(readFor, [AGENT_TOKEN], 'read for the user\'s wallet');
     reading = { ...usual, wallet_blocked: true };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100, acknowledge_risks: true }), /blocked your wallet from receiving this coin/);
