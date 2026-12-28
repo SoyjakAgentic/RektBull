@@ -529,7 +529,9 @@ async function placedHere(row, account, agent, o, checks) {
   try {
     a = await read(row, account, agent, 'queryOrder', { symbol: o.symbol, origClientOrderId: wireId(account, o.client_id) }, 'cancel-check');
   } catch (err) {
-    if (err instanceof SignRefused && err.code === 'aster_refused') no(`Aster shows no order by that client id: nothing to cancel (${err.message}).`, 'no_order', 409, checks);
+    // Only Aster's "Order does not exist" says it's gone; any other refusal says nothing either way (#264 review).
+    if (err instanceof SignRefused && err.code === 'aster_refused' && err.aster?.code === -2013) no(`Aster shows no order by that client id: nothing to cancel (${err.message}).`, 'no_order', 409, checks);
+    if (err instanceof SignRefused && err.code === 'aster_refused') no(`Aster's answer doesn't say whether that order is there (${err.message}), so it isn't cancelled yet.`, 'not_verified', 409, checks);
     throw err;
   }
   const r = o.request || {};
