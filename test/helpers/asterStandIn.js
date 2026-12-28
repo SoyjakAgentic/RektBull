@@ -7,7 +7,7 @@
  *   - lostExit: the next stop-loss or take-profit is taken, its answer lost; exitDown: the next ones aren't taken and
  *     get no answer (exitDownFor: a Set of the order types that aren't); refuseExit: the next one is refused with that Aster error code;
  *   - liq: { symbol: price }, the liquidation price Aster shows on that position; cancelDown: cancels get no answer;
- *   - trades, failTrades, failQuery, queryDown, partial, onPost: the account's trades and reads, as before.
+ *   - trades, failTrades, failQuery, queryDown, partial, onPost, onQuery: the account's trades and reads, as before.
  * The caller sets the environment (ASTER_BUILDER_ADDRESS = BUILDER, ASTER_AGENT_IP_WHITELIST = IPS) before requiring src.
  */
 const { ethers } = require('ethers');
@@ -61,6 +61,7 @@ async function setup(t, limits) {
     if (path === '/fapi/v3/order' && method === 'GET') {
       if (s.failQuery && p.orderId === s.failQuery) return { status: 504, data: 'Gateway Timeout' };
       if (s.queryDown) return { status: 504, data: 'Gateway Timeout' };
+      if (s.onQuery) await s.onQuery(p); // as an order is read (the test may change it between reads)
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
     }

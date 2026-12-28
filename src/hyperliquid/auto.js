@@ -793,6 +793,16 @@ const band = () => env.hlAutoPriceBandBps / 10000;
 /** A trigger price `pct` percent away from `ref`, up or down, on Hyperliquid's tick. */
 const triggerAt = (ref, pct, up, szDecimals) => H.formatPrice(ref * (1 + (up ? 1 : -1) * pct / 100), szDecimals);
 
+const LIQ_READ_MS = 3000;
+/** A position's liquidation price as Hyperliquid shows it, or null: unread (failed, or slower than LIQ_READ_MS), or none. */
+async function liqOf(wallet, coin) {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(() => resolve(null), LIQ_READ_MS); });
+  try {
+    return await Promise.race([markets.account(wallet, { ms: 0 }).then(a => a?.positions?.find(p => p.coin === coin)?.liquidation_px ?? null, () => null), late]);
+  } finally { clearTimeout(timer); }
+}
+
 /**
  * An open's stop-loss and take-profit (those of `kinds` it asked for): reduce-only market triggers, so they can only close
  * what was opened, at its fill price (avgPx) and size (sz, formatted), each with its own client id (exitCloid).
@@ -805,9 +815,14 @@ function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent), { liq = nu
     // just inside it (AS2-4); `notes` gets what the user is told.
     const inside = kind === 'sl' ? liqStop.stopInside(t, { entry: avgPx, liq, long: isBuy }) : null;
     if (inside !== null) {
+      // Rounded towards the entry, and placed only strictly inside the liquidation: with no tick between them, as asked,
+      // and the user told so (#264 review).
       const asked = t;
-      t = H.formatPrice(inside, m.sz_decimals);
-      notes.push(liqStop.broughtIn(asked, t, liq));
+      const brought = H.formatPrice(inside, m.sz_decimals, isBuy ? 'up' : 'down');
+      if (liqStop.inside(brought, { entry: avgPx, liq, long: isBuy })) {
+        t = brought;
+        notes.push(liqStop.broughtIn(asked, t, liq));
+      } else notes.push(liqStop.noRoom(asked, liq));
     }
     return H.orderWire({ asset: m.asset, isBuy: !isBuy, px: H.slippagePrice(Number(t), !isBuy, 0.1, m.sz_decimals), sz, reduceOnly: true, trigger: { triggerPx: t, isMarket: true, tpsl: kind }, cloid: exitCloid(intent, kind) });
   });
@@ -1225,7 +1240,8 @@ async function execute(row) {
         // placed by the next passes (restoreExits), which read back by client id what was.
         try {
           // The position's liquidation price as Hyperliquid shows it now (AS2-4): unread, the stop is placed as asked.
-          const liq = await markets.account(g.wallet, { ms: 0 }).then(a => a?.positions?.find(p => p.coin === intent.coin)?.liquidation_px ?? null, () => null); // unread: null (#264 review)
+          // Read only for a stop-loss, and for at most LIQ_READ_MS, so the exits aren't held up by a slow read (#264 review).
+          const liq = EXIT_KINDS(intent).includes('sl') ? await liqOf(g.wallet, intent.coin) : null;
           const liqNotes = [];
           await sendExits(exitOrders(intent, m, f.avg_px, H.formatSize(f.size, m.sz_decimals), EXIT_KINDS(intent), { liq, notes: liqNotes }), intent, g, signer, results);
           if (liqNotes.length) warning = warning ? `${warning} ${liqNotes.join(' ')}` : liqNotes.join(' ');
@@ -1396,5 +1412,5 @@ async function cancel(account, id) {
 
 module.exports = {
   AGENT_NAME, MAX_DAYS, MIN_ORDER_USD, AutoRefused, whyOff, activeGrant, presentIntent, status, checkLimits, grantValidUntil, grant, setTerms, revoke, queue, execute, tick, sendNow, overview, cancel,
-  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; }, _fillsSince: fillsSince, _exitOrders: exitOrders,
+  reconcile, restoreExits, notifyCancelled, exitCloid, cloidOf, agentApproved, _resetNonce: () => { lastNonce = 0; }, _fillsSince: fillsSince, _exitOrders: exitOrders, _liqOf: liqOf,
 };

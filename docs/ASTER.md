@@ -191,8 +191,9 @@ orders for them, within the terms their wallet signed. The key is free.
   Stops and take-profits are reduce-only, triggered by the mark price, and only on the side where they don't fire at
   once. A stop-loss the position's liquidation would come before (on isolated margin it's liquidated before its loss
   reaches the whole margin, so a stop near 100 / leverage percent may never fire) is brought in to 90% of the way from
-  the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), and the user is told;
-  with that price unread, it's placed as asked. Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
+  the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), rounded to the market's
+  tick towards the entry and only strictly between the liquidation and the entry, and the user is told; with no tick
+  between them, or that price unread, it's placed as asked (with no tick, the user is told the liquidation comes first). Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
   `key_signatures` first.
 - **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
   markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the
@@ -261,7 +262,12 @@ orders for them, within the terms their wallet signed. The key is free.
   be recorded under its client and Aster's order ids; never more than the position now, and nothing once they used it
   up, so a new exit never reduces the user's own position), from its fill price, with the stop-loss checked against
   the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
-  until it's placed, so a revoke meanwhile waits for it; a cancel sent again is held the same way. Its reads and sends
+  until it's placed, so a revoke meanwhile waits for it, and the hold is checked again just before each request (lost,
+  nothing more is sent: the next pass goes on); its exits are read again inside that hold, just before, so one that
+  filled more since is subtracted (a fill in the moment after that read is the one gap left). A cancel sent again is
+  held the same way. A copy's close also cancels a retry recorded under 2 minutes ago that Aster doesn't show yet (the
+  signing service may still send it: within 15 seconds, never after `send_by`), and keeps cancelling it until then;
+  after that, Aster's unknown-order answer, or the signing service's `no_order`, means it's gone. Its reads and sends
   are protective (`usage.protective`), as closes are. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
   placed, and the user is told why and to set it on the Aster page, when the position is gone or on the other side
   (none is needed), something in that market was sold back (bought back, for a short) since the open other than a

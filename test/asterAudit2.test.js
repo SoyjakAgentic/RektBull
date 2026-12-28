@@ -290,3 +290,130 @@ test('#264 review: a retry\'s client id is recorded before it\'s sent, protectiv
   assert.equal((await revoking).revoked, true);
   assert.equal(heldStops(s).length, 1, 'placed before the revoke took effect');
 });
+
+/* CodeRabbit's second review of #264 (6524557012). */
+
+test('#264 review 2: an exit read twice keeps its later read, so a fill between the two reads is counted', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.lostExit = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  await due(s, i.id);
+  await auto.restoreExits(); // read back: recorded again, under Aster's order id
+  const opened = Number((await row(s, i.id)).result.find(x => !x.exit).executedQty);
+  const [stop] = heldStops(s);
+  Object.assign(stop, { status: 'PARTIALLY_FILLED', executedQty: '0.01' });
+  // Read by its client id, then by Aster's id: it fills 0.01 more between the two.
+  s.onQuery = async p => { if (p.orderId === String(stop.orderId) && stop.executedQty === '0.01') stop.executedQty = '0.02'; };
+  const left = Math.round((opened - 0.02) * 1000) / 1000;
+  s.positions.ETHUSDT.positionAmt = String(left + 1); // with 1 ETH of the user's own: the close isn't capped by the position
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  s.onQuery = null;
+  assert.equal((await row(s, c.id)).status, 'done');
+  assert.equal(limitOrders(s).at(-1).p.quantity, String(left), 'the rest of the copy, less the later fill');
+});
+
+test('#264 review 2: a stop-loss rounded inside the liquidation stays strictly inside it, or is left as asked with a note', { skip }, () => {
+  // Aster: a long at 10, liquidation 9.2, a tick of 1: 90% of the way in is 9.28, rounded down to 9 (past the
+  // liquidation); up, 10 (the entry). No tick lies between: left as asked, and the user told.
+  const intent = { side: 'long', stop_loss_pct: 15 };
+  const coarse = auto._exitTrigger(intent, 'STOP_MARKET', 10, { tick: '1' }, 9.2);
+  assert.equal(coarse.stopPrice, '8');
+  assert.match(coarse.note, /couldn't be brought inside the position's liquidation \(at 9\.2\)/);
+  // A finer tick: rounded up, towards the entry, never onto the liquidation.
+  const fine = auto._exitTrigger(intent, 'STOP_MARKET', 10, { tick: '0.1' }, 9.2);
+  assert.equal(fine.stopPrice, '9.3');
+  assert.ok(Number(fine.stopPrice) > 9.2 && Number(fine.stopPrice) < 10);
+  // A short: rounded down, towards the entry.
+  const short = auto._exitTrigger({ side: 'short', stop_loss_pct: 15 }, 'STOP_MARKET', 10, { tick: '0.1' }, 10.8);
+  assert.equal(short.stopPrice, '10.7');
+  // Hyperliquid, CodeRabbit's case: entry 1.5, liquidation 1.4, szDecimals 5 (one decimal): 1.41 rounds to 1.4 (the
+  // liquidation) or 1.5 (the entry). Left as asked, with the note.
+  const hlAuto = require('../src/hyperliquid/auto');
+  const notes = [];
+  const hl = { id: '00000000-0000-4000-8000-000000000002', side: 'long', stop_loss_pct: 20, take_profit_pct: null };
+  const [sl] = hlAuto._exitOrders(hl, { asset: 1, sz_decimals: 5 }, 1.5, '1', ['sl'], { liq: 1.4, notes });
+  assert.equal(sl.t.trigger.triggerPx, '1.2');
+  assert.match(notes[0], /couldn't be brought inside the position's liquidation \(at 1\.4\)/);
+});
+
+test('#264 review 2: the exits are read again just before a missing one is placed: one that filled since leaves none to place', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDownFor = null;
+  const [stop] = heldStops(s);
+  // The stop-loss fills in full between recovery's first read of it and the read just before the take-profit is sent.
+  let reads = 0;
+  s.onQuery = async p => { if (p.orderId === String(stop.orderId) || s.orders[p.origClientOrderId] === stop) { if (++reads === 2) Object.assign(stop, { status: 'FILLED', executedQty: stop.origQty }); } };
+  s.positions.ETHUSDT.positionAmt = '1'; // the user's own
+  await due(s, i.id);
+  await auto.restoreExits();
+  s.onQuery = null;
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'no take-profit against the user\'s own ETH');
+  assert.match((await row(s, i.id)).error, /own stop-loss or take-profit closed it before its take-profit was placed/);
+});
+
+test('#264 review 2: a retry still being sent when the copy closes is cancelled, and cancelled again until it can\'t arrive', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  await due(s, i.id);
+  await auto.restoreExits(); // the retry gets no answer either: recorded, and possibly still on its way
+  s.exitDownFor = null;
+  const attempt = (await row(s, i.id)).result.find(x => x.attempt);
+  assert.ok(attempt?.at, 'the retry is recorded with when it was sent');
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  let cr = await row(s, c.id);
+  assert.equal(cr.status, 'done');
+  // The retry is in what's cancelled, though Aster doesn't show it yet, and isn't taken as gone: cancelled again by the
+  // next passes, as it may still arrive.
+  assert.ok(cr.result.some(x => (x.not_cancelled || []).includes(attempt.clientOrderId)), JSON.stringify(cr.result));
+  assert.ok(cr.exits_missing_since);
+  // Once it can no longer arrive, Aster's "unknown order" means it's gone: done.
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT jsonb_agg(CASE WHEN e ? 'attempt' THEN e || jsonb_build_object('at', $2::bigint) ELSE e END) FROM jsonb_array_elements(result) e) WHERE id = $1`, [i.id, Date.now() - auto.ATTEMPT_SETTLE_MS - 1000]);
+  await due(s, c.id);
+  await auto.restoreExits();
+  cr = await row(s, c.id);
+  assert.equal(cr.exits_missing_since, null);
+  assert.match(cr.error, /cancelled after a delay/);
+});
+
+test('#264 review 2: the grant hold is checked before each recovery request: lost, nothing more is sent', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  const db = require('../src/config/db');
+  const real = db.holdTx;
+  // The hold's connection is lost after the stop-loss is sent: the take-profit isn't.
+  db.holdTx = fn => real(async (c, alive) => { let n = 0; return fn(c, async () => { if (++n > 2) throw new db.HoldLost(new Error('connection lost')); return alive(); }); });
+  t.after(() => { db.holdTx = real; });
+  await due(s, i.id);
+  await auto.restoreExits();
+  db.holdTx = real;
+  assert.equal(heldStops(s).length, 1, 'the stop-loss, sent while the hold held');
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'nothing after the hold was lost');
+  assert.ok((await row(s, i.id)).exits_missing_since, 'the take-profit is placed by a later pass');
+});
+
+test('#264 review 2: Hyperliquid reads the liquidation price for at most a few seconds before placing the exits', { skip }, async () => {
+  const hlAuto = require('../src/hyperliquid/auto');
+  const markets = require('../src/hyperliquid/markets');
+  const real = markets.account;
+  markets.account = () => new Promise(() => {}); // never answers
+  try {
+    const t0 = Date.now();
+    assert.equal(await hlAuto._liqOf('0x' + '1'.repeat(40), 'ETH'), null);
+    assert.ok(Date.now() - t0 < 5000);
+    markets.account = async () => ({ positions_error: 'down' });
+    assert.equal(await hlAuto._liqOf('0x' + '1'.repeat(40), 'ETH'), null);
+    markets.account = async () => ({ positions: [{ coin: 'ETH', liquidation_px: 2100 }] });
+    assert.equal(await hlAuto._liqOf('0x' + '1'.repeat(40), 'ETH'), 2100);
+  } finally { markets.account = real; }
+});

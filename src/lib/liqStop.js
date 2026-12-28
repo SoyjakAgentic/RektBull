@@ -21,7 +21,16 @@ function stopInside(stopPx, { entry, liq, long }) {
   return (long ? s <= limit : s >= limit) ? limit : null;
 }
 
+/** Whether a stop-loss trigger `px` is strictly between the position's liquidation and its entry (#264 review). */
+function inside(px, { entry, liq, long }) {
+  const p = Number(px); const e = Number(entry); const l = Number(liq);
+  return long ? p > l && p < e : p < l && p > e;
+}
+
+/** The note when no price the market allows lies strictly between the liquidation and the entry (#264 review). */
+const noRoom = (asked, liq) => `Its stop-loss couldn't be brought inside the position's liquidation (at ${liq}): no price the market allows lies between it and the entry, so it was placed as asked, at ${asked}, where the liquidation comes first. Close the position or add margin on the venue's page to protect it.`;
+
 /** The note for the user when a stop-loss was brought in (`asked` and `placed` as shown to them). */
 const broughtIn = (asked, placed, liq) => `Its stop-loss was placed at ${placed}, not ${asked}: at ${asked} the position's liquidation (at ${liq}) would come first, so the stop would never trigger.`;
 
-module.exports = { LIQ_SHARE, stopInside, broughtIn };
+module.exports = { LIQ_SHARE, stopInside, inside, broughtIn, noRoom };
