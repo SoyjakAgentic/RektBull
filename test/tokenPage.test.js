@@ -109,6 +109,23 @@ test('the token page', async t => {
     launchpads.identify = async () => ({ launchpad: null });
   });
 
+  await t.test('an AgentToken by its code: the Virtuals notice shows even when the launchpads couldn\'t be read', async () => {
+    const vc = require('../src/trade/virtualsControls');
+    const savedAgent = vc.isAgentToken;
+    try {
+      launchpads.identify = async () => { throw new Error('eth_call on base: every endpoint failed (timeout)'); };
+      vc.isAgentToken = async () => true;
+      fresh();
+      const p = await tokenPage.page({ chain: 'base', token: TOKEN });
+      assert.equal(p.launchpad.id, 'virtuals', 'the coin\'s own code answered: the notice shows');
+      assert.match(p.launchpad.source, /AgentToken/);
+      vc.isAgentToken = async () => false;
+      fresh();
+      const q = await tokenPage.page({ chain: 'base', token: TOKEN });
+      assert.match(q.launchpad.not_checked, /launchpads couldn't be read/, 'not an AgentToken, launchpads unread: says so');
+    } finally { vc.isAgentToken = savedAgent; launchpads.identify = async () => ({ launchpad: null }); }
+  });
+
   await t.test('a source that couldn\'t be read says why; the rest of the page stands', async () => {
     fresh();
     const gp = tokenSignals.goplusReport;
