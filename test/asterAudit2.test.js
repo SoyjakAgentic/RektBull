@@ -567,3 +567,107 @@ test('#264 review 3: the liquidation price is read only for a stop-loss, and for
   s.onPositions = null;
   await new Promise(resolve => setTimeout(resolve, 5000)); // the late read finishes before the next test
 });
+
+test('#264 review 4: a stop-loss that fills while the position and trades are read is counted: no take-profit against the user\'s own', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDownFor = null;
+  const [stop] = heldStops(s);
+  s.positions.ETHUSDT.positionAmt = '1'; // the user's own
+  // The stop-loss fills in full as the position is read the second time (inside the grant hold).
+  let reads = 0;
+  s.onPositions = async () => { if (++reads === 2) Object.assign(stop, { status: 'FILLED', executedQty: stop.origQty }); };
+  await due(s, i.id);
+  await auto.restoreExits();
+  s.onPositions = null;
+  assert.equal(reads, 2);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'no take-profit against the user\'s own ETH');
+  assert.match((await row(s, i.id)).error, /own stop-loss or take-profit closed it before its take-profit was placed/);
+});
+
+test('#264 review 4: a copy\'s close that finds no position cancels its exits, one a later pass placed too', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDownFor = null;
+  await due(s, i.id);
+  await auto.restoreExits(); // the take-profit placed by a later pass, under its attempt's id
+  const tp = Object.values(s.orders).find(o => o.type === 'TAKE_PROFIT_MARKET');
+  assert.ok(tp && tp.clientOrderId !== undefined);
+  const [stop] = heldStops(s);
+  delete s.positions.ETHUSDT; // the user closed it themselves; the exits still rest
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  const r = await row(s, c.id);
+  assert.equal(r.status, 'failed'); assert.match(r.error, /There is no ETHUSDT position to close/);
+  assert.deepEqual([stop.status, tp.status], ['CANCELED', 'CANCELED'], 'neither can close a position the user opens later');
+  assert.equal(r.exits_missing_since, null);
+});
+
+test('#264 review 4: a copy\'s close with nothing left to close marks its exits to cancel in the write that fails it', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  const tp = Object.values(s.orders).find(o => o.type === 'TAKE_PROFIT_MARKET');
+  Object.assign(stop, { status: 'FILLED', executedQty: stop.origQty }); // the copy's own stop-loss closed it
+  s.cancelDown = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  // The service stops right after the close is failed.
+  const db = require('../src/config/db');
+  const real = db.query;
+  let stopNext = false;
+  db.query = function (sql, params, ...rest) {
+    if (stopNext) { stopNext = false; db.query = real; return Promise.reject(new Error('the service stopped')); }
+    const out = real.call(this, sql, params, ...rest);
+    if (/status = 'failed'/.test(String(sql)) && params?.[0] === c.id) stopNext = true;
+    return out;
+  };
+  t.after(() => { db.query = real; });
+  await auto.tick().catch(() => {});
+  db.query = real;
+  s.cancelDown = false;
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'failed', r.error);
+  assert.ok(r.exits_missing_since, 'marked in that same write');
+  assert.equal(tp.status, 'NEW');
+  await due(s, c.id);
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.equal(tp.status, 'CANCELED', 'cancelled by the next pass');
+  assert.equal(r.exits_missing_since, null);
+});
+
+test('#264 review 4: a brought-in stop-loss\'s note is kept when only its take-profit is placed later', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.liq = { ETHUSDT: 2800 };
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 5, stop_loss_pct: 15, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDownFor = null;
+  await due(s, i.id);
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /take-profit was placed after a delay/);
+  assert.match(r.error, /stop-loss was placed at 2821\.5, not 2562\.7/, 'the page still shows the stop-loss as asked: the note stays');
+});
+
+test('#264 review 4: a close marked to sweep with no key left to read with is handed to the user after 30 minutes', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  await s.db.query(`UPDATE aster_auto_intents SET result = COALESCE(result, '[]'::jsonb) || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [c.id]);
+  // No key reads for the account any more: the grant ended, and its key's hour of reads is over.
+  await s.db.query(`UPDATE aster_auto_grants SET status = 'revoked'`);
+  await s.db.query(`UPDATE aster_agent_keys SET status = 'ended', reads_until = now() - interval '1 minute'`);
+  await auto.restoreExits();
+  const r = await row(s, c.id);
+  assert.equal(r.exits_missing_since, null, 'handed back, not retried for ever');
+  assert.match(r.error, /whether its stop-loss or take-profit is still resting couldn't be read: cancel it on the Aster page/);
+});

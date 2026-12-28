@@ -193,7 +193,8 @@ orders for them, within the terms their wallet signed. The key is free.
   reaches the whole margin, so a stop near 100 / leverage percent may never fire) is brought in to 90% of the way from
   the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), rounded to the market's
   tick towards the entry (the other way if that lands on the entry) and only strictly between the liquidation and the
-  entry, and the user is told (once that stop-loss is placed, and kept though a take-profit after it fails); with no
+  entry, and the user is told (once that stop-loss is placed, kept though a take-profit after it fails, and recorded on
+  it so the message when the take-profit is placed later keeps it); with no
   tick between them, or that price unread (when an open's exits are first placed, it's read for at most 3 seconds, and
   only for a stop-loss), it's placed as asked (with no tick, the user is told the liquidation comes first). Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
   `key_signatures` first.
@@ -267,16 +268,20 @@ orders for them, within the terms their wallet signed. The key is free.
   up, so a new exit never reduces the user's own position), from its fill price, with the stop-loss checked against
   the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
   until it's placed, so a revoke meanwhile waits for it, and the hold is checked again just before each request (lost,
-  nothing more is sent: the next pass goes on); its exits, the position and the market's trades are read again inside
-  that hold, just before, so one that filled more since is subtracted, and none is placed on a position closed and
-  opened again since (a fill in the moment after those reads is the one gap left). A cancel sent again is
+  nothing more is sent: the next pass goes on); the position and the market's trades are read again inside that hold,
+  so none is placed on a position closed and opened again since, and then its exits once more, just before, so one
+  that filled more since (even during those reads) is subtracted (a fill in the moment after that read is the one gap
+  left). A cancel sent again is
   held the same way. A copy's close also cancels a retry recorded under 2 minutes ago that Aster doesn't show yet (the
   signing service may still send it: within 15 seconds, never after `send_by`), and keeps cancelling it until then;
   after that, Aster's unknown-order answer, or the signing service's `no_order`, means it's gone. The signing service
   answers `no_order` for an exit whose Aster id it didn't record only when Aster's own read of its client id says
   "Order does not exist" (-2013); any other refusal of that read is `not_verified`: kept to cancel again, and the user
   warned. A copy's close read back as filled in full is marked (`exits_missing_since`, with a `sweep` entry) in the
-  same write that records it, so if the service stops before its copy's exits are cancelled, the next pass does it. Its reads and sends
+  same write that records it, so if the service stops before its copy's exits are cancelled, the next pass does it
+  (with no key left to read them with for 30 minutes, the user is told to check the Aster page). So is a copy's close
+  that ends without closing anything (nothing left of the copy, or no position at all: what still rests of its exits,
+  one a later pass placed too, is cancelled), in the write that fails it. Its reads and sends
   are protective (`usage.protective`), as closes are. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
   placed, and the user is told why and to set it on the Aster page, when the position is gone or on the other side
   (none is needed), something in that market was sold back (bought back, for a short) since the open filled (from its

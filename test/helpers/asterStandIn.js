@@ -64,7 +64,7 @@ async function setup(t, limits) {
       if (s.queryDown) return { status: 504, data: 'Gateway Timeout' };
       if (s.onQuery) await s.onQuery(p); // as an order is read (the test may change it between reads)
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
-      return o ? ok(o) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
+      return o ? ok({ ...o }) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } }; // a copy, as over the wire
     }
     if (path === '/fapi/v3/order' && method === 'DELETE') {
       if (s.cancelDown) return { status: 504, data: 'Gateway Timeout' }; // no answer: not cancelled

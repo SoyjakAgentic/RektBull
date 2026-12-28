@@ -1180,3 +1180,29 @@ test('#264 review 3: what the user sold before the open filled is their own: its
   assert.equal(triggersSent(s, n).length, 1, 'placed: nothing reduced the position since the open filled');
   assert.match((await row(s, r.id)).error, /stop-loss and take-profit were placed after a delay/);
 });
+
+test('#264 review 4: a stop-loss placed by a later pass keeps its note when its take-profit\'s answer is lost there', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  s.held[s.wallet] = [liqAt(60000)];
+  const lost = () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); };
+  // RektBull's own trade: the stop-loss and the take-profit are sent apart. Neither gets an answer at the open.
+  s.onOrder = x => (x.t.trigger ? lost() : fill65k(x));
+  await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 15, take_profit_pct: 10 }, { source: 'agent', reason: 'test' });
+  await auto.tick();
+  const { rows: [r] } = await s.db.query(`SELECT * FROM hl_auto_intents WHERE side = 'long'`);
+  assert.ok(r.exits_missing_since);
+  const due2 = () => s.db.query(`UPDATE hl_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [r.id]);
+  // The next pass: the stop-loss is placed (brought in), the take-profit's answer is lost.
+  s.onOrder = x => (x.t.trigger?.tpsl === 'tp' ? lost() : { resting: { oid: 900 } });
+  await due2();
+  await auto.restoreExits().catch(() => {});
+  // The one after: the take-profit is placed; the stop-loss is read back.
+  s.onOrder = () => ({ resting: { oid: 901 } });
+  s.orderStatus = b => (b.oid === auto.exitCloid(r, 'sl') ? { status: 'order', order: { status: 'open', order: { oid: 900, origSz: '0.0015', sz: '0.0015' } } } : { status: 'unknownOid' });
+  await due2();
+  await auto.restoreExits();
+  const u = await row(s, r.id);
+  assert.equal(u.exits_missing_since, null, u.error);
+  assert.match(u.error, /take-profit was placed after a delay/);
+  assert.match(u.error, BROUGHT_IN);
+});

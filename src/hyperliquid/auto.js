@@ -1025,6 +1025,7 @@ async function restoreExitsOf(r) {
       await sendExits(placeNow, r, g, signer, results, { restored: true });
     } catch (err) {
       if (!(err instanceof AutoRefused)) { // no answer (the signing service or Hyperliquid): next pass, keeping what was placed
+        slNote(results, liqNotes); // a confirmed stop-loss keeps its note for the pass that places the rest (#264 review)
         await record(false, null);
         throw err;
       }
