@@ -784,7 +784,7 @@ async function restoreExitsOf(r) {
     return other || { status: 'NONE' };
   };
   const reader = await readerFor(r.grant_id);
-  const handBack = async say => {
+  const handBack = async (say, kept = []) => { // kept: notes of exits placed this pass, said first (#264 review 6)
     const live = []; const unread = [];
     for (const type of due) {
       const st = reader ? await readExit(reader, type).catch(() => null) : null;
@@ -796,8 +796,9 @@ async function restoreExitsOf(r) {
       }
     }
     const rest = due.filter(x => !live.includes(x) && !unread.includes(x));
-    const notes = [];
-    if (rest.length) notes.push(say(rest));
+    const notes = [...kept];
+    const said = rest.length ? say(rest) : null;
+    if (said) notes.push(said);
     if (live.length) notes.push(`Aster shows its ${exitNames(live)} placed though the answer was lost: check on the Aster page that ${live.length > 1 ? 'they still match' : 'it still matches'} the position.`);
     if (unread.length) notes.push(`Whether its ${exitNames(unread)} was placed (its answer was lost) couldn't be read from Aster, and RektBull has stopped trying: check the Aster page, and set ${unread.length > 1 ? 'them' : 'it'} there if ${unread.length > 1 ? 'they aren\'t' : 'it isn\'t'}.`);
     return finish(notes.join(' ') || null);
@@ -909,7 +910,11 @@ async function restoreExitsOf(r) {
       if (h.ended) return handBack(x => left(x, 'automatic trading ended for this account first'));
       if (h.out.gone) return handBack(x => `The position was closed before its ${exitNames(x)} was placed: none is needed now.`);
       if (h.out.reduced) return handBack(reducedNote);
-      if (h.out.spent) return handBack(x => `The position's own stop-loss or take-profit closed it before its ${exitNames(x)} was placed: none is needed now.`);
+      if (h.out.spent) {
+        // One placed this pass (and its note, a stop-loss brought inside the liquidation) may be what closed it.
+        const unplaced = x => x.filter(t => !results.some(y => y.exit === t && y.orderId && !y.read_back));
+        return handBack(x => (unplaced(x).length ? `The position's own stop-loss or take-profit closed it before its ${exitNames(unplaced(x))} was placed: none is needed now.` : null), placedNotes);
+      }
       notes.push(...placedNotes);
     } catch (err) {
       if (!(err instanceof AutoRefused) && !err.isAster && !(err instanceof relay.RelayRefused)) { // no answer: next pass, keeping what was placed
@@ -949,10 +954,13 @@ async function retryCancels(r) {
   // A full close read back whose copy's exits weren't looked for yet (the service stopped first): done now, as when it
   // closed (#264 review); with no key to read them with for EXITS_GIVE_UP_MS, the user is told.
   if (past.some(x => x.sweep) && !past.some(x => x.swept)) {
-    const reader = await readerFor(r.grant_id);
-    if (reader) return afterCopyClosed(r, reader);
-    if (Date.now() - new Date(r.exits_missing_since).getTime() <= EXITS_GIVE_UP_MS) return null;
-    return finish(`The copy was closed, but whether its stop-loss or take-profit is still resting couldn't be read: cancel it on the Aster page if it is, or it could close part of your own ${r.symbol} position.`);
+    // Within the same 30 minutes as any cancel of a copy's exits: after them, nothing is sent, and the user is told
+    // (#264 review 6).
+    if (Date.now() - new Date(r.exits_missing_since).getTime() <= EXITS_GIVE_UP_MS) {
+      const reader = await readerFor(r.grant_id);
+      return reader ? afterCopyClosed(r, reader) : null;
+    }
+    return finish(`The copy was closed, but whether its stop-loss or take-profit is still resting couldn't be checked within ${EXITS_GIVE_UP_MS / 60000} minutes: cancel it on the Aster page if it is, or it could close part of your own ${r.symbol} position.`);
   }
   const done = new Set(past.flatMap(x => x.cancelled || []).map(String));
   const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(String))].filter(n => !done.has(n));

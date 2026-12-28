@@ -671,7 +671,7 @@ test('#264 review 4: a close marked to sweep with no key left to read with is ha
   await auto.restoreExits();
   const r = await row(s, c.id);
   assert.equal(r.exits_missing_since, null, 'handed back, not retried for ever');
-  assert.match(r.error, /whether its stop-loss or take-profit is still resting couldn't be read: cancel it on the Aster page/);
+  assert.match(r.error, /whether its stop-loss or take-profit is still resting couldn't be checked within 30 minutes: cancel it on the Aster page/);
 });
 
 test('#264 review 5: restoring both exits, one that fills as soon as it\'s placed leaves the other nothing to close', { skip }, async t => {
@@ -747,4 +747,41 @@ test('#264 review 5: a resumed sweep cancels only with the grant held: a revoke 
   assert.equal(doneWhileSending, false, 'the revoke waited for the cancel');
   assert.equal((await revoking).revoked, true);
   assert.equal(stop.status, 'CANCELED');
+});
+
+test('#264 review 6: a restored stop-loss brought inside the liquidation that fills at once keeps its note', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.liq = { ETHUSDT: 2800 };
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 5, stop_loss_pct: 15, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  s.onExit = async o => { if (o.type === 'STOP_MARKET') Object.assign(o, { status: 'FILLED', executedQty: o.origQty }); };
+  await due(s, i.id);
+  await auto.restoreExits();
+  s.onExit = null;
+  const r = await row(s, i.id);
+  assert.match(r.error, /stop-loss was placed at 2821\.5, not 2562\.7: at 2562\.7 the position's liquidation \(at 2800\) would come first/);
+  assert.match(r.error, /before its take-profit was placed: none is needed now/);
+  assert.doesNotMatch(r.error, /before its stop-loss/, 'the stop-loss was placed');
+});
+
+test('#264 review 6: a sweep never looked for within 30 minutes sends nothing: the user is told', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  s.cancelDown = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  s.cancelDown = false;
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(result) e WHERE NOT (e ? 'sweep' OR e ? 'swept' OR e ? 'not_cancelled'))
+      || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [c.id]);
+  const before = cancels(s).length;
+  await auto.restoreExits();
+  assert.equal(cancels(s).length, before, 'no cancel after the 30 minutes');
+  assert.equal(stop.status, 'NEW');
+  const r = await row(s, c.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /couldn't be checked within 30 minutes: cancel it on the Aster page if it is/);
 });

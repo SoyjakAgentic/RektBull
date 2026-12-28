@@ -280,7 +280,8 @@ orders for them, within the terms their wallet signed. The key is free.
   "Order does not exist" (-2013); any other refusal of that read is `not_verified`: kept to cancel again, and the user
   warned. A copy's close read back as filled in full is marked (`exits_missing_since`, with a `sweep` entry) in the
   same write that records it, so if the service stops before its copy's exits are cancelled, the next pass does it
-  (with no key left to read them with for 30 minutes, the user is told to check the Aster page). So is a copy's close
+  (within the same 30 minutes as any cancel of a copy's exits: after them, or with no key left to read them with for
+  that long, nothing is sent and the user is told to check the Aster page). So is a copy's close
   that ends without closing anything (nothing left of the copy, no position at all, or the position now on the other
   side: what still rests of its exits, one a later pass placed too, is cancelled), in the write that fails it, and a
   copy's close answered as filled in full, in the write that records it, before its exits are cancelled. Those cancels
