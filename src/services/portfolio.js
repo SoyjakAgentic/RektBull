@@ -23,6 +23,7 @@ const mc = require('../providers/multicall');
 const { cached } = require('../lib/cache');
 
 const CHAINS = require('../providers/chains').WALLET_EVM;
+const { tokenLink } = require('./tokenLink');
 const CHAIN_NAMES = { ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', bsc: 'BNB Chain' };
 const NATIVE = {
   ethereum: { symbol: 'ETH', price: 'coingecko:ethereum' }, base: { symbol: 'ETH', price: 'coingecko:ethereum' },
@@ -139,7 +140,7 @@ async function portfolio(walletIn) {
         amount, price, usd: price === null ? null : r2(amount * price), only_received: !!h.only_received,
       };
       item.signals = h.kind === 'token' ? tokenSignals(item) : [];
-      item.check = h.kind === 'token' ? `/safety?chain=${h.chain}&token=${h.address}` : null;
+      item.check = h.kind === 'token' ? tokenLink(h.chain, h.address) : null;
       return item;
     });
     const priced = items.filter(i => i.usd !== null && i.usd >= DUST_USD && !i.signals.some(s => s.level === 'bad' && /real .* contract/.test(s.text))).sort((a, b) => b.usd - a.usd);

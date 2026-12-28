@@ -13,7 +13,7 @@ const fs = require('fs');
 const DB = process.env.TEST_DATABASE_URL;
 const FEE_WALLET = 'FeeWa11et1111111111111111111111111111111111';
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', TRADING_ENABLED: 'true', SWAP_FEE_BPS: '100',
+  JWT_SECRET: 'test-secret', TRADING_ENABLED: 'true', SWAP_FEE_BPS: '100',
   SWAP_FEE_WALLET_SOLANA: FEE_WALLET, ...(DB ? { DATABASE_URL: DB } : {}),
 });
 const k = require('@solana/kit');

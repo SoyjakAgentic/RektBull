@@ -16,7 +16,7 @@ const path = require('path');
 
 const DB = process.env.TEST_DATABASE_URL;
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', NEW_WALLET_CHECK_CHAINS: '', HL_ENABLED: 'true', HL_NETWORK: 'testnet',
+  JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', HL_ENABLED: 'true', HL_NETWORK: 'testnet',
   RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test',
 });
 for (const k of ['REFERRAL_REFERRER_CASH_BPS', 'REFERRAL_REFERRER_POINTS_BPS', 'REFERRAL_REFEREE_CASH_BPS', 'REFERRAL_REFEREE_POINTS_BPS', 'REFERRAL_PARTNER_MAX_BPS',

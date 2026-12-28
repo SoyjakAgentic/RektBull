@@ -349,7 +349,8 @@ async function sold(d, pendingId) {
 /** Records one trade and alerts its followers (within ALERTS_PER_MINUTE). */
 async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   const wt = require('./walletTracker');
-  const keptAt = t.side === 'sell' && processed ? (seenAt || arrivedAt()) : null; // read below, after the symbols and price
+  // Read (not only asked for) before the symbols and price, which take a while: a copy opened since isn't bound to it.
+  const keptAt = t.side === 'sell' && processed ? await (seenAt || arrivedAt()) : null;
   const sym = (await symbols([t.token, ...(t.other.token && !QUOTE[t.other.token] ? [t.other.token] : [])]));
   const d = {
     chain: 'solana', wallet: t.wallet, tx: tx.signature, block: tx.slot ? Number(tx.slot) : 0, side: t.side, token: t.token, symbol: sym[t.token] || null,
@@ -363,7 +364,7 @@ async function handle(tx, t, { processed = false, seenAt = null } = {}) {
   // recorded without them (#206 review).
   let pendingId; // undefined: not kept pending (fires at once)
   const rows = d.side === 'sell' && processed
-    ? await keptAt.then(at => db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, at); return r; }))
+    ? await db.tx(async c => { const r = await insert(c); if (r.length) pendingId = await keepPending(c, d, keptAt); return r; })
     : await insert(db);
   if (!rows.length) {
     // Seen already. A sale first seen at "processed", now brought by the shared stream at "confirmed": confirmed.

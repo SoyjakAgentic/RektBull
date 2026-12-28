@@ -44,8 +44,8 @@ If the guard or its pins didn't load, nothing is signed.
 `src/services/launchpads.js`, `src/trade/networks.js`, `src/trade/solanaOrderProgram.js`) and from the address
 settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, `MEME_BUDGETS_EXECUTOR`,
 `DEX_BUDGETS_CHECKER`, `SESSION_KEY_ADDRESS`, `HL_BUILDER_ADDRESS`, `ASTER_BUILDER_ADDRESS`,
-`POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `ASTER_AGENT_IP_WHITELIST`, `CRYPTO_DEPOSIT_XPUB`, `SIWE_DOMAIN`,
-`SIWE_URI`, the Solana order program, executor and checker, and the fee wallets and treasuries).
+`POLYMARKET_SESSION_ADDRESS`, `GMX_UI_FEE_RECEIVER`, `ASTER_AGENT_IP_WHITELIST`, `SIWE_DOMAIN`,
+`SIWE_URI`, the Solana order program, executor and checker, and the fee wallets).
 
 - `evm[chainId].contracts`: contracts a call may go to, each with a **kind**: the guard's own rule for its functions.
 - `evm[chainId].spenders`: who an approval may name. `unlimited` only for RektBull's audited routers and budgets and
@@ -53,7 +53,7 @@ settings (`SWAP_FEE_WALLET_EVM`, `MEME_ROUTERS`, `MEME_BUDGETS`, `DEX_BUDGETS`, 
   and `gmx` (CoW's vault relayer, GMX's Router): held to what the page registered.
 - `evm[chainId].gasCapWei`: the most network fee a transaction may allow on that chain, in its native coin (0.25 ETH
   on Ethereum, 0.02 ETH on the L2s, 0.1 BNB, 100 POL, …): far above any trade's real cost.
-- `evmPayees`: RektBull's fee wallets and treasuries.
+- `evmPayees`: RektBull's fee wallets.
 - `signIn`: the domain and URI RektBull's sign-in messages name (`SIWE_DOMAIN`, `SIWE_URI`), so a page can't be made
   to sign another site's sign-in.
 - `typed`: what EIP-712 messages may name. `solana`: programs, fee wallets, the order program's executor and checker.
@@ -70,12 +70,12 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 
 | Request | Allowed only when |
 |---------|-------------------|
-| `approve`, `increaseAllowance`, `increaseApproval` | the spender is pinned on that chain; an amount of 2^159 or more only to a spender pinned `unlimited`; to GMX's Router, at most what the page registered (`expect('allowance')`: an order's collateral, or the USDC and WETH typed for automatic trading); to CoW's vault relayer, at most the registered order's sale. An amount of 0 (a revoke) to a pinned spender, or to any spender on the Safety page only (its approval cleanup): on an NFT, `approve(x, 0)` (the same selector) approves token #0 |
+| `approve`, `increaseAllowance`, `increaseApproval` | the spender is pinned on that chain; an amount of 2^159 or more only to a spender pinned `unlimited`; to GMX's Router, at most what the page registered (`expect('allowance')`: an order's collateral, or the USDC and WETH typed for automatic trading); to CoW's vault relayer, at most the registered order's sale. An amount of 0 (a revoke) only to a pinned spender: on an NFT, `approve(x, 0)` (the same selector) approves token #0 |
 | `setApprovalForAll(op, true)` | the operator is pinned `operator` (false, a revoke, always) |
 | Permit2 `approve`, `permit` as a transaction | only an amount of 0: RektBull's pages never give a permit or a Permit2 allowance |
 | `eth_sendTransaction`'s network fee | a gas limit of at most 10,000,000; a priority fee no more than the most fee per gas; gas limit (1,000,000 when the page sets none, which the wallet then estimates) × most fee per gas at most the chain's `gasCapWei` |
 | Permit2 `transferFrom`, NFT transfers, ERC-777 `send` and `authorizeOperator`, `transferAndCall` | never |
-| `transfer`, `transferFrom` | the recipient is the user, a pinned payee, or a deposit address the page checked against the pinned xpub |
+| `transfer`, `transferFrom` | the recipient is the user or a pinned payee |
 | native value | to a pinned contract, a payee or the user |
 | contract creation, `eth_sign`, `eth_signTransaction` | never |
 | `wallet_sendCalls` | its chain is the wallet's chain, and every call passes |
@@ -149,8 +149,7 @@ A page tells the guard what the user chose, from the page's own form and never f
 (`RBGuard.expect(kind, value)`):
 
 - `agent`: a trading key the page generated for Hyperliquid or Aster, or the throwaway address it uses to revoke one.
-- `wallet`: a Safe address the user typed. A deposit address, accepted only once it derives from the pinned xpub at
-  the index the invoice names (`RBGuard.expectDeposit(address, index)`; `send.index` on an invoice).
+- `wallet`: a Safe address the user typed.
 - `order` (once, for 10 minutes): the CoW order (`public/cow.js`: the token, the amount sold, the least bought and the
   appData the user saw) or Polymarket order (`public/predictions*.js`: the outcome, side, dollars or shares, price) the
   user chose; the signed order must be it.
@@ -201,9 +200,6 @@ of its own, pinned here, and the guard requires it (audit GD-6; it needs a new K
 - **Which Relay claim the admin signs.** The fee wallet signs only a 32-byte hash on the admin page, but the hash is
   the API's: which claim (and so which recipient) it is, the page doesn't check against Relay.
 - **Polymarket orders' maker for a Deposit Wallet:** the wallet's address isn't derived in the browser.
-- **Whose deposit address it is.** A deposit address must derive from the pinned xpub, so the money only ever goes to
-  RektBull's own deposit addresses; but the index comes from the invoice, so a compromised API could name another
-  account's address and that account would be credited. Nothing leaves RektBull; the user would ask support for the credit.
 - **The Telegram Mini App's script** (`/tg`): Telegram's own script, from telegram.org with no integrity check, runs on
   that page before the guard, on the same origin as every signing page, so it could reach what they keep in the
   browser (the manual Hyperliquid and Aster trading keys, the saved tip). Open (audit GD-14): the fix is the Mini App on

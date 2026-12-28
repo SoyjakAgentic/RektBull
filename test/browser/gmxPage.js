@@ -14,7 +14,7 @@ const { ethers } = require('ethers');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const RECEIVER = '0x' + 'b1'.repeat(20);
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10' });
 
 (async () => {
   const db = require('../../src/config/db');

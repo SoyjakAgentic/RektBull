@@ -9,7 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '' });
 const explorer = require('../src/providers/explorer');
 const rpc = require('../src/providers/rpc');
 const ls = require('../src/services/launchSafety');
@@ -184,14 +184,11 @@ test('a funding read that failed further back on a trace is a part not checked, 
   assert.equal(r.deployer_linked.length, 0);
 });
 
-test('the paid route: validated before any charge; needs a way to pay', async () => {
+test('no paid launch check: the route is gone (the check runs before a buy, and for Launch Safety, free)', async () => {
   const server = require('../src/app').createApp().listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    const post = body => fetch(base + '/v1/launch/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    assert.equal((await post({ chain: 'base', token: '0x1' })).status, 400);
-    const r = await post({ chain: 'base', token: T });
-    assert.equal(r.status, 402);
-    assert.match((await r.json()).message, /Launch check costs \$0\.50/);
+    const r = await fetch(base + '/v1/launch/check', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chain: 'base', token: T }) });
+    assert.equal(r.status, 404);
   } finally { server.close(); }
 });

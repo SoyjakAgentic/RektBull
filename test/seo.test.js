@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test', OPERATOR_NAME: 'Test Operator Ltd', PRIVACY_CONTACT: 'hello@rektbull.test', SAME_AS: 'https://x.com/rektbull, not-a-url' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test', OPERATOR_NAME: 'Test Operator Ltd', PRIVACY_CONTACT: 'hello@rektbull.test', SAME_AS: 'https://x.com/rektbull, not-a-url' });
 const seo = require('../src/pages/seo');
 const glance = require('../src/pages/glance');
 

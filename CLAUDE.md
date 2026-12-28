@@ -1,11 +1,10 @@
 # RektBull: working rules
 
-- **Crypto payments only.** No card processors (no Stripe). Rails: x402 (USDC on
-  Base), USDT/USDC credit top-ups, NOWPayments' hosted crypto checkout (no card
-  or fiat options), prepaid passes, and in-kind fees on claims,
-  yield moves, four.meme curve buys paid in BNB and Solana trades paid in SOL
-  (a share of what's claimed, moved, spent or sold, in a plain transfer the
-  user signs next to it; see docs/PAYMENTS.md), and a Hyperliquid builder
+- **Crypto payments only, and only fees.** No card processors (no Stripe). RektBull sells nothing (the owner,
+  26 December 2026): no plans, passes, credits, top-ups or paid checks; its checks, agents and AI forecasts are free.
+  It's paid by fees on results (docs/PAYMENTS.md): in-kind fees on claims (one rate for everyone), four.meme curve
+  buys paid in BNB and Solana trades paid in SOL (a share of what's claimed, spent or sold, in a plain transfer the
+  user signs next to it), and a Hyperliquid builder
   code on perps (docs/HYPERLIQUID.md): the user signs `approveBuilderFee`
   once, a most-per-fill rate for RektBull's builder address, and Hyperliquid
   takes the fee (`HL_BUILDER_FEE_TENTHS_BPS`, 0.025% by default) from fills
@@ -16,8 +15,8 @@
   `HL_AUTO_PROFIT_CLOSE_FEE_TENTHS_BPS` (0.10%) to close at a profit, nothing at a loss, accepted only from the
   trade service itself. That is a capped fee-on-fill permission, not a token approval and not
   a recurring pull: nothing is taken unless an order the user or their agent
-  placed fills. Approving Hyperliquid automatic trading costs nothing more: no AI credits for its agent key
-  (docs/HYPERLIQUID.md, "No charge for the key"). Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
+  placed fills. Approving Hyperliquid automatic trading costs nothing more (docs/HYPERLIQUID.md, "No charge for the
+  key"). Aster perps carry Aster Code the same way (docs/ASTER.md): the user's wallet signs `ApproveBuilder`
   once for RektBull's builder at `ASTER_BUILDER_FEE_RATE` (0.025% by default), taken by Aster from fills only; the
   manual trading key lives in the user's browser (never withdrawals). A trade RektBull decides on Aster (copy trading)
   carries `ASTER_AUTO_FEE_RATE` (0.05%) to open and `ASTER_AUTO_PROFIT_CLOSE_FEE_RATE` (0.10%) to close at a profit,
@@ -42,9 +41,8 @@
   entry) and automatic copies of a followed Polymarket trader (docs/POLYMARKET.md, "Copy trading"; buys and sales)
   carry a second builder code instead once it's set, `POLYMARKET_AI_BUILDER_CODE` (1% taker, 0.5%
   maker by default), charged by Polymarket on fills only; until then they carry the main code. One-tap copies the
-  user's wallet signs carry the main code. Acting on a Polymarket AI proposal costs $0.25 of
-  Safety Pro AI credits; automatic entries also cost 1% of what fills (at least $0.25) in AI credits; copies cost no
-  AI credits. Meme coin picks
+  user's wallet signs carry the main code. The AI forecasts and proposals are free (docs/AI_PROPOSALS.md): the AI
+  builder code on fills pays for them, and the forecasts run only while an admin switches them on. Meme coin picks
   are free (docs/MEME_PROPOSALS.md): the trade's 1% fee pays for them. Cross-chain swaps (docs/CROSSCHAIN.md) carry
   `CROSSCHAIN_FEE_BPS` (0.5%) on top of the provider's own, shown in every quote (a quote without it is refused):
   through Relay (first) an app fee, a balance at Relay that only the fee wallet's own signature claims, to itself;
@@ -54,13 +52,12 @@
   as a message, carry the Trade desk's `SWAP_FEE_BPS` (1%) as a CoW partner fee in the order's appData, taken by CoW
   only on a fill and paid out weekly in WETH on Ethereum (CoW DAO keeps 25%); the order pays only the user's own wallet,
   and the only approval is to CoW's vault relayer, for exactly what's sold. RektBull Points (docs/POINTS.md),
-  a rebate of trading fees capped at 600,000,000 points (60% of the 1,000,000,000 total supply), can buy prepaid
-  passes. Referrals (docs/REFERRALS.md): for 12 months after a sign-up, of each fee RektBull earns
+  a rebate of trading fees capped at 600,000,000 points (60% of the 1,000,000,000 total supply), are held until the
+  token launch; nothing is sold for them. Referrals (docs/REFERRALS.md): for 12 months after a sign-up, of each fee RektBull earns
   from the referred user, the referrer gets 30% in cash and 10% in Points and the referred user 10% in cash and 20% in
   Points (instead of the usual rebate); one level only; never more than the fee RektBull earned. No recurring pulls and no token approvals asked of users for billing.
 - **Never hold user funds or user keys.** Agents may prepare transactions; the
-  user signs. Deposit addresses derive from `CRYPTO_DEPOSIT_XPUB` (public); the
-  server must never receive an xprv or mnemonic.
+  user signs. The server must never receive an xprv or mnemonic.
 - **Automatic trading uses session keys only** (docs/SESSION_KEYS.md): a
   limited, expiring, revocable permission the user signs. Its limits must be
   enforced onchain; no permission may allow transfers to any address but the
@@ -163,7 +160,7 @@
   per-order and 24-hour limits and region are enforced by `src/polymarket/auto.js`, **not onchain**, and
   the page must say so, and the term, and that the most a user can lose is their Polymarket wallet. It
   buys from researched AI forecasts, fill-and-kill at no worse than the forecast's limit; stopping
-  is never blocked. Its fee is charged to AI credits only on a fill. **Widened by the owner to copy trading
+  is never blocked. **Widened by the owner to copy trading
   (3 December 2026)** (`src/polymarket/copy.js`): it also copies a Polymarket trader the user follows and chose
   to copy automatically: fill-and-kill buys at no more than the trader's price plus the user's limit, within the
   same limits, and, to follow the trader's exits (if the user chose to), fill-and-kill sales of only what copying
@@ -231,11 +228,10 @@
   that someone with both RektBull keys could spend the budget, within its limits, in pools they set up: **the most a
   user can lose is the budget**; and that which coins pass the checks, which wallets are copied, and when to sell are
   the trade service's rules, not the contract's.
-- **Charge only for work delivered.** Every paid run goes through
-  `src/payments/gate.js`: validate input before charging, refund credits and
-  free uses on failure, settle x402 only after the run succeeds. In-kind fees
-  are a share of what a simulated claim delivers or a move moves, bundled with
-  it so they're paid only if it works (where the wallet can bundle).
+- **Charge only for work delivered.** Fees are taken only from results: a share of what a simulated claim delivers,
+  or of an order that fills, bundled with the claim or trade so they're paid only if it works (where the wallet can
+  bundle). Nothing is paid in advance, so nothing is refunded. The free-use limits (`payments/freeLimits.js`) are rate
+  limits, not payment.
 - **Free data plans first.** Every external data call goes through
   `providers/usage.track()` and, where it can be reused, `lib/cache.cached()`.
   Add new providers the same way, with a fallback where one exists.

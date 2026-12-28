@@ -53,10 +53,10 @@
       <div class="wrap">
         <div class="head">
           <div><span class="eyebrow">Desks</span><h2>Check it, trade it, <em>find what's yours</em></h2></div>
-          <div><p>Each desk starts with a free check. You pay only when RektBull does real work for you, and only if it works.</p><a class="btn" href="#pricing">See what it costs<span class="disc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span></a></div>
+          <div><p>Checks, alerts and agents are free. You pay a fee only when a trade or a claim goes through.</p><a class="btn" href="#pricing">See what it costs<span class="disc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span></a></div>
         </div>
         <div class="cards">
-          <a class="tile lead" href="/safety"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 6v6c0 4.6-3.3 8-8 9-4.7-1-8-4.4-8-9V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><h3>Safety</h3><p>Check a token before you buy it: can it be sold, what it taxes, what its owner can do. Clean up what apps can still take from your wallet.</p><span class="price" id="p-safety"></span></a>
+          <a class="tile lead" href="/safety"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 6v6c0 4.6-3.3 8-8 9-4.7-1-8-4.4-8-9V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><h3>Alerts</h3><p>Your agents watch the coins and positions you hold, and tell you by Telegram, email or browser when something changes, with the source of every fact.</p><span class="price">Free</span></a>
           <a class="tile" href="/find"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8.5 9.5h3.75a1.25 1.25 0 0 1 0 2.5h-2.5a1.25 1.25 0 0 0 0 2.5h3.75"/></svg></span><h3>Find money</h3><p>Airdrops and rewards you haven't claimed, verified onchain.</p><span class="price" id="p-find"></span></a>
           <!--svc:trade--><a class="tile" href="/trade"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16M7 20l-3-3M7 20l3-3M17 20V4M17 4l-3 3M17 4l3 3"/></svg></span><span class="badge" id="b-trade" hidden>Opening soon</span><h3>Trade</h3><p>Every token checked before you buy. Sign each trade yourself, or let RektBull trade inside limits your wallet writes onchain.</p><span class="price" id="p-trade"></span></a><!--/svc:trade-->
         </div>
@@ -78,22 +78,19 @@
 
     <section class="band" id="pricing">
       <div class="wrap">
-        <div class="head center"><span class="eyebrow">Pricing</span><h2>Free to check. <em>Pay for work that's done.</em></h2><p>A run that fails is given back. Nothing renews automatically, and RektBull never asks your wallet for a spending approval to bill you.</p></div>
+        <div class="head center"><span class="eyebrow">Pricing</span><h2>Free to check. <em>Fees only on results.</em></h2><p>No subscriptions and nothing to top up. RektBull never asks your wallet for a spending approval to bill you.</p></div>
         <div class="plans" id="plans">
           <div class="tier"><div class="top"><h3>Free</h3><p class="for">For anyone checking a wallet or a token.</p><div class="amount">$0</div></div>
-            <ul><li>Token checks with your free points, and the airdrop and rewards check</li><li id="pr-points">Free points every month when you sign in with your wallet</li><li id="pr-points-use">A quick check is 1 point</li></ul></div>
-          <div class="tier pro"><div class="top"><h3>Safety Pro</h3><p class="for">For tokens you want watched every day.</p><div class="amount" id="pr-pro">Safety Pro</div></div>
-            <ul><li>Every Safety check (fair use)</li><li id="pr-reports">An AI allowance every 30 days for AI runs, such as token reports</li><li>The Token Watch and Launch Safety agents, with Telegram, email and browser alerts</li><li id="pr-pro-claim" hidden></li></ul></div>
+            <ul><li>The token check before every trade, and the airdrop and rewards check</li><li>Every AI agent, with Telegram, email and browser alerts</li><li>Signing in with your wallet costs nothing and moves nothing</li></ul></div>
           <div class="tier"><div class="top"><h3>Fees on results</h3><p class="for">Only when RektBull moves money for you.</p><div class="amount" id="pr-claim">%</div></div>
             <ul><li>Paid in the claimed tokens, in a transfer you sign with the claim</li><li id="pr-trade">A fee on each trade, set and capped onchain by the Trade Router</li><li>Claiming on the project's own site is always free</li></ul></div>
         </div>
-        <div class="pay"><span>USDT or USDC on Ethereum, Base or BNB Chain</span><span>Many other coins through NOWPayments</span><span>Bots: x402, USDC on Base</span></div>
       </div>
     </section>
 
     <section class="band night">
       <div class="wrap">
-        <div class="head"><div><span class="eyebrow">Why RektBull</span><h2>Built to stay on your side</h2></div><div><p>Rankings and ads didn't pay for the last big dapp radar. RektBull is paid for checks that protect, find or save money, so its job is the same as yours.</p></div></div>
+        <div class="head"><div><span class="eyebrow">Why RektBull</span><h2>Built to stay on your side</h2></div><div><p>Rankings and ads didn't pay for the last big dapp radar. RektBull is paid only by fees on trades and claims that go through, so its job is the same as yours.</p></div></div>
         <div class="principles">
           <div class="principle"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></span><h3>Your wallet signs everything</h3><p>RektBull prepares transactions and shows what each one does. It never holds your funds or keys, and automatic trading can only work inside limits enforced onchain.</p></div>
           <div class="principle"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.5 1.5M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"/></svg></span><h3>Every finding names its source</h3><p>A check that couldn't run says why. Nothing found means nothing in those sources, not nothing anywhere.</p></div>
@@ -110,12 +107,11 @@
           <div class="side-card"><h3>Something else?</h3><p>The privacy page says what RektBull keeps, why, and how to reach the people who run it.</p><a class="btn dark" href="/privacy">Read the privacy page<span class="disc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></span></a></div>
         </div>
         <div class="qs">
-          <details open><summary>Does RektBull ever hold my funds or keys?</summary><p>No. RektBull prepares transactions and your wallet signs them. It never asks for a seed phrase or a private key, and paying for RektBull never needs a token approval.</p></details>
+          <details open><summary>Does RektBull ever hold my funds or keys?</summary><p>No. RektBull prepares transactions and your wallet signs them. It never asks for a seed phrase or a private key, and its fees never need a token approval.</p></details>
           <details><summary>Can RektBull trade with my money?</summary><p>Only if you give it a limited permission from your wallet: a most-per-trade and most-per-day that your wallet writes into the Trade Router, for up to 30 days. Trades can only go back into your wallet, never anywhere else, and you can revoke the permission at any time. Without it, you sign every trade yourself.</p></details>
           <details><summary>Why is the claim fee a share of the tokens?</summary><p>New airdrops often have no price yet. The fee is a share of what arrives, in a transfer you sign with the claim, so you only pay if the claim works. Claiming on the project's own site is always free.</p></details>
           <details><summary>Which chains does it read?</summary><p>Ethereum, Base, Arbitrum, Optimism, Polygon and BNB Chain for wallets, and Solana for token checks. A chain that couldn't be read is named, never treated as empty.</p></details>
           <details><summary>Is this financial advice?</summary><p>No. It's an automated check of known patterns. It never recommends a vote or a trade, and a clean result is not proof that something is safe.</p></details>
-          <details><summary>What happens if a check fails?</summary><p>You aren't charged. Credits and free points come back, and x402 payments settle only after a run succeeds.</p></details>
         </div>
       </div>
     </section>
