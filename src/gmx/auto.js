@@ -594,6 +594,26 @@ async function leftOfCopy(row, g) {
   if (others.some(o => !o.order_key)) return { wait: 'another copy\'s order for this position is still being placed' };
   const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key), head });
   if (red.wait) return { wait: red.wait };
+  // Another copy's stop-loss given up on unresolved may own a stop-loss GMX held (#265 review 7): one that executed is
+  // that copy's reduction, not this one's. An executed decrease whose order no row knows is looked up: created by one of
+  // the account's keys, it can only be such a stop-loss, so it isn't counted here. (This copy's own unresolved one, if
+  // any, keeps every such decrease counted as this copy's: it can't be told whose.)
+  const { rows: [lost] } = await db.query(
+    `SELECT min(created_at) AS at, bool_or(close_of = $4) AS own FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'stop'
+       AND order_key IS NULL AND status = 'failed' AND stop_unresolved`, [row.account_id, row.market, row.is_long, open.id]);
+  if (lost?.at && !lost.own) {
+    const { rows: known } = await db.query(`SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE account_id = $1 AND order_key IS NOT NULL`, [row.account_id]);
+    const { rows: subs } = await db.query(`SELECT lower(subaccount) AS s FROM gmx_auto_grants WHERE account_id = $1 AND subaccount IS NOT NULL`, [row.account_id]);
+    const back = Math.ceil((Date.now() - new Date(lost.at).getTime()) / 250) + 240;
+    const theirs = new Set();
+    for (const c of red.changes) {
+      if (!c.key || known.some(x => x.k === c.key)) continue;
+      let by;
+      try { by = await chain.createdBy(g.wallet, c.key, { fromBlock: Math.max(0, head - back), toBlock: head }); } catch (err) { return { wait: `who created a decrease of this position couldn't be read (${String(err.message).slice(0, 100)})` }; }
+      if (by && subs.some(x => x.s === by.from)) theirs.add(c.id);
+    }
+    red.changes = red.changes.filter(c => !theirs.has(c.id));
+  }
   // A reduction that isn't another copy's own order (by hand, a liquidation) is counted as copies' at most once in all:
   // what other copies' closes already counted as theirs is left out here, or two copies would each take the same cut
   // and close too little between them (and cancel their stop-losses with copied exposure still open).
@@ -942,7 +962,7 @@ async function readBack(row) {
     if (row.kind === 'stop' && (row.nonce_gone_at || age > STOP_UNRESOLVED_MS)) return stopUnknown(row);
     return { id: row.id, status: 'sent' };
   }
-  if (Number(receipt.status) !== 1) return row.kind === 'stop' ? stopAgain(row, 'its transaction was refused onchain') : fail(row, 'Not sent: the transaction was refused onchain.');
+  if (Number(receipt.status) !== 1) return row.kind === 'stop' ? stopAgain(row, 'its transaction was refused onchain', g) : fail(row, 'Not sent: the transaction was refused onchain.');
   const block = Number(BigInt(receipt.blockNumber));
   if (row.mined_block === null || row.mined_block === undefined) await db.query('UPDATE gmx_auto_intents SET mined_block = $2 WHERE id = $1 AND mined_block IS NULL', [row.id, block]);
   if (row.kind === 'cancel') {
@@ -1037,8 +1057,13 @@ async function takenNonce(row, g) {
     if (!(used > Number(row.nonce))) return unsure();
     held = await chain.orders(g.wallet, { block: at });
   } catch { return unsure(); }
+  // Any stop-loss of that position GMX holds that GMX last changed since this row was made (one it placed is no older),
+  // whatever automatic receiver it names (one set before a change of GMX_AUTO_UI_FEE_RECEIVER is still the key's), but
+  // not the user's own through RektBull (the manual receiver): which of them, if any, is this one's is told by who
+  // created it, below (#265 review 7).
+  const since = Math.floor(new Date(row.created_at).getTime() / 1000) - 60;
   const mine = held.filter(o => o.order_type === C.ORDER_TYPE.StopLossDecrease && o.market === lower(row.market) && o.is_long === row.is_long
-    && o.collateral_token === lower(C.ADDRESSES.usdc) && o.ui_fee_receiver === lower(env.gmxAutoUiFeeReceiver));
+    && o.collateral_token === lower(C.ADDRESSES.usdc) && o.ui_fee_receiver !== lower(env.gmxUiFeeReceiver) && !(Number(o.updated_at) < since));
   if (mine.length) {
     const { rows: known } = await db.query(
       `SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE order_key IS NOT NULL AND account_id = $1 AND kind IN ('stop', 'cancel')`, [row.account_id]);
@@ -1053,26 +1078,28 @@ async function takenNonce(row, g) {
            AND (status IN ('sending', 'sent') OR (status = 'queued' AND nonce IS NOT NULL)
              OR (status = 'failed' AND (mined_block IS NOT NULL OR stop_unresolved))) LIMIT 1`,
         [row.account_id, row.id, row.market, row.is_long]);
-      if (other || lost.length > 1) return unsure(); // can't tell which is this one's
       // Only an order the transaction that took this one's nonce created, signed by the key: one the user placed
-      // themselves naming the automatic receiver (on another site) is never taken as the copy's (#265 review 5).
-      let by;
-      try {
-        // Arbitrum makes at most four blocks a second: this reaches back past when the row was made, so before its
-        // first signing (a later send moves sent_at, not the block that may hold its order) (#265 review 6).
-        const back = Math.ceil((Date.now() - new Date(row.created_at).getTime()) / 250) + 240;
-        by = await chain.createdBy(g.wallet, lost[0].key, { fromBlock: Math.max(0, at - back), toBlock: at });
-      } catch { return unsure(); }
-      // No creation log found for an order GMX holds is no proof it isn't this one's: never signed again on that, only
-      // on proof another made it (#265 review 6).
-      if (!by) return unsure();
-      if (by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, lost[0].key, null, by.tx_hash);
+      // themselves naming the automatic receiver (on another site) is never taken as the copy's (#265 review 5). Each
+      // one is looked up: the one this nonce created is this one's, whatever else GMX holds (#265 review 7).
+      // Arbitrum makes at most four blocks a second: this reaches back past when the row was made, so before its first
+      // signing (a later send moves sent_at, not the block that may hold its order) (#265 review 6).
+      const back = Math.ceil((Date.now() - new Date(row.created_at).getTime()) / 250) + 240;
+      const found = [];
+      for (const o of lost) {
+        let by;
+        try { by = await chain.createdBy(g.wallet, o.key, { fromBlock: Math.max(0, at - back), toBlock: at }); } catch { return unsure(); }
+        if (by && by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, o.key, null, by.tx_hash);
+        found.push(by);
+      }
+      // Another copy's that could own one (can't tell which), or one whose creation log isn't found (no proof it isn't
+      // this one's: never signed again on that, only on proof another made each, #265 review 6).
+      if (other || found.some(by => !by)) return unsure();
     }
   }
   const { rows: [r] } = await db.query(
     `UPDATE gmx_auto_intents SET nonce_gone_at = COALESCE(nonce_gone_at, now()) WHERE id = $1 RETURNING nonce_gone_at < now() - ($2 || ' milliseconds')::interval AS long`,
     [row.id, String(NEVER_MINED_MS)]);
-  return r?.long ? stopAgain(row, 'another transaction of the key took its place') : sent;
+  return r?.long ? stopAgain(row, 'another transaction of the key took its place', g) : sent;
 }
 
 /**
@@ -1080,9 +1107,16 @@ async function takenNonce(row, g) {
  * created an order, so there's never a second one): queued again to be built and signed afresh, as its next attempt's
  * intent, while the copy is open (#260 review). After STOP_ATTEMPTS, the user is told to set one.
  */
-async function stopAgain(row, why) {
+async function stopAgain(row, why, g) {
   if (await copyClosed(row.close_of)) return fail(row, 'Not placed: the copy was already closed.');
   if (Number(row.attempt) >= STOP_ATTEMPTS) {
+    // Given up with its day's hold on new copies only while there's still something of the copy to protect: closed
+    // meanwhile (by the user, or GMX), it fails without the hold; a read that fails or waits leaves it for the next pass
+    // (#265 review 7).
+    let left;
+    try { left = await leftOfCopy(row, g); } catch { return { id: row.id, status: 'sent' }; }
+    if (left.none) return fail(row, `Not placed: ${why}, ${STOP_ATTEMPTS + 1} times, and nothing of the copy is left to protect (${left.none}).`);
+    if (!left.size) return { id: row.id, status: 'sent' };
     return fail(row, `Not placed: ${why}, ${STOP_ATTEMPTS + 1} times. Set a stop-loss on the GMX page: no new copy is opened for ${STOP_GAVE_UP_HOLD_MS / 3600000} hours, unless copying closes this one first (when the trader closes, or you stop copying with a close).`, 'failed', { gaveUp: true });
   }
   const error = `Waiting: placed again, as ${why}.`;
@@ -1256,6 +1290,13 @@ async function tick() {
       for (const r of stuck) {
         try {
           if (r.subaccount && await recover(r, r)) continue;
+          // A stop-loss is still needed (its copy may be open): queued again under the same intent, which the signing
+          // service signed nothing for, to be built and signed afresh, with its give-up and hold as any other's
+          // (#265 review 7). Anything else is failed, never signed afresh.
+          if (r.kind === 'stop') {
+            await db.query(`UPDATE gmx_auto_intents SET status = 'queued', unanswered_at = NULL, tried_at = now(), error = 'Waiting: the trade service stopped while it was being signed; placed again.' WHERE id = $1 AND status = 'sending'`, [r.id]);
+            continue;
+          }
           await db.query(`UPDATE gmx_auto_intents SET status = 'failed', error = 'Not sent: the trade service stopped while it was being signed.', charged = NULL, finished_at = now()
                           WHERE id = $1 AND status = 'sending'`, [r.id]);
         } catch (err) {
@@ -1338,5 +1379,5 @@ function allowances(account, body = {}) {
 
 module.exports = {
   status, whyOff, prepare, signTerms, activate, stop, overview, funds, allowances, queueSignals, queueRecent, queueHl, liveGrant, tick, execute, readBack, cleanup, end,
-  approval, AutoRefused, _internals: { checkLimits, createdKey, reasonOf, reducedSince, positionDecrease, EVENT_LOG1, EVENT_LOG2, EV, pad32, DATA },
+  approval, AutoRefused, _internals: { checkLimits, createdKey, reasonOf, reducedSince, leftOfCopy, positionDecrease, EVENT_LOG1, EVENT_LOG2, EV, pad32, DATA },
 };

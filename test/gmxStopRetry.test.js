@@ -7,6 +7,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const T = require('./helpers/gmxAudit2').install();
 const DB = process.env.TEST_DATABASE_URL;
 const skip = !DB && 'set TEST_DATABASE_URL to run';
@@ -212,6 +213,7 @@ test('#265 review: a retry still in flight no longer holds opens once copying cl
 function heldStop(key, by) {
   const o = T.order(key);
   o.order.addresses.uiFeeReceiver = T.AUTO_FEE;
+  o.order.numbers.updatedAtTime = BigInt(Math.floor(Date.now() / 1000)); // placed now, as GMX records it
   if (by) createdIn(key, by.tx_hash);
   return o;
 }
@@ -649,4 +651,85 @@ test('#265 review 6: its creation log is looked for back to before its first sig
     const r = await T.intent(stop.id);
     assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', KEY, stop.tx_hash]);
   } finally { node.head = Math.max(node.head, head); reset5(); }
+});
+
+/* CodeRabbit's seventh review of #265 (6532262992). */
+
+test('#265 review 7: a last refused attempt for a position already closed by hand fails without holding new copies', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const { stop } = await copyWithStop();
+  await db.query(`UPDATE gmx_auto_intents SET attempt = 3 WHERE id = $1`, [stop.id]);
+  chainState.positions = []; // closed on the GMX page: copying has no close record of it
+  refuse();
+  await auto.tick();
+  const r = await T.intent(stop.id);
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /4 times, and nothing of the copy is left to protect \(the position is already closed\)/);
+  assert.equal(r.stop_gave_up_at, null, 'no hold on new copies');
+  assert.equal((await openAgain()).sent, true);
+});
+
+test('#265 review 7: a taken nonce adopts the key\'s stop-loss naming an automatic receiver set before, and picks it out from the user\'s own', { skip }, async () => {
+  const { auto, db, chainState, node, U } = T;
+  const stop = await takenStop();
+  const OURS = '0x' + 'f5'.repeat(32); const THEIRS = '0x' + 'f6'.repeat(32);
+  try {
+    const old = heldStop(OURS, stop);
+    old.order.addresses.uiFeeReceiver = '0x' + '5e'.repeat(20); // the automatic receiver before a change
+    // The user's own stop-loss placed on another site since, naming the automatic receiver.
+    chainState.orders = [heldStop(THEIRS), old];
+    createdIn(THEIRS, '0x' + '72'.repeat(32));
+    node.txs['0x' + '72'.repeat(32)] = { hash: '0x' + '72'.repeat(32), from: U, nonce: '0x0' };
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', OURS, stop.tx_hash]);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset5(); }
+});
+
+test('#265 review 7: a stop-loss left sending when the trade service stopped, with nothing signed, is placed again, not dropped', { skip }, async () => {
+  const { auto, db, signer } = T;
+  const { stop } = await copyWithStop();
+  refuse();
+  await auto.tick();
+  assert.equal((await T.intent(stop.id)).status, 'queued');
+  // Claimed for its next attempt, then the service stopped before the signing service kept anything for it.
+  await db.query(`UPDATE gmx_auto_intents SET status = 'sending', nonce = 7, tried_at = now() - interval '10 minutes' WHERE id = $1`, [stop.id]);
+  await auto.tick();
+  let r = await T.intent(stop.id);
+  assert.equal(r.status, 'queued', r.error);
+  assert.match(r.error, /placed again/);
+  await T.ready();
+  await auto.tick();
+  r = await T.intent(stop.id);
+  assert.equal(r.status, 'sent', r.error);
+  assert.ok(signer.signed.some(x => x.intent === `gmx:${stop.id}:1`), 'signed under its attempt\'s intent');
+});
+
+test('#265 review 7: a decrease another copy\'s unresolved stop-loss made (created by the account\'s key) isn\'t counted against this copy', { skip }, async () => {
+  const { db, chainState, node, squid, position, e30, ethers } = T;
+  const { acct, open: queued } = await copyWithStop();
+  const open = await T.intent(queued.id); // as executed: its fill
+  // A second copy of the same position, its stop-loss given up on unresolved; GMX held it after all, and it executed.
+  const { rows: [b] } = await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status, exec_block, filled_usd, finished_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'open', size_usd, source, follow_id, 'done', exec_block, filled_usd, now() FROM gmx_auto_intents WHERE id = $1 RETURNING *`, [open.id]);
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, error, finished_at, stop_gave_up_at, stop_unresolved)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, 5, source, follow_id, $2, 'failed', '0x' || repeat('d6', 32), 996, 'Not known: …', now(), now(), true
+       FROM gmx_auto_intents WHERE id = $1`, [open.id, b.id]);
+  const K = '0x' + 'e7'.repeat(32); const TX = '0x' + '73'.repeat(32);
+  node.head += 4; squid.height = node.head;
+  squid.changes.push({ id: 'b-stop', orderKey: K, sizeDeltaUsd: String(BigInt(Math.round(Number(b.filled_usd))) * e30), block: node.head - 1 });
+  createdIn(K, TX);
+  node.txs[TX] = { hash: TX, from: T.SUB, nonce: '0x3e4' };
+  chainState.positions = [position({ sizeUsd: BigInt(Math.round(Number(open.filled_usd))) * e30 })];
+  const { rows: [g] } = await db.query('SELECT * FROM gmx_auto_grants WHERE account_id = $1', [acct.id]);
+  try {
+    const left = await T.auto._internals.leftOfCopy({ id: crypto.randomUUID(), kind: 'close', close_of: open.id, account_id: acct.id, market: open.market, is_long: open.is_long }, g);
+    assert.equal(left.none, undefined, JSON.stringify(left));
+    assert.deepEqual(left.charged, [], 'that decrease is the other copy\'s');
+    assert.equal(left.size, Math.floor(Number(open.filled_usd) * 1e6) / 1e6);
+  } finally { squid.changes = squid.changes.filter(c => c.id !== 'b-stop'); }
 });

@@ -252,16 +252,16 @@ by the signing service, which builds every transaction itself from what the trad
   no condition on the position, so a stop-loss signed and then mined after the user closed and reopened that same
   position in the seconds between (by hand, or on another site) rests on the new one, at the copy's size, until the
   trade service's next read finds the copy closed and cancels it (a fill before that is the one gap left);
-- a **cancel** of one of the account's open automatic orders (never the user's own: an order is automatic by naming
-  `GMX_AUTO_UI_FEE_RECEIVER`, so nothing is signed while that's the same as `GMX_UI_FEE_RECEIVER`, the receiver the
-  user's own orders name; the order is looked for page by page until found), and only one that a stop-loss this
-  service signed for that account created (with any of its keys for it, so a grant that replaced another cancels its
+- a **cancel** of one of the account's open automatic stop-losses (never the user's own; the order is looked for page
+  by page until found), and only one that a stop-loss this service signed for that account created (with any of its keys for it, so a grant that replaced another cancels its
   predecessor's): the cancel names that transaction (`order_tx`), which must be one of its own signatures and whose
   receipt (or, with none served, that transaction's own block's logs) must show GMX creating that order for the account;
   one not seen mined yet is asked for again later. GMX lets whoever places an
   order name its UI fee receiver, so a user could name the automatic one on another site; the receiver alone isn't
-  proof. That holds whatever the receivers are set to, so nothing at all is signed while the two are the same (closes and
-  stop-losses included): set them apart, and the queued work resumes;
+  proof, and isn't needed: a cancel is signed whatever receiver the order names, so a stop-loss placed before a change of
+  `GMX_AUTO_UI_FEE_RECEIVER` is still cancelled (#265 review 7). Every new order (an open, close or stop-loss) names
+  `GMX_AUTO_UI_FEE_RECEIVER`, so none is signed while that's the same as `GMX_UI_FEE_RECEIVER` (a misconfiguration:
+  automatic trading is shown off): set them apart, and the queued work resumes;
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
 Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
@@ -350,14 +350,16 @@ loses none):
   it, so a stop-loss is never placed twice: one whose own receipt was read before (its order's key recorded, the write
   after that interrupted) is placed with that key, and one seen mined without one waits for its receipt; otherwise its
   receipt is read again after the nonce; then GMX's own orders for the account (every page of them, up to a thousand),
-  at one block whose transaction count already shows the nonce used, where a stop-loss of the key's own (the automatic
-  fee receiver, that market, USDC and side) that no row tracks, and that GMX's OrderCreated log shows created by the
-  key's own transaction at this one's nonce (not the user's, even naming the automatic receiver, nor the key's at another
-  nonce; looked for back to before the row's first signing; a log that can't be read, or isn't found, leaves it
-  unresolved this pass: never signed again without proof another made it), is this one's, landed, and recorded as placed, with
+  at one block whose transaction count already shows the nonce used, where a stop-loss of that market, USDC and side
+  that no row tracks, last changed since the row was made, and not naming the manual receiver (whatever automatic
+  receiver it names, one set before a change included), and that GMX's OrderCreated log shows created by the key's own
+  transaction at this one's nonce (not the user's, even naming the automatic receiver, nor the key's at another nonce;
+  each such order is looked up, so the user's own beside it doesn't hide it; looked for back to before the row's first
+  signing; a log that can't be read, or isn't found, leaves it unresolved this pass: never signed again without proof
+  another made each), is this one's, landed, and recorded as placed, with
   its key and that transaction (what its cancel names) in the same write that marks it done (with another stop-loss of the account there whose order isn't known, being
   signed or sent, still being read back, mined with no order logged, or given up on unresolved (below, for as long as
-  it's so, not just its day's hold), or more than one such order, or GMX unread or behind, it waits: which is whose
+  it's so, not just its day's hold), or GMX unread or behind, it waits: which is whose
   can't be told, and one is never taken for another's); with none, it's signed again only once that has held for 15
   minutes of reads that all agree (`nonce_gone_at`, started over by any read that doesn't: a receipt or count read that
   fails, or a count that shows the nonce free again; a node behind would show its receipt by then). A wait that hasn't
@@ -368,7 +370,12 @@ loses none):
   shows none), it's still read back (and recorded as placed if it lands), and a retry of it holds new copies for a day
   after that, no longer. A stop-loss is signed again up to 3 more times, each as its own intent at the signing
   service (`gmx:<id>:<attempt>`, migration 116); one mined with no order logged isn't, as GMX might hold it after all.
-  After that the user is told to set one on the GMX page;
+  After that the user is told to set one on the GMX page, and the 24-hour hold starts, but only while something of the
+  copy is left to protect: closed meanwhile (by hand), it's failed without the hold; a position that can't be read
+  leaves it for the next pass (#265 review 7). One left `sending` when the trade service stopped, with nothing signed
+  for it, is queued again under the same intent, not dropped (#265 review 7). A decrease made by an order no row knows
+  that one of the account's keys created, while another copy's stop-loss is given up on unresolved, is that copy's, not
+  counted against this one's close (#265 review 7);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less
   whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a

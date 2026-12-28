@@ -283,7 +283,6 @@ async function sign(req, { now = Date.now() } = {}) {
     if (!KEY32.test(key)) no('cancel.order_key must be a GMX order key.', 'bad_request', 400);
     const created = String(req.cancel?.order_tx || '').toLowerCase();
     if (!KEY32.test(created)) no('cancel.order_tx must be the transaction that created the order.', 'bad_request', 400);
-    const receiver = autoReceiver();
     // Only an order a stop-loss this service signed for this account created (with any of its keys for it: a grant
     // replaced since cancels its predecessor's), as that transaction's receipt, or its block's logs, show (#265 review
     // 5): GMX lets whoever places an order name its UI fee receiver, so the user could place one of their own naming the
@@ -296,8 +295,10 @@ async function sign(req, { now = Date.now() } = {}) {
     if (!made) no('That transaction didn\'t create this order (GMX logged no such order in it).', 'no_order', 409);
     const ords = await chain.orders(account, { key }).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
     const ord = ords.find(x => String(x.key).toLowerCase() === key);
-    // Only an automatic order: the user's own orders (their stop-losses above all) are never cancelled by the key.
-    if (!ord || ord.ui_fee_receiver !== receiver) no('The account has no open automatic order with that key.', 'no_order', 409);
+    // That stop-loss, still open: its creation above is what makes it automatic, not the receiver it names (one placed
+    // before a change of GMX_AUTO_UI_FEE_RECEIVER, or while receivers are being set right, is still cancelled) (#265
+    // review 7). The user's own orders are never one of this service's stop-losses, so never cancelled by the key.
+    if (!ord || ord.order_type !== C.ORDER_TYPE.StopLossDecrease) no('The account has no open automatic stop-loss with that key.', 'no_order', 409);
     to = S.SUBACCOUNT_ROUTER; data = S.ROUTER.encodeFunctionData('cancelOrder', [key]);
   } else {
     value = big(req.sweep?.value, 'sweep.value');
