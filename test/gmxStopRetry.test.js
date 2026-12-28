@@ -250,3 +250,23 @@ test('#265 review: with another stop-loss of the account still being read back, 
     assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0);
   } finally { node.lagging = null; chainState.orders = []; }
 });
+
+test('#265 review: with an earlier stop-loss mined but logged no order (GMX may hold it), a taken nonce waits, never adopting it', { skip }, async () => {
+  const { auto, db, signer, node, chainState } = T;
+  const { stop } = await copyWithStop();
+  node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1);
+  node.lagging = new Set([stop.tx_hash]);
+  // An earlier copy's stop-loss in the same market and side: mined, GMX logged no order for it, so failed with no key.
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, status, tx_hash, nonce, mined_block, error, finished_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, 'failed', '0x' || repeat('d2', 32), 998, 900,
+       'Not placed: GMX logged no order for it.', now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+  chainState.orders = [heldStop('0x' + 'c6'.repeat(32))]; // that one's, perhaps
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours', nonce_gone_at = now() - interval '1 hour' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0);
+  } finally { node.lagging = null; chainState.orders = []; }
+});

@@ -971,8 +971,9 @@ async function readBack(row) {
  * A stop-loss whose nonce is used with no receipt for it: which transaction used it is established before it's signed
  * again, so it's never placed twice (#265 review). Its receipt is read again (mined after the first read: read back as
  * such next pass). Then GMX's own orders for the account: a stop-loss there of the key's own (the automatic fee receiver,
- * this market and side) that no row tracks is this one's, landed: recorded as placed. With another stop-loss of the
- * account there still being read back (no order key yet), or GMX unread, which it is can't be told: it waits. With none,
+ * this market, USDC and side) that no row tracks is this one's, landed: recorded as placed. With another stop-loss of the
+ * account there whose order isn't known (still being read back, or mined with no order logged, failed so though GMX may
+ * hold it), or more than one such order, or GMX unread, which is whose can't be told: it waits (it's never adopted wrong). With none,
  * it's signed again only once that has held NEVER_MINED_MS (nonce_gone_at: a node behind would show its receipt by then).
  */
 async function takenNonce(row, g) {
@@ -981,14 +982,17 @@ async function takenNonce(row, g) {
   let held;
   try { held = await chain.orders(g.wallet); } catch { return sent; }
   const mine = held.filter(o => o.order_type === C.ORDER_TYPE.StopLossDecrease && o.market === lower(row.market) && o.is_long === row.is_long
-    && o.ui_fee_receiver === lower(env.gmxAutoUiFeeReceiver));
+    && o.collateral_token === lower(C.ADDRESSES.usdc) && o.ui_fee_receiver === lower(env.gmxAutoUiFeeReceiver));
   if (mine.length) {
     const { rows: known } = await db.query(
       `SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE order_key IS NOT NULL AND account_id = $1 AND kind IN ('stop', 'cancel')`, [row.account_id]);
     const lost = mine.filter(o => !known.some(x => x.k === lower(o.key)));
     if (lost.length) {
+      // Any other stop-loss of the account there whose order isn't known could own it: one still being read back, or one
+      // mined that GMX logged no order for (failed so, though GMX may hold it after all).
       const { rows: [other] } = await db.query(
-        `SELECT 1 FROM gmx_auto_intents WHERE account_id = $1 AND kind = 'stop' AND id <> $2 AND market = $3 AND is_long = $4 AND status = 'sent' AND order_key IS NULL LIMIT 1`,
+        `SELECT 1 FROM gmx_auto_intents WHERE account_id = $1 AND kind = 'stop' AND id <> $2 AND market = $3 AND is_long = $4 AND order_key IS NULL
+           AND (status = 'sent' OR (status = 'failed' AND mined_block IS NOT NULL)) LIMIT 1`,
         [row.account_id, row.id, row.market, row.is_long]);
       if (other || lost.length > 1) return sent; // can't tell which is this one's yet
       await db.tx(async c => {

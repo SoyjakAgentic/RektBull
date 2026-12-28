@@ -336,9 +336,10 @@ loses none):
   not needed). One whose transaction can never place it (refused onchain, or another transaction of the key took its
   nonce: neither created an order) is built and signed again. A taken nonce first establishes which transaction used
   it, so a stop-loss is never placed twice: its receipt is read again after the nonce; then GMX's own orders for the
-  account, where a stop-loss of the key's own (the automatic fee receiver, that market and side) that no row tracks is
-  this one's, landed, and recorded as placed (with another stop-loss of the account there still being read back, or GMX
-  unread, it waits: which is whose can't be told); with none, it's signed again only once that has held for 15 minutes
+  account, where a stop-loss of the key's own (the automatic fee receiver, that market, USDC and side) that no row
+  tracks is this one's, landed, and recorded as placed (with another stop-loss of the account there whose order isn't
+  known, still being read back or mined with no order logged, or more than one such order, or GMX unread, it waits:
+  which is whose can't be told, and one is never taken for another's); with none, it's signed again only once that has held for 15 minutes
   (`nonce_gone_at`; a node behind would show its receipt by then), up to 3 more times, each as its own intent at the signing
   service (`gmx:<id>:<attempt>`, migration 116); one mined with no order logged isn't, as GMX might hold it after all.
   After that the user is told to set one on the GMX page;
