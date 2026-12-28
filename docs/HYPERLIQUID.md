@@ -260,8 +260,8 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   100 / leverage percent may never fire) is brought in to 90% of the way from
   the fill price to the liquidation price Hyperliquid shows for the position
   (`src/lib/liqStop.js`), here and when an open's exits are first placed,
-  rounded towards the entry and only strictly between the liquidation and the
-  entry, and the user is told; with no price tick between them, or that price
+  rounded towards the entry (the other way if that lands on the entry), and
+  only strictly between the liquidation and the entry, and the user is told; with no price tick between them, or that price
   unread (when an open's exits are first placed, it's read for at most 3
   seconds, and only for a stop-loss), it's placed as asked.
   RektBull's pause doesn't hold this up: it only protects a position. Nothing

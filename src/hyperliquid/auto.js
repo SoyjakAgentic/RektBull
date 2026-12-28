@@ -818,8 +818,10 @@ function exitOrders(intent, m, avgPx, sz, kinds = EXIT_KINDS(intent), { liq = nu
       // Rounded towards the entry, and placed only strictly inside the liquidation: with no tick between them, as asked,
       // and the user told so (#264 review).
       const asked = t;
-      const brought = H.formatPrice(inside, m.sz_decimals, isBuy ? 'up' : 'down');
-      if (liqStop.inside(brought, { entry: avgPx, liq, long: isBuy })) {
+      // Towards the entry first; if that lands on it, the other way, if that's still inside the liquidation.
+      const fits = px => liqStop.inside(px, { entry: avgPx, liq, long: isBuy });
+      const brought = [H.formatPrice(inside, m.sz_decimals, isBuy ? 'up' : 'down'), H.formatPrice(inside, m.sz_decimals, isBuy ? 'down' : 'up')].find(fits);
+      if (brought) {
         t = brought;
         notes.push(liqStop.broughtIn(asked, t, liq));
       } else notes.push(liqStop.noRoom(asked, liq));

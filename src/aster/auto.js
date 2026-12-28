@@ -672,9 +672,11 @@ function exitTrigger(intent, type, avg, m, liq) {
   if (inside === null) return { stopPrice: asked, up, note: null };
   // Rounded towards the entry (toStep rounds down: a long's goes up a tick), and placed only strictly inside the
   // liquidation: with no tick between them, as asked, and the user told so (#264 review).
-  let stopPrice = A.toStep(inside, m.tick);
-  if (buy && Number(stopPrice) < inside) stopPrice = A.toStep(Number(stopPrice) + Number(m.tick) * 1.5, m.tick);
-  if (!liqStop.inside(stopPrice, { entry: avg, liq, long: buy })) return { stopPrice: asked, up, note: liqStop.noRoom(asked, liq) };
+  // Towards the entry first; if that lands on it, the other way, if that's still inside the liquidation.
+  const down = A.toStep(inside, m.tick);
+  const upTick = Number(down) < inside ? A.toStep(Number(down) + Number(m.tick) * 1.5, m.tick) : down;
+  const stopPrice = (buy ? [upTick, down] : [down, upTick]).find(px => liqStop.inside(px, { entry: avg, liq, long: buy }));
+  if (!stopPrice) return { stopPrice: asked, up, note: liqStop.noRoom(asked, liq) };
   return { stopPrice, up, note: liqStop.broughtIn(asked, stopPrice, liq) };
 }
 

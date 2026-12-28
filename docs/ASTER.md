@@ -192,8 +192,9 @@ orders for them, within the terms their wallet signed. The key is free.
   once. A stop-loss the position's liquidation would come before (on isolated margin it's liquidated before its loss
   reaches the whole margin, so a stop near 100 / leverage percent may never fire) is brought in to 90% of the way from
   the fill price to the liquidation price Aster shows for the position (`src/lib/liqStop.js`), rounded to the market's
-  tick towards the entry and only strictly between the liquidation and the entry, and the user is told; with no tick
-  between them, or that price unread, it's placed as asked (with no tick, the user is told the liquidation comes first). Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
+  tick towards the entry (the other way if that lands on the entry) and only strictly between the liquidation and the
+  entry, and the user is told; with no tick between them, or that price unread, it's placed as asked (with no tick,
+  the user is told the liquidation comes first). Every signature is written to the signing service's own record (`signer.aster_signatures`) and to
   `key_signatures` first.
 - **Market risks the user opts into** (`optIns()` in `src/aster/auto.js`, as on Hyperliquid). One so far: **thin
   markets**, 24-hour volume under `ASTER_AUTO_MIN_DAY_VOLUME_USD`. Off unless the user ticks it when they approve the

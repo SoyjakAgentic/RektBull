@@ -336,6 +336,15 @@ test('#264 review 2: a stop-loss rounded inside the liquidation stays strictly i
   const [sl] = hlAuto._exitOrders(hl, { asset: 1, sz_decimals: 5 }, 1.5, '1', ['sl'], { liq: 1.4, notes });
   assert.equal(sl.t.trigger.triggerPx, '1.2');
   assert.match(notes[0], /couldn't be brought inside the position's liquidation \(at 1\.4\)/);
+  // CodeRabbit's follow-up: liquidation 1.39. Up is 1.5 (the entry), but down, 1.4, is strictly inside: that one.
+  const notes2 = [];
+  const [sl2] = hlAuto._exitOrders(hl, { asset: 1, sz_decimals: 5 }, 1.5, '1', ['sl'], { liq: 1.39, notes: notes2 });
+  assert.equal(sl2.t.trigger.triggerPx, '1.4');
+  assert.match(notes2[0], /^(?!.*couldn't be brought)/);
+  // The same on Aster: a long at 10, liquidation 8.9, a tick of 1: 9.01 rounds up to 10 (the entry), down to 9, inside.
+  assert.equal(auto._exitTrigger(intent, 'STOP_MARKET', 10, { tick: '1' }, 8.9).stopPrice, '9');
+  // And a short at 10, liquidation 11.1: 10.99 rounds down to 10 (the entry), up to 11, inside.
+  assert.equal(auto._exitTrigger({ side: 'short', stop_loss_pct: 15 }, 'STOP_MARKET', 10, { tick: '1' }, 11.1).stopPrice, '11');
 });
 
 test('#264 review 2: the exits are read again just before a missing one is placed: one that filled since leaves none to place', { skip }, async t => {
