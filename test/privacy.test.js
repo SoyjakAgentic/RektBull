@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 
 test('privacy: the page, download, delete, retention, hashed IPs', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', OPERATOR_NAME: 'Bull & <Co>', PRIVACY_CONTACT: 'privacy@rektbull.test' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', OPERATOR_NAME: 'Bull & <Co>', PRIVACY_CONTACT: 'privacy@rektbull.test' });
   const db = require('../src/config/db');
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
@@ -48,10 +48,9 @@ test('privacy: the page, download, delete, retention, hashed IPs', { skip: !DB &
   });
 
   // Data across features.
-  await require('../src/payments/credits').add(acct.id, 500, 'adjustment', 'test:grant');
+  await db.query(`INSERT INTO claims (id, account_id, wallet, chain, chain_id, items, fee_bps, status) VALUES (gen_random_uuid(), $1, $2, 'base', 8453, '[]', 500, 'confirmed')`, [acct.id, acct.wallet]);
   await db.query(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, dedupe_key) VALUES ($1, $2, 'depeg', 'high', 'x', 'k1')`, [acct.id, acct.wallet]);
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', '777', '@me', now())`, [acct.id]);
-  await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status, input) VALUES (gen_random_uuid(), $1, 'token_quick_check', 'points', 0, 'succeeded', '{"chain":"base"}')`, [acct.id]);
 
   await t.test('free-use limits key on a hashed IP, never the IP itself', async () => {
     const home = require('../src/services/home');
@@ -79,12 +78,13 @@ test('privacy: the page, download, delete, retention, hashed IPs', { skip: !DB &
     assert.deepEqual(r.body.aster_auto_grants[0].opt_ins, ['thin']);
     assert.equal(r.body.account.email, 'me@example.com');
     assert.deepEqual([r.body.polymarket_copy_follows[0].thin_books, r.body.polymarket_copy_follows[0].thin_books_by], [true, acct.wallet]);
-    assert.equal(r.body.credit_ledger[0].delta_cents, 500);
+    assert.equal(r.body.claims[0].fee_bps, 500);
+    for (const gone of ['credit_ledger', 'runs', 'passes', 'invoices', 'deposits']) assert.equal(r.body[gone], undefined, gone);
     assert.equal(r.body.alert_channels[0].label, '@me');
     assert.equal(r.body.monitor_alerts[0].kind, 'depeg');
   });
 
-  await t.test('delete: personal data goes, payment records stay; it needs DELETE, and no automatic trading running', async () => {
+  await t.test('delete: personal data goes, fee records stay; it needs DELETE, and no automatic trading running', async () => {
     assert.equal((await call('POST', '/v1/me/delete', { confirm: 'yes' })).status, 400);
     await db.query(`INSERT INTO trade_permissions (id, account_id, wallet, chain_id, wallet_type, router, delegate, delegation, delegation_hash, expires_at) VALUES (gen_random_uuid(), $1, $2, 84532, 'metamask', '0xr', '0xd', '{}', 'h1', now() + interval '1 day')`, [acct.id, acct.wallet]);
     const refused = await call('POST', '/v1/me/delete', { confirm: 'DELETE' });
@@ -104,7 +104,7 @@ test('privacy: the page, download, delete, retention, hashed IPs', { skip: !DB &
     const after = (await call('GET', '/v1/me/export')).body;
     assert.equal(after.account.email, null);
     assert.deepEqual([after.alert_channels, after.monitor_alerts], [[], []]);
-    assert.ok(after.credit_ledger.length && after.runs.length, 'payment records stay');
+    assert.equal(after.claims.length, 1, 'a claim, with its fee, stays');
     assert.deepEqual([after.polymarket_copy_follows[0].thin_books, after.polymarket_copy_follows[0].thin_books_by], [false, null], 'the wallet that accepted thin books goes too');
   });
 
@@ -144,13 +144,11 @@ test('privacy: the page, download, delete, retention, hashed IPs', { skip: !DB &
     const q = (sql, p = []) => db.query(sql, p);
     await q(`INSERT INTO siwe_challenges (id, wallet, message, expires_at) VALUES (gen_random_uuid(), 'w', 'old', now() - interval '2 days'), (gen_random_uuid(), 'w', 'new', now() + interval '5 minutes')`);
     await q(`INSERT INTO free_usage (subject, product, day, count) VALUES ('iph:old', 'p', CURRENT_DATE - 41, 1), ('iph:new', 'p', CURRENT_DATE - 39, 1)`);
-    await q(`INSERT INTO period_usage (subject, key, period, allowance) VALUES ('account:999', 'points', to_char(now() - interval '14 months', 'YYYY-MM'), 30), ('account:999', 'points', to_char(now() - interval '12 months', 'YYYY-MM'), 30)`);
     await q(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, dedupe_key, created_at) VALUES ($1, 'w', 'depeg', 'high', 'old', 'o', now() - interval '13 months'), ($1, 'w', 'depeg', 'high', 'new', 'n', now() - interval '11 months')`, [acct.id]);
     const done = await require('../src/privacy/retention').purge();
     assert.ok(Object.values(done).some(n => n > 0));
     assert.deepEqual((await q(`SELECT message FROM siwe_challenges WHERE wallet = 'w'`)).rows.map(r => r.message), ['new']);
     assert.deepEqual((await q(`SELECT subject FROM free_usage WHERE product = 'p'`)).rows.map(r => r.subject), ['iph:new']);
-    assert.equal((await q(`SELECT count(*)::int AS n FROM period_usage WHERE subject = 'account:999'`)).rows[0].n, 1);
     assert.deepEqual((await q(`SELECT title FROM monitor_alerts WHERE wallet = 'w'`)).rows.map(r => r.title), ['new']);
   });
 });

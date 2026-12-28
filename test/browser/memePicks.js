@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 
 (async () => {
   const db = require('../../src/config/db');
@@ -37,7 +37,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
   await db.query(`INSERT INTO meme_signals (run_id, chain, token, symbol, picked, score, price_usd, facts, price_1h, price_24h, scored_1h_at, scored_24h_at, created_at)
     VALUES (gen_random_uuid(), 'solana', 'OldMint11111111111111111111111111111111111', 'OLD', true, 5, 1, '{}', 1.1, 2, now(), now(), now() - interval '2 days')`);
   const proposals = require('../../src/forecasts/proposals');
-  await proposals.offerSignal(acct.id, { signal: sig, priceUsd: 0 }); // free: no pass, no credits needed
+  await proposals.offerSignal(acct.id, { signal: sig }); // free: the trade's fee pays for picks
   // A pick made 7 hours ago, never acted on: expired.
   const { rows: [old] } = await db.query(`INSERT INTO meme_signals (run_id, chain, token, symbol, picked, score, price_usd, facts, checks, reason, risks, model, created_at)
     VALUES (gen_random_uuid(), 'base', $1, 'STALE', true, 8, 0.5, $2, '[]', 'An older pick.', '[]', 'claude-haiku-5-5', now() - interval '7 hours') RETURNING *`, ['0x' + 'b2'.repeat(20), JSON.stringify(facts)]);
@@ -86,8 +86,9 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     assert.match(await page.textContent('#p-about'), /Picks are free; the trade itself has RektBull's usual 1% fee/);
     await page.getByRole('button', { name: 'Review the trade', exact: true }).click();
     await page.waitForURL(/\/trade\?chain=base&token=0x(a1){20}&side=buy#trade-card/);
-    const { rows: [p] } = await db.query(`SELECT status, paid_from FROM ai_proposals WHERE venue = 'meme' AND market = 'AAA'`);
-    assert.deepEqual([p.status, p.paid_from], ['approved', null], 'free: nothing charged');
+    const { rows: [p] } = await db.query(`SELECT * FROM ai_proposals WHERE venue = 'meme' AND market = 'AAA'`);
+    assert.equal(p.status, 'approved');
+    assert.equal('paid_from' in p, false, 'free: nothing to charge');
     console.log('✔ acting on a pick: free, then the Trade desk on that coin');
 
     await page.setViewportSize({ width: 390, height: 900 });

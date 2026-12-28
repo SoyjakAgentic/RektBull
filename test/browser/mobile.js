@@ -9,7 +9,7 @@
  */
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '' });
 
 (async () => {
   const server = require('../../src/app').createApp().listen(0);

@@ -1,8 +1,8 @@
 /**
  * The admin panel, part 2, against a real Postgres: external services (a
  * switch and a daily limit that callers obey, key status without the key, the
- * Claude budget), the dashboard's figures, the health view's jobs, account
- * actions (credits, a refund once, a pass, a block), the site banner, and the
+ * Claude budget), the dashboard's figures, the health view's jobs, blocking
+ * an account, the site banner, and the
  * logged airdrop switch. Runs only when TEST_DATABASE_URL is set.
  */
 const test = require('node:test');
@@ -14,7 +14,7 @@ const USER = '0x' + 'ab'.repeat(20);
 const SECRET = 'etherscan-secret-value-123';
 
 test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
-  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, ETHERSCAN_API_KEY: SECRET, PROVIDER_DAILY_LIMITS: '{"merkl":100}' });
+  Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', ADMIN_WALLETS: ADMIN, ETHERSCAN_API_KEY: SECRET, PROVIDER_DAILY_LIMITS: '{"merkl":100}' });
   delete process.env.RESEND_API_KEY;
   for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];
   const db = require('../src/config/db');
@@ -85,17 +85,13 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   assert.equal((await call('GET', '/v1/admin/providers')).body.providers.find(p => p.name === 'claude').spent_today_usd, 2.4);
 
   /* ── the dashboard ── */
-  const credits = require('../src/payments/credits');
-  await credits.add(user.id, 2000, 'deposit', 'deposit:base:0xtx:0');
-  await credits.add(user.id, 900, 'deposit', 'nowpayments:7');
-  await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), NULL, 'token_report', 'x402', 300, 'succeeded'), (gen_random_uuid(), $1, 'token_report', 'credits', 300, 'failed')`, [user.id]);
-  const runId = (await db.query(`INSERT INTO runs (id, account_id, product, payment_method, price_cents, status) VALUES (gen_random_uuid(), $1, 'launch_check', 'credits', 100, 'succeeded') RETURNING id`, [user.id])).rows[0].id;
-  await credits.spend(user.id, 100, 'run', `run:${runId}`);
-  const x402Run = (await db.query(`SELECT id FROM runs WHERE payment_method = 'x402'`)).rows[0].id;
+  await db.query(`INSERT INTO fee_credits (source, ref, account_id, fee_usd) VALUES ('swap', 'tx1', $1, 1.25), ('swap', 'tx2', $1, 0.75), ('perps', 'fill1', $1, 0.5)`, [user.id]);
+  await db.query(`INSERT INTO fee_credits (source, ref, account_id, fee_usd, created_at) VALUES ('swap', 'old', $1, 9, now() - interval '30 days')`, [user.id]);
   const dash = (await call('GET', '/v1/admin/dashboard?days=7')).body;
-  assert.deepEqual([dash.revenue.deposits_cents, dash.revenue.hosted_checkout_cents, dash.revenue.x402_cents, dash.revenue.total_cents], [2000, 900, 300, 3200]);
-  assert.equal(dash.spent_from_credits.runs_cents, 100);
-  assert.deepEqual(dash.failed_runs.map(f => [f.product, f.runs]), [['token_report', 1]]);
+  assert.equal(dash.fees.total_usd, 2.5, 'the period\'s fees only');
+  assert.deepEqual(dash.fees.by_source.map(f => [f.source, f.label, f.fees, f.usd]), [['swap', 'Swap fee (trade you signed)', 2, 2], ['perps', 'Hyperliquid perps fee', 1, 0.5]]);
+  assert.equal(dash.fees.claim_fees_paid, 0);
+  for (const gone of ['revenue', 'runs', 'failed_runs', 'passes', 'spent_from_credits']) assert.equal(dash[gone], undefined, gone);
   assert.equal(dash.ai.total_usd, 2.4);
   assert.equal(dash.accounts.total, 2);
 
@@ -114,18 +110,10 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
 
   /* ── accounts ── */
   const look = (await call('GET', `/v1/admin/accounts/${USER}`)).body;
-  assert.equal(look.account.credits_cents, 2800);
+  assert.equal(look.account.wallet, USER);
+  for (const gone of ['credits_cents', 'passes', 'runs', 'ledger']) assert.equal(look[gone] ?? look.account[gone], undefined, gone);
   assert.equal((await call('GET', '/v1/admin/accounts/0x' + '99'.repeat(20))).status, 404);
-  assert.match((await call('POST', `/v1/admin/accounts/${USER}/credits`, { cents: 60000, reason: 'too much' })).body.message, /\$500 an action/);
-  assert.equal((await call('POST', `/v1/admin/accounts/${USER}/credits`, { cents: 500, reason: 'goodwill' })).body.credits_cents, 3300);
-  assert.equal((await call('POST', `/v1/admin/accounts/${USER}/refund`, { run_id: runId, reason: 'report was wrong' })).body.refunded_cents, 100);
-  assert.equal((await call('POST', `/v1/admin/accounts/${USER}/refund`, { run_id: runId, reason: 'again' })).status, 409, 'once only');
-  assert.match((await call('POST', `/v1/admin/accounts/${USER}/refund`, { run_id: x402Run, reason: 'x' + 'yz' })).body.message, /No such run on this account/);
-  const pass = (await call('POST', `/v1/admin/accounts/${user.id}/pass`, { days: 30, reason: 'beta tester' })).body;
-  assert.ok(new Date(pass.pass_until) > new Date(Date.now() + 29 * 86400000));
-  assert.ok(await require('../src/payments/passes').covering(user.id, 'token_quick_check'), 'the extended pass covers runs');
-  const { rows: acctLog } = await db.query(`SELECT action FROM admin_log WHERE key = $1 ORDER BY id`, [`account:${user.id}`]);
-  assert.deepEqual(acctLog.map(r => r.action), ['add_credits', 'refund_run', 'extend_pass']);
+  for (const path of ['credits', 'refund', 'pass']) assert.equal((await call('POST', `/v1/admin/accounts/${USER}/${path}`, { reason: 'gone' })).status, 404, `${path}: nothing to sell or refund`);
 
   assert.equal((await call('GET', '/v1/my-agents', null, issueToken(user))).status, 200);
   assert.match((await call('PUT', `/v1/admin/accounts/${ADMIN}/blocked`, { blocked: true, reason: 'self' })).body.message, /admin wallet can't be blocked/);
@@ -153,6 +141,6 @@ test('admin panel: services, dashboard, health, accounts, banner', { skip: !DB &
   /* ── tools: the airdrop list, switched with a log row ── */
   const tools = (await call('GET', '/v1/admin/tools')).body;
   assert.deepEqual(tools.airdrops, []);
-  assert.deepEqual(tools.hosted_invoices, []);
+  assert.equal(tools.hosted_invoices, undefined);
   assert.equal((await call('PUT', '/v1/admin/tools/airdrops/999', { active: false, reason: 'gone' })).status, 404);
 });

@@ -2,8 +2,10 @@
 
 > **Out of date (26 December 2026).** RektBull is being repositioned around trading ("Alpha to Execution Layer"),
 > and the free wallet checkup, approval cleanup, the wallet monitor, the pre-sign extension and Snap, the contract audit,
-> Group Guard and the MCP server this plan leans on were removed. It's rewritten with the new positioning in its own
-> change; until then, don't take its hooks, targets or keyword pages as current.
+> Group Guard and the MCP server this plan leans on were removed, and so were Safety Pro, AI credits, top-ups, x402,
+> NOWPayments, prepaid passes, free points and the paid checks (RektBull now sells nothing and is paid by fees on
+> results, docs/PAYMENTS.md). It's rewritten with the new positioning in its own change; until then, don't take its
+> hooks, targets, prices or keyword pages as current.
 
 *4 November 2026, before launch. Follows [POSITIONING.md](POSITIONING.md):
 crypto safety for people and their AI agents. No SEO tool is connected (Ahrefs

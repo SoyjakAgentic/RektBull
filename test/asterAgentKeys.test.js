@@ -17,7 +17,7 @@ const asterKeys = require('./helpers/asterKeys');
 const DB = process.env.TEST_DATABASE_URL;
 const IPS = '203.0.113.7';
 Object.assign(process.env, {
-  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
   ASTER_ENABLED: 'true', ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_IP_WHITELIST: IPS, KMS_AGENT_WRAP_KEY: WRAP_KEY,
   HL_AGENT_KEYS_PER_ACCOUNT_DAY: '2', HL_AGENT_KEYS_MAX: '3',
 });

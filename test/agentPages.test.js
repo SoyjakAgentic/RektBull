@@ -8,7 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
 const agentPage = require('../src/pages/agentPage');
 const { fill } = require('../src/payments/catalog');
 
@@ -49,7 +49,7 @@ test('a page for each agent, written for a real search', async () => {
     assert.deepEqual(g.find(x => x['@type'] === 'BreadcrumbList').itemListElement.map(i => i.name), ['Home', 'AI agents', c.name]);
     const app = g.find(x => x['@type'] === 'WebPage').about;
     assert.equal(app['@type'], 'SoftwareApplication');
-    assert.equal(app.offers.price, fill(c.offer_usd || (c.plan === 'pro' ? '{{usd:pro_30d}}' : '0')));
+    assert.equal(app.offers.price, '0', `${slug}: free`);
     assert.ok(!body.includes('{{'), `${slug}: no placeholder left`);
   }
   assert.equal((await get('/agents/no-such-agent')).status, 404);

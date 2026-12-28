@@ -104,7 +104,7 @@ this is a **second builder profile** with its own code
   proposal's limit price; RektBull refuses to prepare it.
 - **Unset:** the AI's orders carry the main code at its rates. This is the
   owner's choice for now (22 November 2026): one profile at 0.1% for every
-  order, with the AI-credit fees on AI trades. One order carries one builder
+  order, AI trades included. One order carries one builder
   code, so the AI code, once set, replaces the 0.1% on AI trades; it doesn't
   add to it.
 - **Before switching it on:** Polymarket's docs neither allow nor forbid two
@@ -189,7 +189,7 @@ copying only). Copies are described under "Copy trading" below.
   limit (the AI's entries and copied buys together); never under `auto_min_order_usd` ($25). One entry per forecast
   per user.
 - **Before each order:** the key is active, before the user's stop date and an
-  hour inside Polymarket's term, the user has AI credits for the fee, the
+  hour inside Polymarket's term, the
   user's last-seen country isn't on Polymarket's region list, and neither the
   Predictions pause nor the automatic-trading emergency stop is on.
 - **The 24-hour limit holds under concurrency.** The AI's entries and copied buys
@@ -208,8 +208,7 @@ copying only). Copies are described under "Copy trading" below.
   `failed` if Polymarket still has no record of it an hour on. Only a 404 (Polymarket's
   documented "order not found") means no record; an answer that can't be read, or a
   state it doesn't list as over, leaves the order `unknown` and counted. A
-  buy's filled amount is counted at its limit price, never less than it paid. The automation
-  fee isn't charged on an entry that filled after a delay.
+  buy's filled amount is counted at its limit price, never less than it paid.
 
 **Region blocks.** These orders are sent from RektBull's servers, so
 Polymarket's own IP check sees RektBull, not the user. RektBull therefore
@@ -218,14 +217,8 @@ checks the user's country (from `GEO_COUNTRY_HEADER` and
 open the page, and places nothing while that country is on the Polymarket list,
 or unknown while the list is set. Stopping is never blocked.
 
-**The fees**, both only when an entry fills:
-
-- the **AI builder fee**, 1% of what fills, charged by Polymarket (above);
-- the **automation fee**, `auto_fee_pct` (1%) of what fills, at least
-  `auto_fee_min_usd` ($0.25), from Safety Pro AI credits (the 30-day
-  allowance, then a top-up). No entry is placed without AI credits for it.
-
-Nothing is charged for an order that doesn't fill. The profit share on
+**The fee**, only when an entry fills: the **AI builder fee**, 1% of what fills, charged by Polymarket (above).
+There's no AI credits charge (the owner, 26 December 2026). Nothing is charged for an order that doesn't fill. The profit share on
 redemptions applies as usual.
 
 **Turning it off** marks the key revoked at once, so RektBull places nothing
@@ -459,8 +452,7 @@ never waits.
 - **Not copied:** a trade read more than `POLYMARKET_COPY_MAX_AGE_S` (5 minutes) after it happened, or made before
   the follow. If the key has ended, the follow's automatic copies are turned off and the user is told.
 - **The fee:** the AI builder code on every automatic copy, buys and sales (1% when it takes liquidity, which a
-  fill-and-kill order always does), charged by Polymarket on fills only and rebated in Points like other fills. No
-  AI credits. One-tap copies carry the main code (0.1%).
+  fill-and-kill order always does), charged by Polymarket on fills only and rebated in Points like other fills. One-tap copies carry the main code (0.1%).
 - **Records:** `polymarket_copy_orders`, each with its reason when nothing was sent. The order's hash is kept before
   it's sent, so its fills are matched to the account (`polymarket/fills.js`).
 

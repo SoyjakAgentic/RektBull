@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '' });
 const env = require('../src/config/env');
 const site = require('../src/pages/site');
 const guardPins = require('../src/pages/guardPins');
@@ -78,11 +78,10 @@ test('the slots: what changes after a deploy is left for the page\'s script, wit
   const home = text(built.files.get('index.html'));
   assert.match(home, /<span class="slot" data-svc="trade"><a href="\/trade">Trade<\/a><\/span>/);
   assert.match(home, /<div data-banner><\/div>/);
-  const safety = text(built.files.get('safety'));
-  assert.match(safety, /<span class="slot" data-svc="token_report" hidden>/, 'a service hidden by default is built hidden');
-  assert.match(safety, /<span data-fill="price:token_quick_check">\$0\.25<\/span>/, 'a price, with its default');
+  const find = text(built.files.get('find'));
+  assert.match(find, /<span data-fill="fee:airdrop_claim">5%<\/span>/, 'a fee rate, with its default');
   // In <head> and the structured data a figure is plain text (search engines read the page as built).
-  const head = safety.slice(0, safety.indexOf('</head>'));
+  const head = find.slice(0, find.indexOf('</head>'));
   assert.ok(!head.includes('data-fill'));
   assert.match(text(built.files.get('research')), /<div data-glance><\/div>/);
   assert.match(text(built.files.get('agents')), /<span data-agent-links><a href="\/agents\/token-watch">Token Watch<\/a> · /);
@@ -156,8 +155,8 @@ test('the server: everything it answers is sandboxed; its own pages run no scrip
   assert.match(api.headers.get('content-security-policy'), /^sandbox;/);
   const s = await api.json();
   assert.deepEqual(Object.keys(s).sort(), ['agent_links', 'agents', 'banner', 'fills', 'pages', 'services']);
-  assert.equal(s.fills['price:token_quick_check'], '$0.25');
-  assert.equal(s.services.token_report, 'hidden');
+  assert.deepEqual(s.fills, { 'fee:airdrop_claim': '5%', 'fee:polymarket_profit': '10%' }, 'fee rates only: nothing has a price');
+  assert.equal(s.services.token_report, undefined);
   const agent = await fetch(`${base}/agents/token-watch`);
   assert.match(agent.headers.get('content-security-policy'), /^sandbox;/);
   const html = await agent.text();
