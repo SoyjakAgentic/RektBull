@@ -61,8 +61,6 @@ const KNOWN = {
     test: () => require('../providers/telegramBot').call('getMe', {}) },
   resend: { what: 'Email alerts and the newsletter', keys: ['RESEND_API_KEY'], fallback: 'None; alerts are retried' },
   webpush: { what: 'Browser notifications', keys: ['VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY'], fallback: 'None; alerts are retried' },
-  nowpayments: { what: 'Hosted crypto checkout', keys: ['NOWPAYMENTS_API_KEY', 'NOWPAYMENTS_IPN_SECRET'], fallback: 'Paying to a deposit address',
-    test: () => usage.track('nowpayments', () => axios.get(`${String(env.nowpaymentsApiBase || 'https://api.nowpayments.io/v1').replace(/\/+$/, '')}/status`, { timeout: 10000 })) },
   indexnow: { what: 'Telling search engines about new pages', keys: ['INDEXNOW_KEY'], fallback: 'None; search engines find pages anyway' },
   'airdrop-tree': { what: 'Airdrop claim lists RektBull adds', keys: [], fallback: 'None' },
 };

@@ -57,8 +57,6 @@ const env = require('../config/env');
 const rpc = require('../providers/rpc');
 const prices = require('../providers/prices');
 const { cached } = require('../lib/cache');
-const passes = require('../payments/passes');
-const { SAFETY_PRO } = require('../payments/catalog');
 const { TRADE_CHAINS } = require('../trade/chains');
 const { topicLogsRpcUrls } = require('../providers/chains');
 
@@ -69,8 +67,7 @@ class TrackerRefused extends Error {
   constructor(message, status = 400, extra = {}) { super(message); this.status = status; Object.assign(this, extra); }
 }
 
-const FREE_WALLETS = 5;
-const PRO_WALLETS = SAFETY_PRO.follow.wallets;
+const WALLET_LIMIT = 25; // wallets one account follows, for everyone (free)
 // Every EVM chain the Trade desk trades on. One is read once it has endpoints that answer Transfer logs by topic alone:
 // keyless ones on the first four (TOPIC_LOGS_RPC), your own RPC_URLS_<CHAIN> on the rest (tracked(), below).
 const CHAINS = Object.keys(TRADE_CHAINS);
@@ -125,22 +122,13 @@ function parseAddress(input) {
   throw new TrackerRefused('That isn\'t a wallet address (0x and 40 hex characters, or a Solana address).');
 }
 
-async function limitFor(accountId) {
-  const pro = await passes.covering(accountId, 'risk_monitor');
-  return { pro: !!pro, limit: pro ? PRO_WALLETS : FREE_WALLETS };
-}
-
 async function follow(accountId, { address, label } = {}) {
   const w = parseAddress(address);
   if (w.family === 'solana' && !require('../providers/yellowstone').configured()) {
     throw new TrackerRefused(`Following Solana wallets needs RektBull's Solana stream, which isn't switched on here yet. Wallets on ${chainList(tracked())} (0x…) can be followed now.`, 503);
   }
-  const { pro, limit } = await limitFor(accountId);
   const { rows: [{ n }] } = await db.query('SELECT count(*)::int AS n FROM followed_wallets WHERE account_id = $1 AND address <> $2', [accountId, w.address]);
-  if (n >= limit) {
-    if (!pro) throw new TrackerRefused(`You can follow up to ${FREE_WALLETS} wallets for free, and ${PRO_WALLETS} with Safety Pro. Stop following one first, or get Safety Pro.`, 402, { offer: 'pro_30d' });
-    throw new TrackerRefused(`Safety Pro follows up to ${PRO_WALLETS} wallets; stop following one first.`, 409);
-  }
+  if (n >= WALLET_LIMIT) throw new TrackerRefused(`You can follow up to ${WALLET_LIMIT} wallets; stop following one first.`, 409);
   await db.query(
     `INSERT INTO followed_wallets (account_id, address, family, label) VALUES ($1, $2, $3, $4)
      ON CONFLICT (account_id, address) DO UPDATE SET label = COALESCE(EXCLUDED.label, followed_wallets.label)`,
@@ -231,17 +219,14 @@ function presentTrade(t, label) {
 
 /** The wallets this account follows, and their latest trades since it followed them. */
 async function list(accountId) {
-  const [{ pro, limit }, wallets] = await Promise.all([
-    limitFor(accountId),
-    db.query(`SELECT id, address, family, label, created_at, auto_copy, ${COPY_FIELDS.join(', ')} FROM followed_wallets WHERE account_id = $1 ORDER BY created_at`, [accountId]),
-  ]);
+  const wallets = await db.query(`SELECT id, address, family, label, created_at, auto_copy, ${COPY_FIELDS.join(', ')} FROM followed_wallets WHERE account_id = $1 ORDER BY created_at`, [accountId]);
   const { rows: trades } = await db.query(
     `SELECT t.*, f.label FROM wallet_trades t JOIN followed_wallets f ON f.address = t.wallet AND f.account_id = $1
      WHERE t.seen_at >= f.created_at ORDER BY t.seen_at DESC, t.id DESC LIMIT 50`, [accountId]);
   const on = await require('./myAgents').isOn(accountId, 'wallet_tracker');
   return {
     wallets: wallets.rows.map(w => ({ id: w.id, address: w.address, family: w.family, label: w.label, created_at: w.created_at, copy: copyOf(w), auto_copy: !!w.auto_copy })),
-    copy_limits: { min_usd: COPY_USD.min, max_usd: COPY_USD.max }, limit, free_limit: FREE_WALLETS, pro_limit: PRO_WALLETS, safety_pro: pro, alerts_on: on,
+    copy_limits: { min_usd: COPY_USD.min, max_usd: COPY_USD.max }, limit: WALLET_LIMIT, alerts_on: on,
     chains: [...tracked().map(c => TRADE_CHAINS[c].label), ...(require('../providers/yellowstone').configured() ? ['Solana'] : [])],
     trades: trades.map(t => presentTrade(t, t.label)),
     source: 'Token transfers (ERC-20 Transfer events) pushed by the chain as they happen where RektBull streams it, and read from each chain every few seconds where it doesn\'t (once a minute as a backstop where it does); on Solana, each followed wallet\'s transactions as the chain confirms them (Yellowstone gRPC). A check that couldn\'t run says why',
@@ -692,5 +677,5 @@ async function tick() {
 module.exports = {
   setAutoCopy, _lastRead: lastRead,
   follow, unfollow, setCopy, followed, copySold, list, tick, tickChain, record, tradesIn, describe, alertFor, checksFor, parseAddress, transferLogs,
-  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, FREE_WALLETS, PRO_WALLETS, MAX_BEHIND_S, LOOKUP, KEEP_DAYS, ALERTS_PER_TICK,
+  walletsWatched, tracked, alertWindow, secondsPerBlock, TrackerRefused, CHAINS, QUOTE, NATIVE, WALLET_LIMIT, MAX_BEHIND_S, LOOKUP, KEEP_DAYS, ALERTS_PER_TICK,
 };

@@ -1,91 +1,24 @@
 /**
- * What RektBull sells, at what price, and how each thing can be paid for.
- * Crypto only: x402 (USDC per call), credits topped up with USDT/USDC, and
- * claim fees (a share of claimed tokens, in a transfer the user signs).
- *
- * x402 note: x402 client libraries default to refusing payments over about
- * $1 a call unless the payer raises that limit (soyjak-agentic's own agent
- * wallets use the same $1 default). Products above $1 still accept x402 for
- * payers who raised it, but the main way to buy them is credits.
+ * The fees RektBull takes outside the trade desks' own (docs/PAYMENTS.md), and
+ * what an admin may change about them. Each is a share of what the user
+ * receives, in a transfer the user signs next to it: nothing is sold here, and
+ * nothing is charged for a check or a report.
  */
-const X402_DEFAULT_CLIENT_CAP_CENTS = 100;
 const settings = require('../admin/settings');
 
 /** What an admin may change in the admin panel (/admin), within these limits. Anything else is fixed here. */
-const DEFAULT_FREE_POINTS = { per_month: 30, new_wallet: 10, per_ip_per_day: 20 };
-const DEFAULT_AI_ALLOWANCE_CENTS = 200;
-const LIMITS = {
-  price_cents: { run: [0, 100000], pass: [100, 100000] }, // free (signed in, capped a day: payments/gate.js) to $1,000 a run; $1 to $1,000 a pass
-  points: [1, 100],
-  fee_bps: [0, 1000], // a claim fee of at most 10%
-  free_points: [0, 1000],
-};
-/** Fees that aren't the panel's to change, and why. */
-const FIXED = {};
-
-/**
- * Free points: every signed-in wallet gets this many a month (UTC), spent on
- * the runs that have a `points` cost. Wallets with no transactions yet get
- * fewer, so new wallets can't farm them. Reports aren't payable with points
- * (each one costs real AI money).
- */
-const FREE_POINTS = Object.defineProperties({}, Object.fromEntries(Object.keys(DEFAULT_FREE_POINTS).map(k => [k, {
-  enumerable: true, get: () => settings.get('free_points')?.[k] ?? DEFAULT_FREE_POINTS[k],
-}])));
-
-const SAFETY_PRO = {
-  // 'risk_monitor' is the key the Safety Pro agents and the wallet tracker's larger limit check the pass by.
-  covers: ['token_quick_check', 'token_report', 'risk_monitor', 'airdrop_claim', 'launch_check'],
-  fair_use_per_day: { token_quick_check: 200, launch_check: 30 },
-  // AI runs are counted at what they cost RektBull in Claude usage, up to $2 in each 30 days of the
-  // pass (src/payments/aiAllowance.js); then they're paid like any other run.
-  ai_allowance: Object.defineProperties({ uses: ['token_report'] }, {
-    cents_per_30_days: { enumerable: true, get: () => settings.get('ai_allowance')?.cents_per_30_days ?? DEFAULT_AI_ALLOWANCE_CENTS },
-  }),
-  follow: { wallets: 25 }, // the wallet tracker: 5 wallets free, 25 with Safety Pro (src/services/walletTracker.js)
-};
-const PRO_TEXT = 'Unlimited token checks (fair use), an AI allowance every 30 days for its AI runs, such as token reports (an answer already written for someone else uses none of it; once it is used up, they are paid like any run until it resets), the Token Watch and Launch Safety agents, and the wallet tracker for up to 25 wallets instead of 5.';
+const LIMITS = { fee_bps: [0, 1000] }; // at most 10%
 
 const PRODUCTS = {
-  token_quick_check: {
-    kind: 'run',
-    title: 'Token quick check',
-    description: 'Can it be sold, what does it tax, what can the owner do, how concentrated are holders.',
-    price_cents: 25,
-    points: 1,
-    x402: true,
-  },
-  token_report: {
-    kind: 'run',
-    title: 'Token due diligence report',
-    description: 'The full scan plus liquidity, volume and age, explained in plain English.',
-    // Free (the owner, 22 November 2026: competitors' scanners are free), and paused for now (admin/services.js).
-    price_cents: 0,
-    points: null,
-    x402: true,
-  },
-  launch_check: {
-    kind: 'run',
-    title: 'Launch check',
-    description: 'Was a new token\'s early supply bundled by insiders, and are they selling? The largest buyers in its first hour, where each one\'s funds came from, wallets sharing a funder, links back to the deployer, and what they hold now. Every finding with its source.',
-    price_cents: 50,
-    points: 2,
-    x402: true,
-  },
-  // Find money: not charged through the gate. When RektBull prepares a claim,
-  // a share of the claimed tokens goes to RektBull's fee wallet in a plain
-  // transfer the user signs next to the claim (no approval; RektBull holds
-  // nothing). Checking is free; claiming directly on the project's site is too.
+  // Find money. When RektBull prepares a claim, a share of the claimed tokens
+  // goes to RektBull's fee wallet in a plain transfer the user signs next to
+  // the claim (no approval; RektBull holds nothing). Checking is free;
+  // claiming directly on the project's site is too.
   airdrop_claim: {
     kind: 'fee',
     title: 'Claim fee',
-    description: 'Checking for unclaimed airdrops and rewards is free. Claim through RektBull and a share of what you receive is sent to RektBull in a separate transfer you sign with the claim. Free when the tokens can\'t be transferred yet, or the fee is worth less than its gas.',
-    price_cents: 0,
-    fee_bps: 500,
-    // 5% for everyone from 23 November 2026 (the owner). An admin can still set a lower Safety Pro rate;
-    // the pages name it only while it's lower.
-    pro_fee_bps: 500,
-    x402: false,
+    description: 'Checking for unclaimed airdrops and rewards is free. Claim through RektBull and a share of what you receive is sent to RektBull in a separate transfer you sign with the claim. Free when the tokens can\'t be transferred yet, and free if you claim on the project\'s own site.',
+    fee_bps: 500, // 5% (the owner, 23 November 2026)
   },
   // Polymarket winnings redeemed through RektBull: a share of the PROFIT (what the
   // redemption pays minus what the redeemed shares cost) goes to RektBull in a
@@ -95,163 +28,56 @@ const PRODUCTS = {
     kind: 'fee',
     title: 'Polymarket profit share',
     description: 'When you redeem Polymarket winnings through RektBull, 10% of the profit (what the redemption pays minus what those shares cost you) is sent to RektBull in the same transaction you sign. Nothing is taken on a loss.',
-    price_cents: 0,
     fee_bps: 1000,
-    pro_fee_bps: 1000,
-    x402: false,
-  },
-  pro_30d: {
-    kind: 'pass',
-    title: 'Safety Pro, 30 days',
-    description: `${PRO_TEXT} Prepaid; nothing renews automatically.`,
-    price_cents: 900,
-    x402: false,
-    days: 30,
-    ...SAFETY_PRO,
-  },
-  pro_365d: {
-    kind: 'pass',
-    title: 'Safety Pro, 365 days',
-    description: `${PRO_TEXT} Prepaid; nothing renews automatically.`,
-    price_cents: 7900,
-    x402: false,
-    days: 365,
-    ...SAFETY_PRO,
   },
 };
 
 /** The fields of a product an admin may change. */
-function editable(id) {
-  const p = PRODUCTS[id];
-  if (!p || FIXED[id]) return [];
-  if (p.kind === 'run') return p.points ? ['price_cents', 'points'] : ['price_cents'];
-  if (p.kind === 'pass') return ['price_cents'];
-  if (p.kind === 'fee') return ['fee_bps', 'pro_fee_bps'];
-  return [];
-}
+const editable = id => (PRODUCTS[id] ? ['fee_bps'] : []);
 
-/** A product as sold now: its defaults here, with any price an admin set. */
+/** A fee as charged now: its default here, with any rate an admin set. */
 function product(id) {
   const p = PRODUCTS[id];
   if (!p) throw Object.assign(new Error(`unknown product ${id}`), { status: 400 });
   const set = settings.get(`price:${id}`) || {};
-  const over = Object.fromEntries(editable(id).filter(k => Number.isInteger(set[k])).map(k => [k, set[k]]));
-  return { id, ...p, ...over };
+  return { id, ...p, ...(Number.isInteger(set.fee_bps) ? { fee_bps: set.fee_bps } : {}) };
 }
 
 const refused = message => Object.assign(new Error(message), { status: 400 });
-const inRange = (name, v, [lo, hi], show = x => x) => {
-  if (!Number.isInteger(v) || v < lo || v > hi) throw refused(`${name} must be a whole number from ${show(lo)} to ${show(hi)}.`);
-  return v;
-};
 
-/** Checks an admin's new prices for a product; returns what to store (only what differs from the default), or null. */
+/** Checks an admin's new rate for a fee; returns what to store (only what differs from the default), or null. */
 function checkPrice(id, input) {
   const p = PRODUCTS[id];
   if (!p) throw Object.assign(new Error(`unknown product ${id}`), { status: 404 });
-  if (FIXED[id]) throw refused(FIXED[id]);
-  const fields = editable(id);
-  const unknown = Object.keys(input).filter(k => !fields.includes(k));
-  if (unknown.length) throw refused(`${p.title}: only ${fields.join(', ')} can be changed here (not ${unknown.join(', ')}).`);
-  if (!Object.keys(input).length) throw refused(`Nothing to change: send ${fields.join(' or ')}.`);
-  const now = product(id);
-  const next = { ...Object.fromEntries(fields.map(k => [k, now[k]])), ...input };
-  if ('price_cents' in input) inRange('price_cents', input.price_cents, LIMITS.price_cents[p.kind], short);
-  if ('points' in input) inRange('points', input.points, LIMITS.points);
-  for (const k of ['fee_bps', 'pro_fee_bps']) if (k in input) inRange(k, input[k], LIMITS.fee_bps, b => `${b / 100}%`);
-  if (p.kind === 'fee' && next.pro_fee_bps > next.fee_bps) throw refused('The Safety Pro fee can\'t be more than the standard fee.');
-  const differs = Object.fromEntries(fields.filter(k => next[k] !== p[k]).map(k => [k, next[k]]));
-  return Object.keys(differs).length ? differs : null;
+  const unknown = Object.keys(input).filter(k => k !== 'fee_bps');
+  if (unknown.length) throw refused(`${p.title}: only fee_bps can be changed here (not ${unknown.join(', ')}).`);
+  if (!('fee_bps' in input)) throw refused('Nothing to change: send fee_bps.');
+  const [lo, hi] = LIMITS.fee_bps;
+  if (!Number.isInteger(input.fee_bps) || input.fee_bps < lo || input.fee_bps > hi) throw refused(`fee_bps must be a whole number from ${lo / 100}% to ${hi / 100}%.`);
+  return input.fee_bps === p.fee_bps ? null : { fee_bps: input.fee_bps };
 }
 
-function checkFreePoints(input) {
-  const unknown = Object.keys(input).filter(k => !(k in DEFAULT_FREE_POINTS));
-  if (unknown.length) throw refused(`Free points: only ${Object.keys(DEFAULT_FREE_POINTS).join(', ')} can be changed.`);
-  for (const [k, v] of Object.entries(input)) inRange(k, v, LIMITS.free_points);
-  const next = { ...FREE_POINTS, ...input };
-  if (next.new_wallet > next.per_month) throw refused('A new wallet can\'t get more points than everyone else.');
-  const differs = Object.fromEntries(Object.keys(DEFAULT_FREE_POINTS).filter(k => next[k] !== DEFAULT_FREE_POINTS[k]).map(k => [k, next[k]]));
-  return Object.keys(differs).length ? differs : null;
-}
-
-/** The AI allowance can't be more than a 30-day pass costs, so a pass never loses money on AI. */
-function checkAiAllowance(cents) {
-  inRange('cents_per_30_days', cents, [0, product('pro_30d').price_cents], short);
-  return cents === DEFAULT_AI_ALLOWANCE_CENTS ? null : { cents_per_30_days: cents };
-}
-
-const PRICE_FIELDS = ['price_cents', 'points', 'fee_bps', 'pro_fee_bps'];
-const priceFields = p => Object.fromEntries(PRICE_FIELDS.filter(k => p[k] !== undefined && p[k] !== null).map(k => [k, p[k]]));
-
-/** Everything the admin panel shows for prices: defaults, what's set now, and what can change. */
+/** Everything the admin panel shows for fees: defaults, what's set now, and what can change. */
 function adminPrices() {
   return {
-    products: Object.keys(PRODUCTS).map(id => {
-      const p = PRODUCTS[id], fields = editable(id);
-      return {
-        id, kind: p.kind, title: p.title, editable: fields, fixed: FIXED[id] || null,
-        defaults: priceFields(p), current: priceFields(product(id)), changed: !!settings.get(`price:${id}`),
-        limits: Object.fromEntries(fields.map(k => [k, k === 'price_cents' ? LIMITS.price_cents[p.kind] : k === 'points' ? LIMITS.points : LIMITS.fee_bps])),
-      };
-    }),
-    free_points: { defaults: DEFAULT_FREE_POINTS, current: { ...FREE_POINTS }, changed: !!settings.get('free_points'), limits: LIMITS.free_points },
-    ai_allowance: { default_cents: DEFAULT_AI_ALLOWANCE_CENTS, cents_per_30_days: SAFETY_PRO.ai_allowance.cents_per_30_days, changed: !!settings.get('ai_allowance'), limits: [0, product('pro_30d').price_cents] },
+    products: Object.keys(PRODUCTS).map(id => ({
+      id, kind: PRODUCTS[id].kind, title: PRODUCTS[id].title, editable: editable(id),
+      defaults: { fee_bps: PRODUCTS[id].fee_bps }, current: { fee_bps: product(id).fee_bps }, changed: !!settings.get(`price:${id}`),
+      limits: { fee_bps: LIMITS.fee_bps },
+    })),
   };
 }
 
-/** "$9", "$0.25": a price as the pages write it. */
-const short = cents => (cents % 100 === 0 ? `$${(cents / 100).toLocaleString('en-US')}` : `$${(cents / 100).toFixed(2)}`);
-
-/**
- * Puts today's prices into page text: {{price:id}} "$9", {{usd:id}} "9" (for
- * structured data), {{points:id}} "5", {{fee:id}} and {{profee:id}} "5%",
- * {{profee_note:id}} " (3% with Safety Pro)", only while that rate is lower,
- * {{free_points}} "30", {{ai_allowance}} "$2". Anything else is left as it is.
- */
+/** Puts today's fees into page text: {{fee:id}} "5%". Anything else is left as it is. */
 function fill(text) {
-  return String(text).replace(/\{\{(price|usd|points|fee|profee_note|profee):([a-z0-9_]+)\}\}|\{\{(free_points|ai_allowance)\}\}/g, (m, kind, id, single) => {
-    if (single === 'free_points') return String(FREE_POINTS.per_month);
-    if (single === 'ai_allowance') return short(SAFETY_PRO.ai_allowance.cents_per_30_days);
-    if (!PRODUCTS[id]) return m;
-    const p = product(id);
-    if (kind === 'price') return p.price_cents === 0 ? 'free' : short(p.price_cents);
-    if (kind === 'usd') return String(p.price_cents / 100);
-    if (kind === 'points') return p.points ? String(p.points) : m;
-    if (kind === 'fee') return p.fee_bps === undefined ? m : `${p.fee_bps / 100}%`;
-    if (kind === 'profee_note') return p.pro_fee_bps === undefined ? m : p.pro_fee_bps < p.fee_bps ? ` (${p.pro_fee_bps / 100}% with Safety Pro)` : '';
-    return p.pro_fee_bps === undefined ? m : `${p.pro_fee_bps / 100}%`;
-  });
+  return String(text).replace(/\{\{fee:([a-z0-9_]+)\}\}/g, (m, id) => (PRODUCTS[id] ? `${product(id).fee_bps / 100}%` : m));
 }
-
-/** The ways a product can be paid for, in the order they're tried. */
-function rails(p) {
-  if (p.kind === 'fee') return ['claim_transfer'];
-  if (p.kind === 'run' && p.price_cents === 0) return ['free']; // signed in, within the day's caps
-  const out = [];
-  if (p.kind === 'run') out.push('pass', 'points', 'credits');
-  else out.push('credits');
-  if (p.x402) out.push('x402');
-  return out.filter(r => r !== 'points' || p.points > 0);
-}
-
-const usd = cents => `$${(cents / 100).toFixed(2)}`;
 
 function publicCatalog() {
   return Object.keys(PRODUCTS).map(id => {
     const p = product(id);
-    return {
-      id, kind: p.kind, title: p.title, description: p.description,
-      price_cents: p.price_cents, price_usd: usd(p.price_cents),
-      pay_with: rails(p),
-      ...(require('../admin/services').pausedNow(id) ? { paused: true } : {}),
-      ...(require('../admin/services').hiddenNow(id) ? { hidden: true } : {}),
-      ...(p.points ? { points: p.points } : {}),
-      ...(p.kind === 'fee' ? { fee_bps: p.fee_bps, pro_fee_bps: p.pro_fee_bps } : {}),
-      ...(SAFETY_PRO.ai_allowance.uses.includes(id) ? { in_pro_ai_allowance: true } : {}),
-      ...(p.days ? { days: p.days, covers: p.covers, fair_use_per_day: p.fair_use_per_day, ai_allowance_usd_per_30_days: p.ai_allowance.cents_per_30_days / 100 } : {}),
-      ...(p.x402 && p.price_cents > X402_DEFAULT_CLIENT_CAP_CENTS ? { x402_note: 'Above the $1 default limit of most x402 clients: raise your client\'s limit, or pay with credits.' } : {}),
-    };
+    return { id, kind: p.kind, title: p.title, description: p.description, fee_bps: p.fee_bps };
   });
 }
 
-module.exports = { PRODUCTS, FREE_POINTS, SAFETY_PRO, product, rails, publicCatalog, usd, short, fill, editable, checkPrice, checkFreePoints, checkAiAllowance, adminPrices, X402_DEFAULT_CLIENT_CAP_CENTS };
+module.exports = { PRODUCTS, product, publicCatalog, fill, editable, checkPrice, adminPrices };

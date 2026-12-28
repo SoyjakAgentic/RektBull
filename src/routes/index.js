@@ -4,16 +4,8 @@ const db = require('../config/db');
 const siwe = require('../auth/siwe');
 const { requireAuth, requireEvmWallet, requireAdmin, requireFreshAdmin, requireFreshSignIn } = require('../middleware/auth');
 const { publicCatalog } = require('../payments/catalog');
-const { methods } = require('../payments/stablecoins');
-const credits = require('../payments/credits');
-const invoices = require('../payments/invoices');
-const passes = require('../payments/passes');
-const x402 = require('../payments/x402');
-const { paidRoute, takeAllowance } = require('../payments/gate');
+const { takeAllowance } = require('../payments/freeLimits');
 const services = require('../admin/services'); // admin-paused services (pausing never blocks a way out)
-const points = require('../payments/points');
-const { product: productOf } = require('../payments/catalog');
-const dd = require('../services/dueDiligence');
 const claude = require('../ai/claude');
 const usage = require('../providers/usage');
 
@@ -28,8 +20,8 @@ router.get('/health', async (_req, res) => {
   res.status(database === 'unreachable' ? 503 : 200).json({ ok: database !== 'unreachable', database });
 });
 
-// ── What's for sale, and how to pay ─────────────────────────────────────────
-router.get('/v1/catalog', (_req, res) => res.json({ products: publicCatalog(), free_points: require('../payments/catalog').FREE_POINTS }));
+// ── RektBull's fees outside the trade desks' own (payments/catalog.js) ──────
+router.get('/v1/catalog', (_req, res) => res.json({ products: publicCatalog() }));
 
 // What the built pages show that changes after a deploy (src/pages/siteState.js), and a data page's "At a glance" facts
 // (src/pages/glance.js): both read by public/common.js and put in as text.
@@ -44,13 +36,6 @@ router.get('/v1/glance', async (req, res) => {
   res.set('cache-control', 'public, max-age=60');
   res.json({ page: route, facts: await require('../pages/glance').facts(route) });
 });
-
-router.get('/v1/payment-methods', (_req, res) => res.json({
-  x402: { enabled: x402.enabled(), network: env.x402Network, asset: 'USDC' },
-  nowpayments: { enabled: require('../payments/nowpayments').enabled(), note: 'Any coin NOWPayments takes, on its own payment page; it charges a fee per payment. USDT/USDC top-ups here have none.' },
-  stablecoin_top_ups: { enabled: !!env.depositXpub, min_cents: env.minTopUpCents, chains: methods(env.paymentChains) },
-  direct_top_ups: require('../payments/directTopups').methods(),
-}));
 
 // ── Sign in with your wallet ────────────────────────────────────────────────
 // kind 'evm' (the default: Sign-In with Ethereum) or 'solana' (Sign In With Solana).
@@ -76,22 +61,7 @@ router.post('/v1/auth/unlink', requireAuth, fullSession, requireFreshSignIn, asy
 });
 
 router.get('/v1/me', requireAuth, async (req, res) => {
-  const active = await passes.active(req.account.id);
-  const now = active.find(p => new Date(p.starts_at) <= new Date());
-  let included = null;
-  if (now) {
-    const p = productOf(now.product);
-    included = {};
-    for (const [id, n] of Object.entries(p.included_per_month || {})) included[id] = await points.includedLeft(req.account.id, id, n);
-  }
-  res.json({
-    account: { ...req.account, ...(await siwe.wallets(req.account.id)) },
-    credits_cents: await credits.balance(req.account.id),
-    points: await points.status(req.account),
-    passes: active.map(p => ({ ...p, title: productOf(p.product).title })),
-    ...(included ? { pass_included: included } : {}),
-    ai_allowance: await require('../payments/aiAllowance').status(req.account.id),
-  });
+  res.json({ account: { ...req.account, ...(await siwe.wallets(req.account.id)) } });
 });
 
 // ── Your data: download it, or delete what can be deleted ──
@@ -109,72 +79,13 @@ router.post('/v1/me/delete', requireAuth, async (req, res) => {
   }
 });
 
-// ── Credits, invoices and passes ────────────────────────────────────────────
-router.get('/v1/credits', requireAuth, async (req, res) => {
-  res.json({ balance_cents: await credits.balance(req.account.id), history: await credits.history(req.account.id) });
-});
-
-router.post('/v1/invoices', requireAuth, async (req, res) => {
-  res.status(201).json(await invoices.create(req.account.id, req.body || {}));
-});
-// A QR code of a deposit address, for an exchange's app to scan (an address only: nothing else is drawn).
-router.get('/v1/qr.svg', async (req, res) => {
-  const text = String(req.query.address || '');
-  if (!/^0x[0-9a-fA-F]{40}$/.test(text)) return res.status(400).json({ error: 'bad_request', message: 'address must be an EVM address.' });
-  const svg = await require('qrcode').toString(text, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#000000', light: '#ffffff' } });
-  res.set('content-type', 'image/svg+xml').set('cache-control', 'public, max-age=86400').send(svg);
-});
-router.get('/v1/invoices', requireAuth, async (req, res) => res.json({ invoices: await invoices.list(req.account.id) }));
-router.get('/v1/invoices/:id', requireAuth, async (req, res) => res.json(await invoices.get(req.account.id, req.params.id)));
-
-// Direct top-ups: USDT/USDC from the signed-in wallet straight to the treasury, matched by that wallet and a tagged
-// amount (payments/directTopups.js). The page makes one, the wallet sends it, the page reports the transaction.
-const directTopups = require('../payments/directTopups');
-router.post('/v1/topups', requireAuth, async (req, res) => res.status(201).json(await directTopups.create(req.account.id, req.body || {})));
-router.get('/v1/topups', requireAuth, async (req, res) => res.json({ topups: await directTopups.list(req.account.id) }));
-router.get('/v1/topups/:id', requireAuth, async (req, res) => res.json(await directTopups.read(req.account.id, req.params.id)));
-router.post('/v1/topups/:id/sent', requireAuth, async (req, res) => res.json(await directTopups.reportSent(req.account.id, req.params.id, req.body?.tx_hash)));
-
-// NOWPayments: a hosted checkout for credits or a pass; its notifications are signed, and every payment is read back before crediting.
-const nowpayments = require('../payments/nowpayments');
-const npCall = fn => async (req, res) => {
-  try { res.status(201).json(await fn(req)); } catch (err) {
-    if (err instanceof nowpayments.NowPaymentsError) return res.status(err.status).json({ error: 'refused', message: err.message });
-    throw err;
-  }
-};
-router.post('/v1/checkout/nowpayments', requireAuth, npCall(req => nowpayments.createCheckout(req.account.id, req.body || {})));
-router.get('/v1/checkout/:id', requireAuth, async (req, res) => {
-  try { res.json(await nowpayments.get(req.account.id, req.params.id)); } catch (err) {
-    if (err instanceof nowpayments.NowPaymentsError) return res.status(err.status).json({ error: 'not_found', message: err.message });
-    throw err;
-  }
-});
-router.post('/v1/nowpayments/ipn', async (req, res) => {
-  const { status, result } = await nowpayments.handleIpn(req.body, req.get('x-nowpayments-sig'));
-  res.status(status).json({ result });
-});
-router.get('/v1/admin/hosted-invoices', requireAuth, requireAdmin, async (req, res) => {
-  const { rows } = await db.query(`SELECT h.*, a.wallet FROM hosted_invoices h JOIN accounts a ON a.id = h.account_id WHERE ($1::text IS NULL OR h.status = $1) ORDER BY h.created_at DESC LIMIT 200`, [req.query.status || null]);
-  res.json({ invoices: rows });
-});
-
-/* ── RektBull Points (rewards/points.js): a rebate of trading fees, spent on subscriptions ── */
+/* ── RektBull Points (rewards/points.js): a rebate of trading fees ── */
 const rewardPoints = require('../rewards/points');
 router.get('/v1/points', requireAuth, async (req, res) => res.json(await rewardPoints.overview(req.account.id)));
 router.get('/v1/points/info', (_req, res) => {
   const c = rewardPoints.config();
-  res.json({ point_usd: c.point_usd, rebate_pct: c.rebate_bps / 100, cap: c.cap, total_supply: c.total_supply, token_note: c.token_note, subscriptions: rewardPoints.passPrices(c) });
+  res.json({ point_usd: c.point_usd, rebate_pct: c.rebate_bps / 100, cap: c.cap, total_supply: c.total_supply, token_note: c.token_note });
 });
-router.post('/v1/points/passes/:product', requireAuth, async (req, res) => {
-  try {
-    res.status(201).json(await rewardPoints.buyPass(req.account.id, req.params.product));
-  } catch (err) {
-    if (err instanceof rewardPoints.NotEnoughPoints) return res.status(402).json({ error: err.code, message: err.message });
-    throw err;
-  }
-});
-
 /* ── Referrals (rewards/referrals.js): codes, earnings, and withdrawals the receiving wallet signs ── */
 const referrals = require('../rewards/referrals');
 const refHandle = fn => async (req, res) => {
@@ -196,7 +107,7 @@ router.post('/v1/referrals/withdrawals', requireAuth, fullSession, refHandle(asy
 router.post('/v1/referrals/withdrawals/:id/sign', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.confirmWithdrawal(req.account, req.params.id, req.body?.signature))));
 router.post('/v1/referrals/withdrawals/:id/cancel', requireAuth, fullSession, refHandle(async (req, res) => res.json(await referrals.cancelWithdrawal(req.account, req.params.id))));
 
-/* ── AI forecasts and proposals (forecasts/): a public track record; proposals for Safety Pro users who ask ── */
+/* ── AI forecasts and proposals (forecasts/): a public track record; proposals for signed-in users who ask ── */
 const aiProposals = require('../forecasts/proposals');
 router.get('/v1/forecasts/track-record', async (req, res) => {
   res.set('cache-control', 'public, max-age=300');
@@ -215,14 +126,13 @@ router.get('/v1/ai/proposals', requireAuth, async (req, res) => {
   await memes.expire(req.account.id, s); // so the page is right even if the worker is behind
   res.json({
     settings: await aiProposals.getSettings(req.account.id), proposals: await memes.withPriceNow(await aiProposals.list(req.account.id)),
-    ai_credits: await require('../payments/aiAllowance').status(req.account.id),
-    offered: { polymarket: !!s.polymarket_proposals, hyperliquid: !!s.hyperliquid_proposals, meme: !!s.meme_proposals }, price_usd: s.proposal_usd, edge_pct: s.edge_pct,
+    offered: { polymarket: !!s.polymarket_proposals, hyperliquid: !!s.hyperliquid_proposals, meme: !!s.meme_proposals }, edge_pct: s.edge_pct,
     meme: {
-      price_usd: s.meme_proposal_usd, rules: require('../memes/signals').RULES, refresh_minutes: s.meme_refresh_minutes, expiry_hours: s.meme_expiry_hours,
+      rules: require('../memes/signals').RULES, refresh_minutes: s.meme_refresh_minutes, expiry_hours: s.meme_expiry_hours,
       thresholds: { min_liquidity_usd: s.meme_min_liquidity_usd, min_volume_usd: s.meme_min_volume_usd, min_buys: s.meme_min_buys },
       about: 'AI picks are young coins on Base, BNB Chain and Solana that RektBull\'s rules picked and that passed its safety checks, with a short AI explanation of the facts. Acting on one opens the Trade desk, whose checks run again before you sign. Most meme coins lose most of their value: a pick is not a recommendation, and no coin is called safe.',
     },
-    about: 'AI proposals are suggestions from a shared AI forecast, offered when its probability beats the market price by the edge shown. Seeing one is free; acting on one costs AI credits from Safety Pro (the 30-day allowance first, then a top-up). Nothing is traded until you check the order and sign it yourself. Not financial advice: check the public track record.',
+    about: 'AI proposals are suggestions from a shared AI forecast, offered when its probability beats the market price by the edge shown. Seeing one and acting on one are free; an order from one carries RektBull\'s AI builder fee, which Polymarket charges on fills only. Nothing is traded until you check the order and sign it yourself. Not financial advice: check the public track record.',
     ai_fee: require('../polymarket/desk').config().ai_fee,
   });
 });
@@ -237,44 +147,7 @@ router.post('/v1/ai/proposals/:id/:action(approve|dismiss)', requireAuth, async 
   }
 });
 
-/* ── Safety Pro AI top-ups (payments/aiTopups.js): AI usage on top of the 30-day allowance ── */
-router.post('/v1/ai/topups', requireAuth, async (req, res) => {
-  const aiTopups = require('../payments/aiTopups');
-  try {
-    res.status(201).json(await aiTopups.buy(req.account.id, req.body?.amount_usd, req.body?.pay_with));
-  } catch (err) {
-    if (err instanceof aiTopups.TopUpRefused) return res.status(err.status).json({ error: err.code, message: err.message });
-    if (err instanceof require('../rewards/points').NotEnoughPoints) return res.status(402).json({ error: err.code, message: err.message });
-    throw err;
-  }
-});
-
-router.post('/v1/passes/:product', requireAuth, async (req, res) => {
-  try {
-    res.status(201).json(await passes.buy(req.account.id, req.params.product, `manual:${req.account.id}:${Date.now()}`));
-  } catch (err) {
-    if (err instanceof credits.InsufficientCredits) {
-      return res.status(402).json({ error: 'insufficient_credits', balance_cents: err.balance, needed_cents: err.needed, top_up: 'POST /v1/invoices' });
-    }
-    throw err;
-  }
-});
-
-// ── Paid runs: token due diligence ──────────────────────────────────────────
-const target = req => dd.parseTarget(req.body);
-
 router.get('/v1/tokens/chains', (_req, res) => res.json({ chains: require('../services/tokenRisk').SCAN_CHAINS }));
-
-router.post('/v1/tokens/quick-check', paidRoute('token_quick_check', { validate: target, run: input => dd.quickCheck(input) }));
-
-router.post('/v1/tokens/report', paidRoute('token_report', {
-  validate: req => (claude.available() ? target(req) : { error: 'Reports are not available yet: the AI key is not configured' }),
-  run: input => dd.fullReport(input),
-}));
-
-// ── Launch Safety: was a new token's supply bundled at launch, and are the bundlers selling? ──
-const launchSafety = require('../services/launchSafety');
-router.post('/v1/launch/check', paidRoute('launch_check', { validate: req => launchSafety.parse(req.body), run: input => launchSafety.check(input) }));
 
 const { FREE_LIMITS } = require('../payments/freeLimits');
 

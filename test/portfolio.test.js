@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ...(DB ? { DATABASE_URL: DB } : {}) });
 const explorer = require('../src/providers/explorer');
 const rpc = require('../src/providers/rpc');
 const prices = require('../src/providers/prices');

@@ -15,7 +15,7 @@ const RECEIVER = '0x' + 'b1'.repeat(20);
 const AUTO_FEE = '0x' + 'b2'.repeat(20);
 Object.assign(process.env, {
   GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10', GMX_AUTO_ENABLED: 'true',
-  GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE, JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '',
+  GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE, JWT_SECRET: 'test-secret',
 });
 if (process.env.TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
 for (const k of Object.keys(require.cache)) if (k.includes('/src/')) delete require.cache[k];

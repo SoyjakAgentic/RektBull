@@ -1,8 +1,8 @@
 # AI forecasts and proposals
 
 The owner chose option (b) on 21 November 2026: the AI proposes trades, and the
-user approves and signs each one. Proposals are paid from Safety Pro AI
-credits. Separately, users can turn on automatic entries through a Polymarket
+user approves and signs each one. Proposals are free; RektBull is paid only by the AI builder fee on what
+fills (the owner, 26 December 2026: no AI credits). Separately, users can turn on automatic entries through a Polymarket
 Session Key (below, and docs/POLYMARKET.md). Everything here starts **off**
 (admin panel, "AI forecasts and proposals").
 
@@ -41,17 +41,13 @@ is under the admin panel's daily AI budget.
 
 ## What a user pays
 
-- **Seeing a proposal is free.** **Acting on one** ("Review the order") costs
-  `proposal_usd` ($0.25 by default) of Safety Pro AI credits, charged once.
-  Ten proposals acted on cost $2.50. Dismissing one is free.
+- **Seeing, acting on and dismissing a proposal are free.**
 - **The AI builder fee:** the order from a proposal carries RektBull's AI
   builder code (docs/POLYMARKET.md): 1% of what fills when it takes liquidity,
   0.5% when it rests in the book, charged by Polymarket on fills only. It
   can't pay more than the proposal's limit price.
-- **Order of payment:** the 30-day allowance pays first, then an AI top-up
-  (docs/PAYMENTS.md, $5, $20 or $50, paid with credits or RektBull Points).
-  With neither, no proposal is offered, and one already offered can't be
-  acted on until the user tops up.
+- **What the AI costs RektBull** (the forecasts' model calls) is capped by the admin panel's daily AI budget, not
+  charged to users; the admin switch turns the forecasts off.
 - **Daily limit:** users set how many proposals a day they want (1 to 50).
 
 ## What approving does
@@ -71,9 +67,7 @@ The AI gives the probability and its sources; the rules in code decide:
 - **Price:** no worse than the AI's probability minus the edge.
 - **Size:** the user's limits, at least $25.
 - **Exits:** buys only; no automatic selling.
-- **Fees:** the AI builder fee (1% of what fills, charged by Polymarket), and
-  the automation fee (1% of what fills, at least $0.25, from AI credits), both
-  only on a fill.
+- **Fees:** the AI builder fee only (1% of what fills, charged by Polymarket on the fill).
 
 ## Before switching proposals on
 
@@ -93,9 +87,8 @@ Cost at the defaults (docs estimate, measured in the AI usage report):
 ## Settings (admin panel; logged)
 
 `polymarket`, `polymarket_proposals`, `markets`, `refresh_hours`,
-`research_per_day`, `web_searches`, `edge_pct`, `proposal_usd`, and for
-automatic entries `polymarket_auto`, `auto_edge_pct`, `auto_fee_pct`,
-`auto_fee_min_usd`, `auto_min_order_usd`. The models are
+`research_per_day`, `web_searches`, `edge_pct`, and for
+automatic entries `polymarket_auto`, `auto_edge_pct`, `auto_min_order_usd`. The models are
 `FORECAST_SCREEN_MODEL` and `FORECAST_MODEL` (environment), called only from
 `src/ai/claude.js`.
 

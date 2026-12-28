@@ -488,7 +488,8 @@ each phase behind a gate:
   leader's position, with the user's own take-profit and trailing stop (neither is built). **Gate:** each venue stable
   for two weeks, and the owner's approval of automatic cross-venue triggers.
 - **Phase 3:** cross-venue triggers (alerts and one-tap trades first), fund-once top-ups through cross-chain swaps to the
-  user's own wallets (never a shared deposit balance), Pro tools sold as prepaid passes (never a monthly pull).
+  user's own wallets (never a shared deposit balance). RektBull sells no plans or passes (the owner, 26 December
+  2026): it's paid by fees on results only.
 
 **The external audit** (docs/AUDIT_BRIEF.md): nothing may hold real funds until it's done. It covers the Trade Router's
 H-1 fix, the Safe Module (never audited), the Meme Router, the Meme and DEX budgets with the 0x

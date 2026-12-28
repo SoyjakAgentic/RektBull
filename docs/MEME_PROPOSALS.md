@@ -96,9 +96,6 @@ done since it was made.
   earner, and the 1% trade fee pays for the picks. They cost about $1 to $5 a
   month to run in all, whatever the number of users (see Cost).
 - **"Review the trade"** opens the Trade desk on that coin.
-- **A price can be set** in the admin panel (`meme_proposal_usd`). Acting on a
-  pick then costs that much in AI credits, once. Only accounts with credits
-  are offered picks, and a user without credits is pointed to a top-up.
 - **The trade:** the Trade desk runs its full checks again, and the bundle
   check for a young coin. The user sets the amount and signs. RektBull's usual
   1% trade fee applies, and Points rebate it as usual.
