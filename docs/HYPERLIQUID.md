@@ -261,13 +261,15 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   the fill price to the liquidation price Hyperliquid shows for the position
   (`src/lib/liqStop.js`), here and when an open's exits are first placed,
   rounded towards the entry (the other way if that lands on the entry), and
-  only strictly between the liquidation and the entry, and the user is told; with no price tick between them, or that price
+  only strictly between the liquidation and the entry, and the user is told (only once Hyperliquid confirms that
+  stop-loss, kept though a take-profit after it fails, and kept when only the take-profit is placed later); with no price tick between them, or that price
   unread (when an open's exits are first placed, it's read for at most 3
   seconds, and only for a stop-loss), it's placed as asked.
   RektBull's pause doesn't hold this up: it only protects a position. Nothing
   is placed, and the user is told why and to set it on the Perps page, when the
   position is gone or on the other side (none is needed), something in that
-  market was sold back (bought back, for a short) since the open other than a
+  market was sold back (bought back, for a short) since the open filled (from
+  its own first fill, not from when it was queued) other than a
   copy's own closes (the position held now may not be the one opened: its
   exits, at the old fill price, wouldn't match it), the price has already
   passed the trigger (it would fire at once: close or protect the position),

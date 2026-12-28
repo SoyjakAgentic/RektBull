@@ -426,3 +426,144 @@ test('#264 review 2: Hyperliquid reads the liquidation price for at most a few s
     assert.equal(await hlAuto._liqOf('0x' + '1'.repeat(40), 'ETH'), 2100);
   } finally { markets.account = real; }
 });
+
+const posts = (s, type) => s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.type === type).length;
+
+test('#264 review 3: what the user sold before the open filled is their own: the open\'s missing exits are still placed', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  const entry = (await row(s, i.id)).result.find(x => !x.exit && Number(x.executedQty) > 0);
+  // Queued ten minutes ago; the user sold some of their own ETH five minutes ago; the open filled a minute ago.
+  await s.db.query(`UPDATE aster_auto_intents SET created_at = now() - interval '10 minutes' WHERE id = $1`, [i.id]);
+  s.trades = [
+    { symbol: 'ETHUSDT', id: 1, orderId: 777001, side: 'SELL', qty: '0.5', price: '3000', time: Date.now() - 5 * 60000 },
+    { symbol: 'ETHUSDT', id: 2, orderId: Number(entry.orderId), side: 'BUY', qty: entry.executedQty, price: entry.avgPrice, time: Date.now() - 60000 },
+  ];
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(heldStops(s).length, 1, 'placed: nothing reduced the position since the open filled');
+  assert.match((await row(s, i.id)).error, /stop-loss was placed after a delay/);
+});
+
+test('#264 review 3: a position closed and opened again just before a missing exit is placed is another one: none is placed on it', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  s.exitDown = false;
+  const amt = s.positions.ETHUSDT.positionAmt;
+  const db = require('../src/config/db');
+  const real = db.holdTx;
+  // The user closes it and opens the same again on the Aster page, just before the grant is held to place the exit.
+  db.holdTx = fn => {
+    db.holdTx = real;
+    s.trades = [
+      { symbol: 'ETHUSDT', id: 1, orderId: 777002, side: 'SELL', qty: amt, price: '3000', time: Date.now() },
+      { symbol: 'ETHUSDT', id: 2, orderId: 777003, side: 'BUY', qty: amt, price: '3000', time: Date.now() },
+    ];
+    return real(fn);
+  };
+  t.after(() => { db.holdTx = real; });
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(heldStops(s).length, 0, 'no stop-loss from the old fill price on the new position');
+  const r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /reduced or closed since it opened, so they would no longer match it/);
+});
+
+test('#264 review 3: a retry still on its way is waited for, never sent again under another id beside it', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  await due(s, i.id);
+  await auto.restoreExits(); // the retry gets no answer: it may still reach Aster
+  s.exitDownFor = null;
+  const n = posts(s, 'TAKE_PROFIT_MARKET');
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(posts(s, 'TAKE_PROFIT_MARKET'), n, 'not sent again while the retry may still arrive');
+  assert.ok((await row(s, i.id)).exits_missing_since, 'still to place');
+  // Once it can no longer arrive, the next one is sent.
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT jsonb_agg(CASE WHEN e ? 'attempt' THEN e || jsonb_build_object('at', $2::bigint) ELSE e END) FROM jsonb_array_elements(result) e) WHERE id = $1`, [i.id, Date.now() - auto.ATTEMPT_SETTLE_MS - 1000]);
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(posts(s, 'TAKE_PROFIT_MARKET'), n + 1);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 1);
+});
+
+test('#264 review 3: a copy\'s close read back as filled marks its exits to cancel in the same write, so a stop between the two loses none', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  s.answer = 'lost';
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  assert.equal((await row(s, c.id)).status, 'unknown');
+  s.answer = 'result';
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  // The service stops right after recording the close, before its copy's stop-loss is looked for.
+  const db = require('../src/config/db');
+  const real = db.query;
+  let stopped = false;
+  db.query = function (sql, ...rest) {
+    if (!stopped && /^SELECT result FROM aster_auto_intents WHERE id = \$1/.test(sql)) { stopped = true; throw new Error('the service stopped'); }
+    return real.call(this, sql, ...rest);
+  };
+  t.after(() => { db.query = real; });
+  await auto.reconcile().catch(() => {});
+  db.query = real;
+  assert.ok(stopped);
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.ok(r.exits_missing_since, 'marked in the same write: the next passes cancel its exits');
+  assert.equal(stop.status, 'NEW');
+  await due(s, c.id);
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.equal(stop.status, 'CANCELED', 'cancelled by the next pass');
+  assert.equal(r.exits_missing_since, null);
+  await due(s, c.id);
+  await auto.restoreExits(); // nothing more to do
+  assert.equal(cancels(s).length, 1);
+});
+
+test('#264 review 3: a brought-in stop-loss\'s note is kept when the take-profit after it fails', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.liq = { ETHUSDT: 2800 };
+  s.exitDownFor = new Set(['TAKE_PROFIT_MARKET']);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 5, stop_loss_pct: 15, take_profit_pct: 10 });
+  await auto.tick();
+  const r = await row(s, i.id);
+  assert.equal(stops(s)[0].p.stopPrice, '2821.5');
+  assert.match(r.error, /stop-loss was placed at 2821\.5, not 2562\.7/);
+  assert.match(r.error, /isn't placed yet: RektBull is placing it/);
+});
+
+test('#264 review 3: the liquidation price is read only for a stop-loss, and for at most a few seconds', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const reads = () => s.sent.filter(x => x.path === '/fapi/v3/positionRisk').length;
+  let n = reads();
+  await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, take_profit_pct: 10 });
+  await auto.tick();
+  const tpOnly = reads() - n;
+  n = reads();
+  await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  assert.equal(tpOnly, reads() - n - 1, 'a take-profit alone waits for no position read');
+  // A position read that doesn't answer in time: the stop-loss is placed as asked, without waiting for it.
+  s.onPost = p => { if (p.type === 'LIMIT') s.onPositions = () => new Promise(resolve => setTimeout(resolve, 5000)); };
+  s.positions = {}; // the user closed those
+  const t0 = Date.now();
+  await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'short', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  assert.ok(Date.now() - t0 < 4500, `${Date.now() - t0} ms`);
+  assert.equal(stops(s).at(-1).p.side, 'BUY');
+  s.onPositions = null;
+  await new Promise(resolve => setTimeout(resolve, 5000)); // the late read finishes before the next test
+});

@@ -7,7 +7,7 @@
  *   - lostExit: the next stop-loss or take-profit is taken, its answer lost; exitDown: the next ones aren't taken and
  *     get no answer (exitDownFor: a Set of the order types that aren't); refuseExit: the next one is refused with that Aster error code;
  *   - liq: { symbol: price }, the liquidation price Aster shows on that position; cancelDown: cancels get no answer;
- *   - trades, failTrades, failQuery, queryDown, partial, onPost, onQuery: the account's trades and reads, as before.
+ *   - trades, failTrades, failQuery, queryDown, partial, onPost, onQuery, onPositions: the account's trades and reads, as before.
  * The caller sets the environment (ASTER_BUILDER_ADDRESS = BUILDER, ASTER_AGENT_IP_WHITELIST = IPS) before requiring src.
  */
 const { ethers } = require('ethers');
@@ -52,6 +52,7 @@ async function setup(t, limits) {
     const a = asterKeys.agents(approved, { method, path, p });
     if (a) return a;
     if (path === '/fapi/v3/builder') return ok([{ builderAddress: BUILDER, maxFeeRate: '0.001' }]);
+    if (path === '/fapi/v3/positionRisk' && s.onPositions) await s.onPositions(p); // as positions are read
     if (path === '/fapi/v3/positionRisk') return ok(Object.values(s.positions).filter(x => !p.symbol || x.symbol === p.symbol).map(x => ({ ...x, liquidationPrice: String(s.liq?.[x.symbol] ?? 0) })));
     if (path === '/fapi/v3/marginType') return { status: 400, data: { code: -4046, msg: 'No need to change margin type.' } };
     if (path === '/fapi/v3/userTrades') { // the account's trades: the user's own, as the test sets them

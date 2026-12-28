@@ -686,9 +686,19 @@ function exitTrigger(intent, type, avg, m, liq) {
  * recorded in `results` even when it fails, so one Aster took whose answer was lost is found by it. Returns notes for the
  * user (a stop-loss brought in); throws when one couldn't be placed, what was placed before it staying in `results`.
  */
-async function placeExits(g, intent, m, { types, qty, avg, liq, results, purpose, triggers = {}, cids = {}, before }) {
+const LIQ_READ_MS = 3000;
+/** The position's liquidation price as Aster shows it, or null: unread (failed, or slower than LIQ_READ_MS), or none. */
+async function liqOf(g, symbol, purpose) {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(() => resolve(null), LIQ_READ_MS); });
+  try {
+    return await Promise.race([positionOf(g, symbol, purpose).then(p => Number(p?.liquidationPrice) || null, () => null), late]);
+  } finally { clearTimeout(timer); }
+}
+
+async function placeExits(g, intent, m, { types, qty, avg, liq, results, purpose, triggers = {}, cids = {}, before, notes = [] }) {
+  // notes: the caller's, so a stop-loss's note survives a take-profit that fails after it (#264 review).
   const buy = intent.side === 'long';
-  const notes = [];
   for (const type of types) {
     const { stopPrice, note } = triggers[type] || exitTrigger(intent, type, avg, m, liq);
     // A stop closes at a loss: no fee. On a trade RektBull decided, the take-profit closes at a profit and carries that fee.
@@ -821,18 +831,27 @@ async function restoreExitsOf(r) {
   }
   // The same position, not one opened since on the same side: nothing in this market was sold back (bought back, for a
   // short) since the open but the copy's own closes and exits. Otherwise its exits, at the old fill price, aren't placed.
-  const ours = new Set([...past, ...closes.flatMap(c => (Array.isArray(c.result) ? c.result : []))].filter(x => x.orderId).map(x => String(x.orderId)));
-  for (const { st } of exits) if (st?.orderId !== undefined && st?.orderId !== null) ours.add(String(st.orderId));
-  const trades = await tradesSince(g, r.symbol, new Date(r.created_at).getTime(), purpose); // can't be read: next pass
-  if (trades.some(t => t.side === (buy ? 'SELL' : 'BUY') && !ours.has(String(t.orderId)))) {
-    return handBack(x => left(x, 'the position was reduced or closed since it opened, so they would no longer match it'));
-  }
+  const reducedElsewhere = async now => { // can't be read: throws (next pass)
+    const ours = new Set([...past, ...closes.flatMap(c => (Array.isArray(c.result) ? c.result : []))].filter(x => x.orderId).map(x => String(x.orderId)));
+    for (const { st } of now) if (st?.orderId !== undefined && st?.orderId !== null) ours.add(String(st.orderId));
+    const trades = await tradesSince(g, r.symbol, new Date(r.created_at).getTime(), purpose);
+    // From the open's own first fill, as copiedQty counts: what the user traded before it filled was their own (#264 review).
+    const entry = String(fill?.orderId || '');
+    const filledAt = Math.min(...trades.filter(t => entry && String(t.orderId) === entry).map(t => Number(t.time)).filter(n => n > 0));
+    const since = Number.isFinite(filledAt) ? filledAt : new Date(r.created_at).getTime();
+    return trades.some(t => t.side === (buy ? 'SELL' : 'BUY') && Number(t.time) >= since && !ours.has(String(t.orderId)));
+  };
+  const reducedNote = x => left(x, 'the position was reduced or closed since it opened, so they would no longer match it');
+  if (await reducedElsewhere(exits)) return handBack(reducedNote);
   // Any Aster took though its answer was lost: read back by client order id, never sent twice. One Aster cancelled,
   // expired or rejected isn't sent again under the same id: the user is told.
   const missing = [];
   const cids = {};
   for (const type of due) {
     const st = await readExit(g, type); // can't be read: next pass
+    // A retry recorded under ATTEMPT_SETTLE_MS ago that Aster doesn't show may still be on its way (a service that
+    // stopped after handing it over): waited for, never sent again under a new id beside it (#264 review).
+    if (st.status === 'NONE' && past.some(x => x.exit === type && inFlight(x, null))) return null;
     if (st.status === 'NONE') {
       const attempt = tried(type).length; // the next id: none of those tried is Aster's
       if (attempt > EXIT_ATTEMPTS) return handBack(x => left(x, `Aster took none of ${EXIT_ATTEMPTS + 1} tries`));
@@ -851,6 +870,7 @@ async function restoreExitsOf(r) {
   const passed = missing.filter(type => (triggers[type].up ? !(Number(triggers[type].stopPrice) > m.mark) : !(Number(triggers[type].stopPrice) < m.mark)));
   const placeNow = missing.filter(type => !passed.includes(type));
   const notes = [];
+  const placedNotes = []; // a stop-loss's note, kept though a take-profit after it fails (#264 review)
   if (placeNow.length && Number(qty) > 0) {
     // Each new client order id is recorded before it's sent, so if the service stops before the answer is recorded, the
     // next pass reads it back (and a copy's close cancels it) rather than taking it for one never sent (#264 review).
@@ -860,21 +880,31 @@ async function restoreExitsOf(r) {
       // Signed only while the grant is still on, held until they're placed: a revoke meanwhile waits (#264 review).
       // The exits are read again just before (one may have filled more since), and each request is sent only while the
       // grant is still held (#264 review).
+      // The position is read again there too, and what else traded in the market: closed and opened again on the same
+      // side since the first reads, it's another position, and these exits aren't placed on it (#264 review).
       const h = await whileGrantOn(r.grant_id, async alive => {
         const now = await readExits(g, r.symbol, past, purpose);
         const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
-        const q = A.toStep(Math.min(opened - closed - took, Math.abs(amt)), m.step);
+        const p = await positionOf(g, r.symbol, purpose);
+        const held = Number(p?.positionAmt || 0);
+        if (!held || (held > 0) !== buy) return { gone: true };
+        if (await reducedElsewhere(now)) return { reduced: true };
+        const q = A.toStep(Math.min(opened - closed - took, Math.abs(held)), m.step);
         if (now.some(({ st }) => st?.status === 'FILLED') || !(Number(q) > 0)) return { spent: true };
-        return { notes: await placeExits(g, r, m, { types: placeNow, qty: q, avg, liq, results, purpose, triggers, cids, before: alive }) };
+        await placeExits(g, r, m, { types: placeNow, qty: q, avg, liq, results, purpose, triggers, cids, before: alive, notes: placedNotes });
+        return {};
       });
       if (h.ended) return handBack(x => left(x, 'automatic trading ended for this account first'));
+      if (h.out.gone) return handBack(x => `The position was closed before its ${exitNames(x)} was placed: none is needed now.`);
+      if (h.out.reduced) return handBack(reducedNote);
       if (h.out.spent) return handBack(x => `The position's own stop-loss or take-profit closed it before its ${exitNames(x)} was placed: none is needed now.`);
-      notes.push(...h.out.notes);
+      notes.push(...placedNotes);
     } catch (err) {
       if (!(err instanceof AutoRefused) && !err.isAster && !(err instanceof relay.RelayRefused)) { // no answer: next pass, keeping what was placed
-        await recordExits(r, results, null, false);
+        await recordExits(r, results, placedNotes.length ? placedNotes.join(' ') : null, false);
         throw err;
       }
+      notes.push(...placedNotes);
       notes.push(left(placeNow.filter(type => missingExits(r, results).includes(type)), err.message));
     }
   }
@@ -899,6 +929,14 @@ const refOfName = n => (/^\d+$/.test(String(n)) ? { orderId: String(n) } : { ori
  */
 async function retryCancels(r) {
   const past = Array.isArray(r.result) ? r.result : [];
+  // A full close read back whose copy's exits weren't looked for yet (the service stopped first): done now, as when it
+  // closed (#264 review); with no key to read them with for EXITS_GIVE_UP_MS, the user is told.
+  if (past.some(x => x.sweep) && !past.some(x => x.swept)) {
+    const reader = await readerFor(r.grant_id);
+    if (reader) return afterCopyClosed(r, reader);
+    if (Date.now() - new Date(r.exits_missing_since).getTime() <= EXITS_GIVE_UP_MS) return null;
+    return finish(`The copy was closed, but whether its stop-loss or take-profit is still resting couldn't be read: cancel it on the Aster page if it is, or it could close part of your own ${r.symbol} position.`);
+  }
   const results = [];
   const finish = message => recordExits(r, results, message, true);
   const done = new Set(past.flatMap(x => x.cancelled || []).map(String));
@@ -939,21 +977,24 @@ async function settle(r) {
   // by the next passes (restoreExits), which read back by client order id any that were (AS2-1).
   const exitsDue = Number(o.executedQty) > 0 && r.side !== 'close' && missingExits(r, r.result).length > 0;
   const note = exitsDue ? ` ${EXITS_PENDING}` : '';
+  const fullClose = !!r.close_of && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty);
   // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
   const u = await db.tx(async c => {
     // Aster's order replaces what was kept of it, but its stop-loss and take-profit (placed before its answer was lost) stay.
     const { rows: [d] } = await c.query(`UPDATE aster_auto_intents SET status = 'done', filled_usd = $2, error = $4,
        result = $3::jsonb || COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(COALESCE(result, '[]'::jsonb)) e WHERE e ? 'exit'), '[]'::jsonb),
-       exits_missing_since = CASE WHEN $5 THEN now() END
+       exits_missing_since = CASE WHEN $5 OR $6 THEN now() END
        WHERE id = $1 AND status = 'unknown' RETURNING *`,
-      [r.id, usd, JSON.stringify([{ ...o, reconciled: true }]), `Its answer was lost; Aster shows it ${o.status}.${note}`, exitsDue]);
+      // A copy's close that filled in full: marked (sweep) in the same write, so if the service stops before its copy's
+      // exits are cancelled below, the next passes do it (retryCancels) (#264 review).
+      [r.id, usd, JSON.stringify([{ ...o, reconciled: true }, ...(fullClose ? [{ exit: true, sweep: true }] : [])]), `Its answer was lost; Aster shows it ${o.status}.${note}`, exitsDue, fullClose]);
     if (!d || !r.close_of || !(Number(o.executedQty) < Number(o.origQty))) return d;
     const w = await closeRest(d, `Aster closed ${Number(o.executedQty)} of the copy's ${Number(o.origQty)} ${r.symbol}`, c);
     return (await c.query('UPDATE aster_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [d.id, `${d.error} ${w}`])).rows[0];
   });
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
-  if (u && r.close_of && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty)) return afterCopyClosed(u, g);
+  if (u && fullClose) return afterCopyClosed(u, g);
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -985,9 +1026,11 @@ async function afterCopyClosed(row, g) {
     }
     if (!st?.status || ['NEW', 'PARTIALLY_FILLED'].includes(st.status) || inFlight(x, st)) exits.push(ref); // one still being sent too
   }
-  if (!exits.length) return row;
+  const results = [...(Array.isArray(row.result) ? row.result : []), { exit: true, swept: true }];
+  if (!exits.length) {
+    return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = NULL WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
+  }
   const fresh = freshNames(open?.result);
-  const results = [...(Array.isArray(row.result) ? row.result : [])];
   let warning;
   let retry = true; // cancelled again by the next passes (restoreExits, AS2-2), but not once the grant has ended
   // Nothing is signed once the user has stopped automatic trading or while RektBull has paused it: the user is told.
@@ -1005,7 +1048,7 @@ async function afterCopyClosed(row, g) {
     }
   }
   const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2, error = COALESCE($3, error),
-     exits_missing_since = CASE WHEN $4 THEN now() ELSE exits_missing_since END WHERE id = $1 RETURNING *`,
+     exits_missing_since = CASE WHEN $4 THEN COALESCE(exits_missing_since, now()) END WHERE id = $1 RETURNING *`,
     [row.id, JSON.stringify(results), warning, !!warning && retry]);
   return u;
 }
@@ -1206,13 +1249,15 @@ async function execute(row) {
           // The position's liquidation price as Aster shows it now: a stop-loss it would always come before is brought in
           // (AS2-4). Unread, the stop is placed as asked. What isn't placed now is placed by the next passes
           // (restoreExits), which read back by client order id what was (AS2-1).
-          const liq = await positionOf(g, intent.symbol, purpose).then(p => Number(p?.liquidationPrice) || null, () => null);
+          // Read only for a stop-loss, and for at most LIQ_READ_MS, so the exits aren't held up by it (#264 review).
+          const liq = exitTypes(intent).includes('STOP_MARKET') ? await liqOf(g, intent.symbol, purpose) : null;
+          const notes = []; // a stop-loss's note, kept though a take-profit after it fails (#264 review)
           try {
-            const notes = await placeExits(g, intent, m, { types: exitTypes(intent), qty: String(got), avg, liq, results, purpose });
-            if (notes.length) warning = notes.join(' ');
+            await placeExits(g, intent, m, { types: exitTypes(intent), qty: String(got), avg, liq, results, purpose, notes });
           } catch (err) {
             results.push({ exit: true, error: `The stop-loss or take-profit couldn't be placed yet: ${err.message}.` });
           }
+          if (notes.length) warning = notes.join(' ');
           if (missingExits(intent, results).length) {
             exitsMissing = true;
             warning = warning ? `${warning} ${EXITS_PENDING}` : EXITS_PENDING;

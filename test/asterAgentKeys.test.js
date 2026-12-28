@@ -57,6 +57,7 @@ async function setup(t) {
     if (dup && s.loseNext) { s.loseNext = false; return { status: 504, data: 'gateway timeout' }; }
     if (dup) return { status: 400, data: { code: -4116, msg: 'ClientOrderId is duplicated.' } };
     if (path === '/fapi/v3/order' && method === 'GET' && s.absent.has(p.origClientOrderId)) return { status: 400, data: { code: -2013, msg: 'Order does not exist.' } };
+    if (path === '/fapi/v3/order' && method === 'GET' && s.refuseQuery?.[p.origClientOrderId]) return { status: 400, data: s.refuseQuery[p.origClientOrderId] }; // a refusal that isn't "no such order"
     if (path === '/fapi/v3/order' && method === 'GET' && !s.queried && s.orders[p.origClientOrderId]) return ok(s.orders[p.origClientOrderId]);
     if (path === '/fapi/v3/order' && method === 'GET') return ok({ orderId: 4242, clientOrderId: s.queried || p.origClientOrderId, symbol: p.symbol, status: 'FILLED', executedQty: '0.001', avgPrice: '65000' });
     if (path === '/fapi/v3/order' && method === 'POST') {
@@ -459,6 +460,16 @@ test('the signing service signs for Aster only what the user\'s terms and its ow
   s.ledger.query = recordAfter;
   assert.equal(s.sent.filter(x => x.p.newClientOrderId === W('slexit1')).length, 1, 'Aster took it');
   await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit1' });
+  // Only Aster's "Order does not exist" says such an exit is gone: any other refusal of the read says nothing either way,
+  // so the trade service keeps it to cancel again, and warns the user, rather than taking it for gone (#264 review).
+  s.ledger.query = function (sql, ...rest) { if (/UPDATE signer\.aster_orders SET order_id/.test(sql)) throw new Error('the ledger went away'); return recordAfter.call(this, sql, ...rest); };
+  await assert.rejects(req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit0' }), /the ledger went away/);
+  s.ledger.query = recordAfter;
+  s.refuseQuery = { [W('slexit0')]: { code: -1000, msg: 'An unknown error occured while processing the request.' } };
+  await assert.rejects(req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit0' }), refused('not_verified'));
+  assert.equal(s.sent.filter(x => x.method === 'DELETE' && x.p.origClientOrderId === W('slexit0')).length, 0, 'not cancelled, and not taken for gone');
+  s.refuseQuery = null;
+  await req('cancel', { symbol: 'BTCUSDT', origClientOrderId: 'slexit0' });
   await req('order', { symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: '61750', quantity: '0.002', reduceOnly: 'true', workingType: 'MARK_PRICE', newClientOrderId: 'slexit2' });
   // The user's own stop holds a client id, made a moment ago with the very size and price an automatic exit would use.
   // An order the trade service names after it goes to Aster under the signing service's own id, so it never meets the

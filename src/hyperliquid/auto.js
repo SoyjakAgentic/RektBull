@@ -845,6 +845,14 @@ async function sendExits(exits, intent, g, signer, results, extra = {}) {
   }
 }
 
+/** The note of a brought-in stop-loss Hyperliquid confirmed (an order id), recorded on it (liq_note); or null. */
+function slNote(results, notes) {
+  const sl = results.find(x => x.exit && x.tpsl === 'sl' && x.oid);
+  if (!sl || !notes.length) return null;
+  sl.liq_note = notes.join(' ');
+  return sl.liq_note;
+}
+
 /** The exits an open asked for that its results don't show placed (by Hyperliquid's answer with an order id). */
 const missingExits = (intent, results) => EXIT_KINDS(intent).filter(k => !results.some(x => x.exit && x.oid && x.tpsl === k));
 const filledOf = rs => (Array.isArray(rs) ? rs : []).filter(x => x.filled && !x.exit).reduce((s, x) => s + Number(x.size), 0);
@@ -979,7 +987,10 @@ async function restoreExitsOf(r) {
   // short) since the open, but a copy's own closes. Otherwise its exits, at the old fill price, aren't placed.
   const fills = await hl.info({ type: 'userFills', user: g.wallet }, { ttl: 0 });
   if (!Array.isArray(fills)) return null;
-  const since = new Date(r.created_at).getTime();
+  // From the open's own first fill (what the user traded before it filled was their own), else from the queue (#264 review).
+  const entryOid = Number(entry?.oid);
+  const filledAt = Math.min(...fills.filter(f => entryOid && Number(f.oid) === entryOid).map(f => Number(f.time)).filter(n => n > 0));
+  const since = Number.isFinite(filledAt) ? filledAt : new Date(r.created_at).getTime();
   const reducing = r.side === 'long' ? 'A' : 'B';
   if (fills.some(f => f.coin === r.coin && f.side === reducing && Number(f.time) >= since && !closeOids.has(Number(f.oid)))) {
     return handBack(k => left(k, 'the position was reduced or closed since it opened, so they would no longer match it'));
@@ -1023,7 +1034,10 @@ async function restoreExitsOf(r) {
   const notes = [];
   const placed = results.filter(x => x.oid).map(x => x.tpsl);
   if (placed.length) notes.push(`Its ${names(placed)} ${placed.length > 1 ? 'were' : 'was'} placed after a delay.`);
-  if (placed.includes('sl')) notes.push(...liqNotes);
+  // The stop-loss's note: this one's, once confirmed, else the one placed before (kept when only a take-profit is placed
+  // now, #264 review).
+  const note = slNote(results, liqNotes) || past.find(x => x.exit && x.tpsl === 'sl' && x.oid && x.liq_note)?.liq_note;
+  if (note) notes.push(note);
   const refused = results.filter(x => x.error);
   if (refused.length) {
     const kinds = [...new Set(refused.flatMap(x => x.not_placed || [x.tpsl]).filter(Boolean))];
@@ -1240,16 +1254,20 @@ async function execute(row) {
       if (f && EXIT_KINDS(intent).length) {
         // The stop and the take-profit: reduce-only, so they can only close what was opened. What isn't placed now is
         // placed by the next passes (restoreExits), which read back by client id what was.
+        let liq = null;
+        const liqNotes = [];
         try {
           // The position's liquidation price as Hyperliquid shows it now (AS2-4): unread, the stop is placed as asked.
           // Read only for a stop-loss, and for at most LIQ_READ_MS, so the exits aren't held up by a slow read (#264 review).
-          const liq = EXIT_KINDS(intent).includes('sl') ? await liqOf(g.wallet, intent.coin) : null;
-          const liqNotes = [];
+          liq = EXIT_KINDS(intent).includes('sl') ? await liqOf(g.wallet, intent.coin) : null;
           await sendExits(exitOrders(intent, m, f.avg_px, H.formatSize(f.size, m.sz_decimals), EXIT_KINDS(intent), { liq, notes: liqNotes }), intent, g, signer, results);
-          if (liqNotes.length) warning = warning ? `${warning} ${liqNotes.join(' ')}` : liqNotes.join(' ');
         } catch (err) {
           results.push({ exit: true, error: `The stop-loss or take-profit couldn't be placed yet: ${err.message}.` });
         }
+        // The stop-loss's note only once Hyperliquid confirms it (an order id), kept with it though a take-profit after
+        // it fails, and recorded on it so a later message keeps it (#264 review).
+        const note = slNote(results, liqNotes);
+        if (note) warning = warning ? `${warning} ${note}` : note;
         if (missingExits(intent, results).length) {
           exitsMissing = true;
           warning = warning ? `${warning} ${EXITS_PENDING}` : EXITS_PENDING;
