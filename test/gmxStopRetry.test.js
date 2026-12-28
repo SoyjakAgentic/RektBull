@@ -619,3 +619,34 @@ test('#265 review 5: an order list to show keeps its first page when the block t
     assert.deepEqual([shown.length, shown.complete], [100, false]);
   } finally { T.rpc.evmRpc = reads; reset5(); }
 });
+
+test('#265 review 6: a stop-loss GMX holds with no creation log found leaves a taken nonce unresolved, never signed again', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'f3'.repeat(32);
+  try {
+    chainState.orders = [heldStop(KEY)]; // no OrderCreated log for it on the chain read
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.nonce_gone_at, r.attempt], ['sent', null, null, 0]);
+    assert.equal(signedAgain(stop), 0);
+  } finally { reset5(); }
+});
+
+test('#265 review 6: its creation log is looked for back to before its first signing, though it was sent again since', { skip }, async () => {
+  const { auto, db, chainState, node } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'f4'.repeat(32);
+  const head = node.head;
+  try {
+    node.head = head + 5000;
+    chainState.orders = [heldStop(KEY)];
+    // Created 4,000 blocks back (about 17 minutes); sent again a minute ago, made two hours ago.
+    T.node.logs.push({ address: T.C.ADDRESSES.eventEmitter, blockNumber: T.ethers.toQuantity(node.head - 4000), transactionHash: stop.tx_hash, topics: [T.EVENT_LOG2, T.EV.created, KEY, T.pad32(T.U)], data: '0x' });
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '1 minute', created_at = now() - interval '2 hours' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', KEY, stop.tx_hash]);
+  } finally { node.head = Math.max(node.head, head); reset5(); }
+});

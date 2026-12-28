@@ -284,14 +284,16 @@ async function sign(req, { now = Date.now() } = {}) {
     const created = String(req.cancel?.order_tx || '').toLowerCase();
     if (!KEY32.test(created)) no('cancel.order_tx must be the transaction that created the order.', 'bad_request', 400);
     const receiver = autoReceiver();
-    // Only an order a stop-loss this service signed for this key and account created, as that transaction's receipt
-    // shows (#265 review 5): GMX lets whoever places an order name its UI fee receiver, so the user could place one of
-    // their own naming the automatic one, and the receiver alone can't tell the two apart.
+    // Only an order a stop-loss this service signed for this account created (with any of its keys for it: a grant
+    // replaced since cancels its predecessor's), as that transaction's receipt, or its block's logs, show (#265 review
+    // 5): GMX lets whoever places an order name its UI fee receiver, so the user could place one of their own naming the
+    // automatic one, and the receiver alone can't tell the two apart.
     const { rows: [own] } = await ledger.query(
-      `SELECT 1 FROM signer.gmx_signatures WHERE subaccount = $1 AND account = $2 AND kind = 'stop' AND (tx_hash = $3 OR sent_hash = $3) LIMIT 1`, [subaccount, account, created]);
-    if (!own) no('This service signed no stop-loss for this key and account in that transaction, so the order isn\'t one it may cancel.', 'no_order', 409);
-    const receipt = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [created]).catch(err => no(`The transaction that created the order couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
-    if (!receipt || Number(receipt.status) !== 1 || !chain.createdKeys(receipt, account).includes(key)) no('That transaction didn\'t create this order (GMX logged no such order in it).', 'no_order', 409);
+      `SELECT 1 FROM signer.gmx_signatures WHERE account = $1 AND kind = 'stop' AND (tx_hash = $2 OR sent_hash = $2) LIMIT 1`, [account, created]);
+    if (!own) no('This service signed no stop-loss for this account in that transaction, so the order isn\'t one it may cancel.', 'no_order', 409);
+    const made = await chain.createdIn(account, key, created).catch(err => no(`The transaction that created the order couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
+    if (made === null) no('The transaction that created the order isn\'t seen mined yet: asked again later.', 'gmx_unreadable', 503);
+    if (!made) no('That transaction didn\'t create this order (GMX logged no such order in it).', 'no_order', 409);
     const ords = await chain.orders(account, { key }).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
     const ord = ords.find(x => String(x.key).toLowerCase() === key);
     // Only an automatic order: the user's own orders (their stop-losses above all) are never cancelled by the key.

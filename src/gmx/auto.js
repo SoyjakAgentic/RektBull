@@ -1058,11 +1058,15 @@ async function takenNonce(row, g) {
       // themselves naming the automatic receiver (on another site) is never taken as the copy's (#265 review 5).
       let by;
       try {
-        // Arbitrum makes at most four blocks a second: this reaches back past when it was sent.
-        const back = Math.ceil((Date.now() - new Date(row.sent_at).getTime()) / 250) + 240;
+        // Arbitrum makes at most four blocks a second: this reaches back past when the row was made, so before its
+        // first signing (a later send moves sent_at, not the block that may hold its order) (#265 review 6).
+        const back = Math.ceil((Date.now() - new Date(row.created_at).getTime()) / 250) + 240;
         by = await chain.createdBy(g.wallet, lost[0].key, { fromBlock: Math.max(0, at - back), toBlock: at });
       } catch { return unsure(); }
-      if (by && by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, lost[0].key, null, by.tx_hash);
+      // No creation log found for an order GMX holds is no proof it isn't this one's: never signed again on that, only
+      // on proof another made it (#265 review 6).
+      if (!by) return unsure();
+      if (by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, lost[0].key, null, by.tx_hash);
     }
   }
   const { rows: [r] } = await db.query(

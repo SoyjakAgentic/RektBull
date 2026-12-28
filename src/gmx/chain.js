@@ -134,6 +134,21 @@ async function createdBy(account, key, { fromBlock, toBlock }) {
   return { tx_hash: String(log.transactionHash).toLowerCase(), from: String(tx.from).toLowerCase(), nonce: Number(BigInt(tx.nonce)) };
 }
 
+/**
+ * Whether transaction `txHash` created the account's order `key`: from its receipt, or, when no receipt is served, from
+ * the transaction's own block's OrderCreated logs (a reverted transaction logs nothing). null: not seen mined.
+ */
+async function createdIn(account, key, txHash) {
+  const want = String(key).toLowerCase(); const hash = String(txHash).toLowerCase();
+  const receipt = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [hash]);
+  if (receipt) return Number(receipt.status) === 1 && createdKeys(receipt, account).includes(want);
+  const tx = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionByHash', [hash]);
+  if (!tx?.blockNumber) return null;
+  const block = ethers.toQuantity(Number(BigInt(tx.blockNumber)));
+  const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [{ address: C.ADDRESSES.eventEmitter, fromBlock: block, toBlock: block, topics: [EVENT_LOG2, ORDER_CREATED, want, pad32(account)] }]);
+  return (logs || []).some(l => isCreated(l, account) && String(l.topics[2]).toLowerCase() === want && String(l.transactionHash).toLowerCase() === hash);
+}
+
 const ORDERS_PAGE = 100;
 const ORDERS_MOST = 1000;
 /**
@@ -213,4 +228,4 @@ async function traderReferralCode(account) {
   return code;
 }
 
-module.exports = { uints, settings, wallet, weth, positions, positionsMany, orders, createdKeys, createdBy, EVENT_LOG2, ORDER_CREATED, referralCode, traderReferralCode, MULTICALL3, ARBSYS };
+module.exports = { uints, settings, wallet, weth, positions, positionsMany, orders, createdKeys, createdBy, createdIn, EVENT_LOG2, ORDER_CREATED, referralCode, traderReferralCode, MULTICALL3, ARBSYS };

@@ -57,6 +57,8 @@ function stub(s) {
     if (method === 'eth_estimateGas') return '0x7a120';
     if (method === 'eth_sendRawTransaction') { s.sent.push(params[0]); return ethers.keccak256(params[0]); } // sent by the signing service itself
     if (method === 'eth_getTransactionReceipt') return s.receipts[params[0]] || null;
+    if (method === 'eth_getTransactionByHash') return s.txs[params[0]] || null;
+    if (method === 'eth_getLogs') return s.logs.filter(l => l.blockNumber === params[0].fromBlock && l.topics[2] === params[0].topics[2]);
     throw new Error(`unexpected ${method}`);
   };
 }
@@ -74,7 +76,7 @@ async function setup(t) {
   keystore.setClientForTests(fakeKms());
   t.after(() => keystore.setClientForTests(null));
   const user = ethers.Wallet.createRandom();
-  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0, sent: [], receipts: {} };
+  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0, sent: [], receipts: {}, txs: {}, logs: [] };
   stub(s);
   s.keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
   s.sub = (await keystore.make({ venue: 'gmx', key_id: s.keyId, account_id: '41' })).address;
@@ -554,4 +556,30 @@ test('#265 review 5: a cancel is signed only for an order one of this service\'s
   await assert.rejects(gmx.sign(cancel(mine, stopTx)), refused('no_order'), 'an order of another account');
   s.receipts[stopTx] = createdReceipt(s.account, mine);
   assert.equal(decode(rawOf(s, await gmx.sign(cancel(mine, stopTx)))).fn, 'cancelOrder');
+});
+
+test('#265 review 6: a replacement key cancels its predecessor\'s stop-loss for the account; with no receipt served, the transaction\'s block shows it', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  const key = '0x' + 'ab'.repeat(32);
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
+  const stopTx = (await gmx.sign(base(s, 'stop', { market: ETH, is_long: true, size_usd: '250', trigger_price: String((PX * 95n) / 100n), acceptable_price: String((PX * 95n * 99n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }))).tx_hash;
+  s.orders = [{ key, ui_fee_receiver: AUTO_FEE }];
+  // The grant replaced: a new key for the same account, its own terms.
+  s.keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
+  s.sub = (await keystore.make({ venue: 'gmx', key_id: s.keyId, account_id: '41' })).address;
+  await sendTerms(s);
+  const cancel = () => base(s, 'cancel', { order_key: key, order_tx: stopTx }, { gas: { gas_limit: 1_000_000 } });
+  // No receipt served, and the transaction not seen mined: asked again later, never refused for good.
+  await assert.rejects(gmx.sign(cancel()), refused('gmx_unreadable'));
+  // Mined: its block's OrderCreated log, in that transaction, shows the order.
+  s.txs[stopTx] = { hash: stopTx, blockNumber: '0x64' };
+  s.logs.push({ ...createdReceipt(s.account, '0x' + 'cd'.repeat(32)).logs[0], blockNumber: '0x64', transactionHash: stopTx });
+  await assert.rejects(gmx.sign(cancel()), refused('no_order'), 'a log of another order');
+  s.logs.push({ ...createdReceipt(s.account, key).logs[0], blockNumber: '0x64', transactionHash: '0x' + '55'.repeat(32) });
+  await assert.rejects(gmx.sign(cancel()), refused('no_order'), 'that order, made by another transaction');
+  s.logs.push({ ...createdReceipt(s.account, key).logs[0], blockNumber: '0x64', transactionHash: stopTx });
+  const c = decode(rawOf(s, await gmx.sign(cancel())));
+  assert.equal(c.fn, 'cancelOrder');
+  assert.equal(c.from, s.sub.toLowerCase(), 'signed by the new key');
 });

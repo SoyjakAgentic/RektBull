@@ -255,8 +255,10 @@ by the signing service, which builds every transaction itself from what the trad
 - a **cancel** of one of the account's open automatic orders (never the user's own: an order is automatic by naming
   `GMX_AUTO_UI_FEE_RECEIVER`, so nothing is signed while that's the same as `GMX_UI_FEE_RECEIVER`, the receiver the
   user's own orders name; the order is looked for page by page until found), and only one that a stop-loss this
-  service signed for that key and account created: the cancel names that transaction (`order_tx`), which must be one
-  of its own signatures and whose receipt must show GMX creating that order for the account. GMX lets whoever places an
+  service signed for that account created (with any of its keys for it, so a grant that replaced another cancels its
+  predecessor's): the cancel names that transaction (`order_tx`), which must be one of its own signatures and whose
+  receipt (or, with none served, that transaction's own block's logs) must show GMX creating that order for the account;
+  one not seen mined yet is asked for again later. GMX lets whoever places an
   order name its UI fee receiver, so a user could name the automatic one on another site; the receiver alone isn't
   proof. That holds whatever the receivers are set to, so nothing at all is signed while the two are the same (closes and
   stop-losses included): set them apart, and the queued work resumes;
@@ -351,7 +353,8 @@ loses none):
   at one block whose transaction count already shows the nonce used, where a stop-loss of the key's own (the automatic
   fee receiver, that market, USDC and side) that no row tracks, and that GMX's OrderCreated log shows created by the
   key's own transaction at this one's nonce (not the user's, even naming the automatic receiver, nor the key's at another
-  nonce; a log that can't be read leaves it unresolved this pass), is this one's, landed, and recorded as placed, with
+  nonce; looked for back to before the row's first signing; a log that can't be read, or isn't found, leaves it
+  unresolved this pass: never signed again without proof another made it), is this one's, landed, and recorded as placed, with
   its key and that transaction (what its cancel names) in the same write that marks it done (with another stop-loss of the account there whose order isn't known, being
   signed or sent, still being read back, mined with no order logged, or given up on unresolved (below, for as long as
   it's so, not just its day's hold), or more than one such order, or GMX unread or behind, it waits: which is whose
