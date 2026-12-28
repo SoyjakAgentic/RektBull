@@ -33,7 +33,7 @@ function install(extraEnv = {}) {
   chainState.accounts[L] = leaderHolds();
 
   /* Arbitrum's transaction methods. `pending` follows `nonce` unless set (a node whose pool lacks a transaction). */
-  const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, pool: new Set(), nonceOf: new Map() };
+  const node = { nonce: 0, sent: [], receipts: {}, logs: [], txs: {}, head: 1000, estimate: 3000000n, estimateFails: null, pool: new Set(), nonceOf: new Map() };
   // As a real node's: the pending count goes past what's in its pool, on from the last mined; one it didn't take isn't counted.
   const pendingNonce = () => { let n = node.nonce; while (node.pool.has(n)) n += 1; return n; };
   const reads = rpc.evmRpc;
@@ -49,6 +49,12 @@ function install(extraEnv = {}) {
     if (method === 'eth_getTransactionReceipt' && node.lagging?.has(params[0])) return null; // an endpoint behind, that never shows it
     if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
     if (method === 'eth_blockNumber') return ethers.toQuantity(node.head);
+    // A transaction by its hash: one the signing service signed is the key's, at the nonce it was signed with;
+    // node.txs holds others (one the user's wallet sent).
+    if (method === 'eth_getTransactionByHash') {
+      if (node.txs[params[0]]) return node.txs[params[0]];
+      return node.nonceOf.has(params[0]) ? { hash: params[0], from: SUB, nonce: ethers.toQuantity(node.nonceOf.get(params[0])) } : null;
+    }
     if (method === 'eth_getLogs') {
       const [from, to] = [params[0].fromBlock, params[0].toBlock].map(b => (b === 'latest' ? Infinity : Number(BigInt(b))));
       return node.logs.filter(l => l.topics[2] === params[0].topics[2] && [].concat(params[0].topics[1]).includes(l.topics[1]) && Number(BigInt(l.blockNumber)) >= from && Number(BigInt(l.blockNumber)) <= to);

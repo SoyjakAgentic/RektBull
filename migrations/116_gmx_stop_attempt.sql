@@ -10,3 +10,6 @@ ALTER TABLE gmx_auto_intents ADD COLUMN nonce_gone_at TIMESTAMPTZ;
 -- stop_unresolved: given up on with its nonce taken and whether it placed its stop-loss never told from GMX. It may own
 -- a stop-loss GMX holds, so no later stop-loss of the account in that market and side takes one as its own while it's set.
 ALTER TABLE gmx_auto_intents ADD COLUMN stop_unresolved BOOLEAN NOT NULL DEFAULT false;
+-- order_tx: the transaction that created a stop-loss's order on GMX (its own, or, found by its nonce, the key's one that
+-- used it), carried to its cancel: the signing service cancels only an order one of its own stop-losses created.
+ALTER TABLE gmx_auto_intents ADD COLUMN order_tx TEXT;

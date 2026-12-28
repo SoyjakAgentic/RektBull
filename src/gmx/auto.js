@@ -562,7 +562,8 @@ async function request(row, g) {
     const o = { market: m.market, is_long: row.is_long, size_usd: Number(row.size_usd).toFixed(6), trigger_price: trigger.toString(), acceptable_price: acceptablePrice.toString(), execution_fee: fee.toString(), position_increased_at: row.position_increased_at };
     return { m, req: { ...base, kind: 'stop', stop: o }, params: { increase: false, sizeUsd: units30(o.size_usd), collateral: 0n, acceptablePrice, fee, trigger } };
   }
-  return { m, req: { ...base, kind: 'cancel', cancel: { order_key: row.order_key } }, params: null };
+  // With the transaction that created it: the signing service cancels only an order one of its own created.
+  return { m, req: { ...base, kind: 'cancel', cancel: { order_key: row.order_key, order_tx: row.order_tx } }, params: null };
 }
 const units30 = d => { const [w, f = ''] = String(d).split('.'); return BigInt(w + f.slice(0, 30).padEnd(30, '0')); };
 
@@ -585,7 +586,8 @@ async function leftOfCopy(row, g) {
   // position means anything there), so it waits for one that does (#260 review).
   if (!(head >= Number(open.exec_block))) return { wait: 'the node read the position at a block before the copy executed', open };
   const pos = (await chain.positions(g.wallet, { block: head })).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
-  if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open };
+  // Nothing of the copy left, and nothing counted as its: the copy is closed all the same (#265 review 5).
+  if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open, charged: [] };
   const { rows: others } = await db.query(
     `SELECT order_key, status FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind IN ('close', 'stop') AND close_of <> $4
        AND (order_key IS NOT NULL OR status = 'sent')`, [row.account_id, row.market, row.is_long, open.id]);
@@ -898,8 +900,7 @@ async function rebroadcast(subaccount, txHash) {
 
 /** The order's key from its transaction's receipt (OrderCreated for the account), or null. */
 function createdKey(receipt, wallet) {
-  const log = (receipt.logs || []).find(l => lower(l.address) === C.ADDRESSES.eventEmitter && l.topics?.[0] === EVENT_LOG2 && l.topics[1] === EV.created && lower(l.topics[3]) === pad32(wallet));
-  return log ? lower(log.topics[2]) : null;
+  return chain.createdKeys(receipt, wallet)[0] || null;
 }
 /** Why GMX cancelled an order (its event's reason), or null. */
 function reasonOf(log) {
@@ -950,7 +951,7 @@ async function readBack(row) {
   }
   const key = row.order_key || createdKey(receipt, g.wallet);
   if (!key) return fail(row, 'Not placed: GMX logged no order for it.');
-  if (row.kind === 'stop') return placedStop(row, key, block); // resting: placed is done; its key in the same write
+  if (row.kind === 'stop') return placedStop(row, key, block, row.tx_hash); // resting: placed is done; its key in the same write
   if (!row.order_key) await db.query('UPDATE gmx_auto_intents SET order_key = $2 WHERE id = $1', [row.id, key]);
   const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [{ address: C.ADDRESSES.eventEmitter, fromBlock: ethers.toQuantity(block), toBlock: 'latest', topics: [EVENT_LOG2, [EV.executed, EV.cancelled], key] }]);
   const done = (logs || []).find(l => l.topics[1] === EV.executed);
@@ -987,12 +988,12 @@ async function readBack(row) {
  * stop-loss still being placed, so it had nothing to cancel), its cancel is queued in that same write: never a stop-loss
  * left on what the user holds of their own.
  */
-async function placedStop(row, key, block) {
+async function placedStop(row, key, block, tx) {
   await db.tx(async c => {
     const { rows: [r] } = await c.query(
-      `UPDATE gmx_auto_intents SET status = 'done', order_key = $2, exec_block = COALESCE($3, exec_block), nonce_gone_at = NULL, finished_at = now(),
+      `UPDATE gmx_auto_intents SET status = 'done', order_key = $2, order_tx = $4, exec_block = COALESCE($3, exec_block), nonce_gone_at = NULL, finished_at = now(),
          error = CASE WHEN error LIKE 'Not known yet:%' THEN NULL ELSE error END WHERE id = $1 AND status = 'sent' RETURNING *`,
-      [row.id, lower(key), block ?? null]);
+      [row.id, lower(key), block ?? null, lower(tx)]);
     if (r && await copyClosed(r.close_of, c)) await cancelStopOf({ id: r.close_of }, c);
   });
   return { id: row.id, status: 'done' };
@@ -1024,14 +1025,14 @@ async function takenNonce(row, g) {
   };
   // Its own transaction was seen mined before (a write after that read was interrupted): never signed again. With its
   // order's key, it's placed; without, it waits for the receipt (#265 review).
-  if (row.order_key) return placedStop(row, row.order_key, row.mined_block);
+  if (row.order_key) return placedStop(row, row.order_key, row.mined_block, row.tx_hash);
   if (row.mined_block !== null && row.mined_block !== undefined) return unsure();
-  let held;
+  let held; let at;
   try {
     if (await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.tx_hash])) return sent;
     // GMX's orders as of one block whose count already shows the nonce used: an order the transaction that used it made
     // is among them (or GMX has since executed or cancelled it), whichever endpoint answers (#265 review).
-    const at = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', [])));
+    at = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_blockNumber', [])));
     const used = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, ethers.toQuantity(at)])));
     if (!(used > Number(row.nonce))) return unsure();
     held = await chain.orders(g.wallet, { block: at });
@@ -1053,7 +1054,15 @@ async function takenNonce(row, g) {
              OR (status = 'failed' AND (mined_block IS NOT NULL OR stop_unresolved))) LIMIT 1`,
         [row.account_id, row.id, row.market, row.is_long]);
       if (other || lost.length > 1) return unsure(); // can't tell which is this one's
-      return placedStop(row, lost[0].key, null);
+      // Only an order the transaction that took this one's nonce created, signed by the key: one the user placed
+      // themselves naming the automatic receiver (on another site) is never taken as the copy's (#265 review 5).
+      let by;
+      try {
+        // Arbitrum makes at most four blocks a second: this reaches back past when it was sent.
+        const back = Math.ceil((Date.now() - new Date(row.sent_at).getTime()) / 250) + 240;
+        by = await chain.createdBy(g.wallet, lost[0].key, { fromBlock: Math.max(0, at - back), toBlock: at });
+      } catch { return unsure(); }
+      if (by && by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, lost[0].key, null, by.tx_hash);
     }
   }
   const { rows: [r] } = await db.query(
@@ -1074,7 +1083,7 @@ async function stopAgain(row, why) {
   }
   const error = `Waiting: placed again, as ${why}.`;
   const { rows: [r] } = await db.query(
-    `UPDATE gmx_auto_intents SET status = 'queued', attempt = attempt + 1, nonce = NULL, tx_hash = NULL, order_key = NULL, mined_block = NULL,
+    `UPDATE gmx_auto_intents SET status = 'queued', attempt = attempt + 1, nonce = NULL, tx_hash = NULL, order_key = NULL, order_tx = NULL, mined_block = NULL,
        sent_at = NULL, unanswered_at = NULL, nonce_gone_at = NULL, error = $2, tried_at = now() WHERE id = $1 AND status = 'sent' RETURNING id`, [row.id, error]);
   return r ? { id: row.id, status: 'queued', error } : { id: row.id, status: 'skipped' };
 }
@@ -1113,9 +1122,9 @@ async function cancelStopOf(open, q = db) {
   const { rows: stops } = await q.query(`SELECT * FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'stop' AND status = 'done' AND order_key IS NOT NULL`, [open.id]);
   for (const s of stops) {
     await q.query(
-      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, hl_follow_id, hl_coin, close_of, order_key)
-       VALUES ($1, $2, $3, $4, $5, 'cancel', $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING`,
-      [crypto.randomUUID(), s.account_id, s.grant_id, s.market, s.is_long, s.size_usd, s.source, s.follow_id, s.hl_follow_id, s.hl_coin, s.id, s.order_key]);
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, hl_follow_id, hl_coin, close_of, order_key, order_tx)
+       VALUES ($1, $2, $3, $4, $5, 'cancel', $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING`,
+      [crypto.randomUUID(), s.account_id, s.grant_id, s.market, s.is_long, s.size_usd, s.source, s.follow_id, s.hl_follow_id, s.hl_coin, s.id, s.order_key, s.order_tx]);
   }
 }
 

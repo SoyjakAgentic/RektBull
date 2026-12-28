@@ -56,6 +56,7 @@ function stub(s) {
     if (method === 'eth_getTransactionCount') return '0x' + (params?.[1] === 'latest' && s.mined !== undefined ? s.mined : s.nonce).toString(16);
     if (method === 'eth_estimateGas') return '0x7a120';
     if (method === 'eth_sendRawTransaction') { s.sent.push(params[0]); return ethers.keccak256(params[0]); } // sent by the signing service itself
+    if (method === 'eth_getTransactionReceipt') return s.receipts[params[0]] || null;
     throw new Error(`unexpected ${method}`);
   };
 }
@@ -73,7 +74,7 @@ async function setup(t) {
   keystore.setClientForTests(fakeKms());
   t.after(() => keystore.setClientForTests(null));
   const user = ethers.Wallet.createRandom();
-  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0, sent: [] };
+  const s = { db, ledger, user, account: user.address.toLowerCase(), listed: true, liquidity: 30e6, uiFee: 5n * 10n ** 26n, positions: [], orders: [], balance: 10n ** 16n, nonce: 0, sent: [], receipts: {} };
   stub(s);
   s.keyId = `gmx-sub-${crypto.randomBytes(16).toString('hex')}`;
   s.sub = (await keystore.make({ venue: 'gmx', key_id: s.keyId, account_id: '41' })).address;
@@ -102,6 +103,8 @@ const openReq = (s, o = {}) => base(s, 'open', {
   market: o.market || ETH, is_long: o.is_long ?? true, size_usd: String(o.size ?? 400), collateral_usdc: String(USDC(o.collateral ?? 100)),
   acceptable_price: String(o.acceptable ?? (PX * 10030n) / 10000n), execution_fee: String(o.fee ?? FEE),
 }, o);
+/** Mined, with GMX's OrderCreated for `key` in `account`'s orders: a stop-loss transaction's receipt. */
+const createdReceipt = (account, key, status = '0x1') => ({ status, logs: [{ address: C.ADDRESSES.eventEmitter, topics: [chain.EVENT_LOG2, chain.ORDER_CREATED, key, ethers.zeroPadValue(account, 32).toLowerCase()], data: '0x' }] });
 const refused = (code, why) => err => {
   assert.ok(err instanceof gmx.SignRefused || err.code === code, `${err.constructor.name}: ${err.message}`);
   assert.equal(err.code, code, err.message);
@@ -243,7 +246,9 @@ test('a close needs no terms in force and never exceeds the position; a cancel o
   s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
 
   const key = '0x' + 'ab'.repeat(32);
-  const cancel = base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } });
+  const stopTx = (await gmx.sign(stopReq(), { now: later })).tx_hash;
+  s.receipts[stopTx] = createdReceipt(s.account, key);
+  const cancel = base(s, 'cancel', { order_key: key, order_tx: stopTx }, { gas: { gas_limit: 1_000_000 } });
   s.orders = [{ key, ui_fee_receiver: '0x' + '11'.repeat(20) }];
   await assert.rejects(gmx.sign(cancel), refused('no_order'), 'the user\'s own order is never cancelled by the key');
   s.orders = [{ key, ui_fee_receiver: AUTO_FEE }];
@@ -434,6 +439,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
   s.orders = [{ key: '0x' + 'ab'.repeat(32), ui_fee_receiver: AUTO_FEE }, { key: '0x' + 'cd'.repeat(32), ui_fee_receiver: '0x' + '11'.repeat(20) }];
   const { seed, runs, g } = gen();
   const opened = {};
+  const stopTxs = []; // stop-losses signed (either account's), each creating its account's order 0xab…
   const tally = { signed: {}, refused: {} };
   const KINDS = ['open', 'close', 'stop', 'cancel', 'sweep'];
   // runs cases, and more (up to four times as many) until each kind has been signed.
@@ -446,7 +452,8 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
         collateral_usdc: g.odd(() => String(USDC(g.pick([5, 50, 100, 200])))), acceptable_price: g.odd(() => px(g.pick([1, 1.002, 0.998, 1.004, 1.02, 0.98, 1.5]))), execution_fee: g.odd(() => String(g.pick([FEE, FEE * 10n, FEE * 1000n]))) }),
       close: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 301, 1000]))), acceptable_price: g.odd(() => px(g.pick([0.997, 1.003, 0.9, 1.1]))), execution_fee: String(FEE), position_increased_at: g.odd(() => AT, [AT + 1, 0, 'x']) }),
       stop: () => ({ market: g.odd(() => g.pick([ETH, BTC])), is_long: g.odd(() => g.bool(0.8)), size_usd: g.odd(() => String(g.pick([100, 300, 400]))), trigger_price: g.odd(() => px(g.pick([0.95, 0.95, 1.05, 0.5, 0]))), acceptable_price: g.odd(() => px(g.pick([0.94, 0.94, 0.9, 1.06]))), execution_fee: String(FEE), position_increased_at: g.odd(() => AT, [AT + 1, 0, 'x']) }),
-      cancel: () => ({ order_key: g.odd(() => g.pick(['0x' + 'ab'.repeat(32), '0x' + 'cd'.repeat(32), '0x' + 'ef'.repeat(32)])) }),
+      cancel: () => ({ order_key: g.odd(() => g.pick(['0x' + 'ab'.repeat(32), '0x' + 'cd'.repeat(32), '0x' + 'ef'.repeat(32)])),
+        order_tx: g.odd(() => (stopTxs.length ? g.pick(stopTxs) : '0x' + '00'.repeat(32)), ['0x' + '99'.repeat(32), undefined]) }),
       sweep: () => ({ value: g.odd(() => String(g.pick([1000n, s.balance / 2n, s.balance, s.balance * 2n]))), to: g.bool(0.2) ? ethers.Wallet.createRandom().address : undefined }),
     }[kind]?.() || { to: ethers.Wallet.createRandom().address, value: '1000' };
     const mix = g.bool(0.15);
@@ -465,6 +472,7 @@ test('property: whatever is asked, only GMX orders paying the account, or a swee
       continue;
     }
     tally.signed[kind] = (tally.signed[kind] || 0) + 1;
+    if (kind === 'stop') { stopTxs.push(r.tx_hash); s.receipts[r.tx_hash] = createdReceipt(req.account, '0x' + 'ab'.repeat(32)); }
     const d = decode(rawOf(s, r));
     const who = [s, s2].find(x => x.sub.toLowerCase() === d.from);
     assert.ok(who, `${where}: signed by a key that isn't one of the accounts'`);
@@ -511,11 +519,39 @@ test('#265 review 4: with the automatic fee receiver set to the manual one, noth
   const s = await setup(t);
   await sendTerms(s);
   const key = '0x' + 'ab'.repeat(32);
-  s.orders = [{ key, ui_fee_receiver: AUTO_FEE }]; // the user's own stop-loss, wallet-signed with the same receiver
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
+  const stopTx = (await gmx.sign(base(s, 'stop', { market: ETH, is_long: true, size_usd: '250', trigger_price: String((PX * 95n) / 100n), acceptable_price: String((PX * 95n * 99n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }))).tx_hash;
+  s.receipts[stopTx] = createdReceipt(s.account, key);
+  s.orders = [{ key, ui_fee_receiver: AUTO_FEE }];
   const was = env.gmxUiFeeReceiver;
   env.gmxUiFeeReceiver = AUTO_FEE;
   t.after(() => { env.gmxUiFeeReceiver = was; });
-  await assert.rejects(gmx.sign(base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } })), refused('not_enabled'), 'no cancel');
+  const cancel = () => base(s, 'cancel', { order_key: key, order_tx: stopTx }, { gas: { gas_limit: 1_000_000 } });
+  await assert.rejects(gmx.sign(cancel()), refused('not_enabled'), 'no cancel');
   env.gmxUiFeeReceiver = '0x' + '11'.repeat(20);
-  assert.equal(decode(rawOf(s, await gmx.sign(base(s, 'cancel', { order_key: key }, { gas: { gas_limit: 1_000_000 } })))).fn, 'cancelOrder');
+  assert.equal(decode(rawOf(s, await gmx.sign(cancel()))).fn, 'cancelOrder');
+});
+
+test('#265 review 5: a cancel is signed only for an order one of this service\'s own stop-losses for that key and account created', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  await sendTerms(s);
+  const key = '0x' + 'ab'.repeat(32);
+  const mine = '0x' + 'cd'.repeat(32);
+  s.positions = [{ market: ETH, is_long: true, collateral_token: C.ADDRESSES.usdc, size_usd: USD(250), increased_at: AT }];
+  const stopTx = (await gmx.sign(base(s, 'stop', { market: ETH, is_long: true, size_usd: '250', trigger_price: String((PX * 95n) / 100n), acceptable_price: String((PX * 95n * 99n) / 10000n), execution_fee: String(FEE), position_increased_at: AT }))).tx_hash;
+  s.receipts[stopTx] = createdReceipt(s.account, mine);
+  // The user's own stop-loss, placed on another site naming the automatic receiver: GMX holds it as automatic-looking.
+  const userTx = '0x' + '77'.repeat(32);
+  s.receipts[userTx] = createdReceipt(s.account, key);
+  s.orders = [{ key, ui_fee_receiver: AUTO_FEE }, { key: mine, ui_fee_receiver: AUTO_FEE }];
+  const cancel = (order_key, order_tx) => base(s, 'cancel', { order_key, order_tx }, { gas: { gas_limit: 1_000_000 } });
+  await assert.rejects(gmx.sign(cancel(key)), refused('bad_request'), 'a cancel names the transaction that created the order');
+  await assert.rejects(gmx.sign(cancel(key, userTx)), refused('no_order'), 'the user\'s transaction is no stop-loss this service signed');
+  await assert.rejects(gmx.sign(cancel(key, stopTx)), refused('no_order'), 'its own stop-loss didn\'t create that order');
+  s.receipts[stopTx] = createdReceipt(s.account, mine, '0x0');
+  await assert.rejects(gmx.sign(cancel(mine, stopTx)), refused('no_order'), 'a stop-loss refused onchain created nothing');
+  s.receipts[stopTx] = createdReceipt('0x' + '12'.repeat(20), mine);
+  await assert.rejects(gmx.sign(cancel(mine, stopTx)), refused('no_order'), 'an order of another account');
+  s.receipts[stopTx] = createdReceipt(s.account, mine);
+  assert.equal(decode(rawOf(s, await gmx.sign(cancel(mine, stopTx)))).fn, 'cancelOrder');
 });

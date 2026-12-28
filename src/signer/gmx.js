@@ -173,7 +173,7 @@ const orderCall = (account, params, fee) => S.ROUTER.encodeFunctionData('multica
  * Checks a request and signs its transaction with the grant's key. req: { kind: 'open'|'close'|'cancel'|'sweep',
  * account, subaccount, key_id, terms_issued_at, gas: { nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit },
  * and for an open { market, is_long, size_usd, collateral_usdc (6 decimals, whole), acceptable_price, execution_fee },
- * a close { market, is_long, size_usd, acceptable_price, execution_fee }, a cancel { order_key }, a sweep { value } }.
+ * a close { market, is_long, size_usd, acceptable_price, execution_fee }, a cancel { order_key, order_tx }, a sweep { value } }.
  * Returns { tx_hash, sent, checks }: the transaction is sent from here (never handed back), and kept here to send again.
  */
 async function sign(req, { now = Date.now() } = {}) {
@@ -281,7 +281,17 @@ async function sign(req, { now = Date.now() } = {}) {
   } else if (kind === 'cancel') {
     const key = String(req.cancel?.order_key || '').toLowerCase();
     if (!KEY32.test(key)) no('cancel.order_key must be a GMX order key.', 'bad_request', 400);
+    const created = String(req.cancel?.order_tx || '').toLowerCase();
+    if (!KEY32.test(created)) no('cancel.order_tx must be the transaction that created the order.', 'bad_request', 400);
     const receiver = autoReceiver();
+    // Only an order a stop-loss this service signed for this key and account created, as that transaction's receipt
+    // shows (#265 review 5): GMX lets whoever places an order name its UI fee receiver, so the user could place one of
+    // their own naming the automatic one, and the receiver alone can't tell the two apart.
+    const { rows: [own] } = await ledger.query(
+      `SELECT 1 FROM signer.gmx_signatures WHERE subaccount = $1 AND account = $2 AND kind = 'stop' AND (tx_hash = $3 OR sent_hash = $3) LIMIT 1`, [subaccount, account, created]);
+    if (!own) no('This service signed no stop-loss for this key and account in that transaction, so the order isn\'t one it may cancel.', 'no_order', 409);
+    const receipt = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [created]).catch(err => no(`The transaction that created the order couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
+    if (!receipt || Number(receipt.status) !== 1 || !chain.createdKeys(receipt, account).includes(key)) no('That transaction didn\'t create this order (GMX logged no such order in it).', 'no_order', 409);
     const ords = await chain.orders(account, { key }).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
     const ord = ords.find(x => String(x.key).toLowerCase() === key);
     // Only an automatic order: the user's own orders (their stop-losses above all) are never cancelled by the key.

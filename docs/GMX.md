@@ -248,10 +248,18 @@ by the signing service, which builds every transaction itself from what the trad
   position's last increase (GMX's `increasedAtTime`) from the read it sized on, and the signing service refuses it
   (`position_changed`) when the position it reads has a different one, as when the user closed it and opened it again
   or added to it since. GMX cancels a stop-loss when its position closes, but not one created after it reopens. The
-  trade service then sizes it again on a new read;
+  trade service then sizes it again on a new read. The check is the signing service's, at signing: GMX's order carries
+  no condition on the position, so a stop-loss signed and then mined after the user closed and reopened that same
+  position in the seconds between (by hand, or on another site) rests on the new one, at the copy's size, until the
+  trade service's next read finds the copy closed and cancels it (a fill before that is the one gap left);
 - a **cancel** of one of the account's open automatic orders (never the user's own: an order is automatic by naming
   `GMX_AUTO_UI_FEE_RECEIVER`, so nothing is signed while that's the same as `GMX_UI_FEE_RECEIVER`, the receiver the
-  user's own orders name; the order is looked for page by page until found);
+  user's own orders name; the order is looked for page by page until found), and only one that a stop-loss this
+  service signed for that key and account created: the cancel names that transaction (`order_tx`), which must be one
+  of its own signatures and whose receipt must show GMX creating that order for the account. GMX lets whoever places an
+  order name its UI fee receiver, so a user could name the automatic one on another site; the receiver alone isn't
+  proof. That holds whatever the receivers are set to, so nothing at all is signed while the two are the same (closes and
+  stop-losses included): set them apart, and the queued work resumes;
 - a **sweep** of the key's own ETH back to the account whose wallet signed its terms, and nowhere else.
 
 Each within `GMX_AUTO_MAX_EXECUTION_FEE_WEI`, `GMX_AUTO_MAX_GAS_PRICE_WEI` and `GMX_AUTO_MAX_GAS_LIMIT`, and only at the
@@ -341,8 +349,10 @@ loses none):
   after that interrupted) is placed with that key, and one seen mined without one waits for its receipt; otherwise its
   receipt is read again after the nonce; then GMX's own orders for the account (every page of them, up to a thousand),
   at one block whose transaction count already shows the nonce used, where a stop-loss of the key's own (the automatic
-  fee receiver, that market, USDC and side) that no row tracks is this one's, landed, and recorded as placed, with its
-  key in the same write that marks it done (with another stop-loss of the account there whose order isn't known, being
+  fee receiver, that market, USDC and side) that no row tracks, and that GMX's OrderCreated log shows created by the
+  key's own transaction at this one's nonce (not the user's, even naming the automatic receiver, nor the key's at another
+  nonce; a log that can't be read leaves it unresolved this pass), is this one's, landed, and recorded as placed, with
+  its key and that transaction (what its cancel names) in the same write that marks it done (with another stop-loss of the account there whose order isn't known, being
   signed or sent, still being read back, mined with no order logged, or given up on unresolved (below, for as long as
   it's so, not just its day's hold), or more than one such order, or GMX unread or behind, it waits: which is whose
   can't be told, and one is never taken for another's); with none, it's signed again only once that has held for 15

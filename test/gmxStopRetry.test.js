@@ -208,10 +208,18 @@ test('#265 review: a retry still in flight no longer holds opens once copying cl
 /* CodeRabbit's reply on #265 (5069479808): a receipt endpoint that's behind. */
 
 /** GMX holding a stop-loss of the key's own (the automatic fee receiver) for the account, ETH long. */
-function heldStop(key) {
+/** A stop-loss GMX holds with the automatic receiver; created by `by` (a stop-loss's row: its own transaction), if given. */
+function heldStop(key, by) {
   const o = T.order(key);
   o.order.addresses.uiFeeReceiver = T.AUTO_FEE;
+  if (by) createdIn(key, by.tx_hash);
   return o;
+}
+/** GMX's OrderCreated log for `key`, in transaction `tx`, a block before the node's head. */
+function createdIn(key, tx) {
+  const { node, C, ethers } = T;
+  const { EVENT_LOG2, EV, pad32 } = T.auto._internals;
+  node.logs.push({ address: C.ADDRESSES.eventEmitter, blockNumber: ethers.toQuantity(node.head - 1), transactionHash: tx, topics: [EVENT_LOG2, EV.created, key, pad32(T.U)], data: '0x' });
 }
 
 test('#265 review: a stop-loss whose receipt a node behind never shows, but GMX holds, is recorded as placed, never signed again', { skip }, async () => {
@@ -221,7 +229,7 @@ test('#265 review: a stop-loss whose receipt a node behind never shows, but GMX 
   // Mined long after it was sent (it waited in the pool), its nonce used; the receipt endpoint never shows it.
   node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1);
   node.lagging = new Set([stop.tx_hash]);
-  chainState.orders = [heldStop(KEY)];
+  chainState.orders = [heldStop(KEY, stop)];
   try {
     await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours' WHERE id = $1`, [stop.id]);
     await auto.tick();
@@ -291,7 +299,7 @@ test('#265 review 3: GMX\'s orders are read past the first hundred: a stop-loss 
   const stop = await takenStop();
   const KEY = '0x' + 'c7'.repeat(32);
   // A hundred orders of the user's own come first; the key's stop-loss is the hundred and first.
-  chainState.orders = [...Array.from({ length: 100 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY)];
+  chainState.orders = [...Array.from({ length: 100 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY, stop)];
   try {
     await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
     await auto.tick();
@@ -483,7 +491,7 @@ test('#265 review 4: exactly a thousand orders are all of them: a stop-loss held
   const { auto, db, chainState } = T;
   const stop = await takenStop();
   const KEY = '0x' + 'e4'.repeat(32);
-  chainState.orders = [...Array.from({ length: 999 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY)];
+  chainState.orders = [...Array.from({ length: 999 }, (_, i) => T.order(ethersKey(i))), heldStop(KEY, stop)];
   try {
     await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '30 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
     await auto.tick();
@@ -515,4 +523,99 @@ test('#265 review 4: orders read without a block are read at one block once ther
     await assert.rejects(chain.orders(U), /refused/);
     await assert.rejects(chain.orders(U, { key: '0x' + 'e6'.repeat(32) }), /refused/, 'not found on the pages read is never gone');
   } finally { reset4(); }
+});
+
+const reset5 = () => { reset4(); T.node.txs = {}; T.node.logs = []; T.chainState.positions = []; };
+
+test('#265 review 5: given up, then closed by hand: the trader\'s close finds nothing and the copy counts as closed, so new copies open again', { skip }, async () => {
+  const { auto, db, chainState } = T;
+  const { stop } = await copyWithStop();
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET status = 'failed', attempt = 3, stop_gave_up_at = now() WHERE id = $1`, [stop.id]);
+    chainState.positions = []; // the user closed the position themselves
+    const s = (await db.query('SELECT * FROM gmx_copy_signals ORDER BY id DESC LIMIT 1')).rows[0];
+    await T.signal('close', { openedAt: Number(s.opened_at) });
+    await auto.queueRecent([T.L]);
+    await auto.tick();
+    const [close] = (await T.intents('close')).filter(c => c.close_of === stop.close_of);
+    assert.equal(close.status, 'failed'); assert.match(close.error, /the position is already closed/);
+    assert.deepEqual(close.charged, [], 'final, counting nothing as the copy\'s');
+    assert.equal((await openAgain()).sent, true, 'the day\'s hold ended with the copy');
+  } finally { reset5(); }
+});
+
+test('#265 review 5: a taken nonce never adopts a stop-loss GMX holds that the user\'s own wallet created, or the key at another nonce', { skip }, async () => {
+  const { auto, db, chainState, node, U } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'f1'.repeat(32);
+  try {
+    // The user's own stop-loss, placed on another site naming the automatic receiver.
+    chainState.orders = [heldStop(KEY)];
+    createdIn(KEY, '0x' + '71'.repeat(32));
+    node.txs['0x' + '71'.repeat(32)] = { hash: '0x' + '71'.repeat(32), from: U, nonce: '0x0' };
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    let r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key], ['sent', null], 'not taken as the copy\'s');
+    assert.ok(r.nonce_gone_at, 'its wait to be signed again started');
+    // Created by the key, but by its transaction at another nonce: another intent's, not this one's.
+    node.txs['0x' + '71'.repeat(32)] = { hash: '0x' + '71'.repeat(32), from: T.SUB, nonce: T.ethers.toQuantity(Number(stop.nonce) + 1) };
+    await auto.tick();
+    r = await T.intent(stop.id);
+    assert.equal(r.order_key, null);
+    // A created log that can't be read: unresolved this pass, its wait started over.
+    node.logs = [];
+    const reads = T.rpc.evmRpc;
+    T.rpc.evmRpc = async (c, m, p) => { if (m === 'eth_getLogs' && p[0].topics[1] === T.EV.created) throw new Error('the node refused the call'); return reads(c, m, p); };
+    try { await auto.tick(); } finally { T.rpc.evmRpc = reads; }
+    r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.nonce_gone_at], ['sent', null, null]);
+  } finally { reset5(); }
+});
+
+test('#265 review 5: a stop-loss adopted by its nonce is cancelled naming the key\'s transaction that created it', { skip }, async () => {
+  const { auto, db, chainState, signer } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'f2'.repeat(32);
+  try {
+    chainState.orders = [heldStop(KEY, stop)];
+    // The copy was closed meanwhile: once its stop-loss is known placed, it's cancelled, naming that transaction.
+    await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, status, signal_id)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'close', size_usd, source, follow_id, id, 'done', 997 FROM gmx_auto_intents WHERE id = $1`, [stop.close_of]);
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', KEY, stop.tx_hash]);
+    const [c] = await T.intents('cancel');
+    assert.ok(c, 'a cancel was queued');
+    assert.equal(c.order_tx, stop.tx_hash);
+    await T.ready();
+    await auto.tick();
+    const req = signer.signed.find(x => x.kind === 'cancel');
+    assert.deepEqual(req?.cancel, { order_key: KEY, order_tx: stop.tx_hash });
+  } finally { reset5(); }
+});
+
+test('#265 review 5: an order list to show keeps its first page when the block to pin the rest to, or the pinned first page, can\'t be read', { skip }, async () => {
+  const { chainState, U } = T;
+  const chain = require('../src/gmx/chain');
+  const reads = T.rpc.evmRpc;
+  chainState.orders = Array.from({ length: 150 }, (_, i) => T.order(ethersKey(i)));
+  try {
+    T.rpc.evmRpc = async (c, m, p) => { if (m === 'eth_blockNumber') throw new Error('the node refused the call'); return reads(c, m, p); };
+    let shown = await chain.orders(U, { partial: true });
+    assert.deepEqual([shown.length, shown.complete], [100, false]);
+    await assert.rejects(chain.orders(U), /refused/, 'never taken as all of them');
+    T.rpc.evmRpc = reads;
+    chainState.ordersFail = 'the node refused the call';
+    chainState.ordersFailFrom = 0;
+    let first = true;
+    T.rpc.evmRpc = async (c, m, p) => {
+      if (m === 'eth_call' && first) { first = false; const was = chainState.ordersFail; chainState.ordersFail = null; try { return await reads(c, m, p); } finally { chainState.ordersFail = was; } }
+      return reads(c, m, p);
+    };
+    shown = await chain.orders(U, { partial: true });
+    assert.deepEqual([shown.length, shown.complete], [100, false]);
+  } finally { T.rpc.evmRpc = reads; reset5(); }
 });
