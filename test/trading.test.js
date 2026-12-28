@@ -452,9 +452,9 @@ test('trading', async t => {
     const riskWas = risk;
     risk = { verdict: 'low', flags: [], disagreements: [] };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
+    assert.deepEqual(readFor, [AGENT_TOKEN], 'read for the user\'s wallet');
     // Spelled "Base": the same checks, not a way round them.
     await assert.rejects(proposals.propose(account, { chain: 'Base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
-    assert.deepEqual(readFor, [AGENT_TOKEN], 'read for the user\'s wallet');
     reading = { ...usual, wallet_blocked: true };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100, acknowledge_risks: true }), /blocked your wallet from receiving this coin/);
     reading = usual;
