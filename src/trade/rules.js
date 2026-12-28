@@ -164,7 +164,8 @@ function virtualsRisks({ reading, error }, checks) {
  * A buy's Virtuals risks off the curve: a Virtuals coin's or an AgentToken's (`v`, from readVirtuals), and, when it
  * isn't known whether the coin is either (the launchpads, or the coin's own code, couldn't be read), one risk saying so.
  */
-function virtualsBuyRisks(v, pad, checks) {
+function virtualsBuyRisks(chainName, v, pad, checks) {
+  if (chainName !== 'base') return []; // Virtuals' coins are on Base: a lookup that failed elsewhere isn't about them
   if (v && !v.unknown) return virtualsRisks(v, checks);
   const why = [pad.unread && `the launchpads couldn't be read (${pad.unread})`, v?.unknown && `the coin's own code couldn't be read (${v.unknown})`].filter(Boolean);
   if (!why.length || pad.launchpad) return [];
@@ -283,7 +284,7 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
       ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
       // A Virtuals token that graduated: Virtuals' controls over it don't end at graduation.
-      ...virtualsBuyRisks(virtualsP && take(virtualsR), pad, checks),
+      ...virtualsBuyRisks(chainName, virtualsP && take(virtualsR), pad, checks),
     ];
     const acked = acknowledge(acknowledgeRisks, high);
     checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });

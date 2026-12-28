@@ -501,6 +501,14 @@ test('trading', async t => {
       // Selling BNB the curve sale delivers in the same batch: 0x sees no balance yet.
       return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: '89890000000000000000', minBuyAmount: '89000000000000000000', issues: { balance: { actual: '0', expected: params.sellAmount } }, transaction: { to: AH, data: '0xbeef', value: params.sellAmount } };
     });
+    // A lookup that fails on BNB Chain isn't about Virtuals, whose coins are on Base: no Virtuals confirmation.
+    lp.identify = async () => { throw new Error('every endpoint failed'); };
+    const riskThen = risk;
+    risk = { verdict: 'low', flags: [], disagreements: [] };
+    const onBsc = await proposals.propose(account, { chain: 'bsc', side: 'buy', token: FM, base: 'USDT', amount_usd: 100 }).then(p => p, e => e);
+    assert.match(onBsc.message, /Your wallet holds 0 of/, 'past the risk confirmation, to the balance check');
+    risk = riskThen;
+    lp.identify = async (c, t) => (c === 'bsc' && t === FM ? fm : { launchpad: null });
     const fmBuy = await proposals.approve(account, (await proposals.propose(account, { chain: 'bsc', side: 'buy', token: FM, base: 'USDT', amount_usd: 100 })).id);
     assert.deepEqual(fmBuy.plan.checks.map(c => c.check), ['launchpad', 'per_trade_amount', 'bundle', 'sell_back']);
     assert.match(fmBuy.plan.checks[0].detail, /four\.meme token on its bonding curve \(3\.8% sold; it graduates to PancakeSwap at 14\.6 BNB/);
