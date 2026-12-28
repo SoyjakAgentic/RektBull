@@ -100,14 +100,14 @@ test('no pins, nothing signed', async () => {
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 5n]))), /didn't load/);
 });
 
-test('approvals: only to pinned spenders, unlimited only where pinned for it; revokes of pinned spenders, or on the Safety page (its approval cleanup)', async () => {
+test('approvals: only to pinned spenders, unlimited only where pinned for it; revokes only of pinned spenders, on every page', async () => {
   const g = guard();
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 5n])));
-  // A revoke of an unpinned spender only on the Safety page (its approval cleanup): elsewhere approve(x, 0) may be an NFT's, approving #0 (GD-13).
+  // A revoke of an unpinned spender is refused: approve(x, 0) may be an NFT's, approving #0 (GD-13).
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n]))), /on an NFT/);
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, 0n]))); // a pinned spender's revoke
   const onApprovals = createGuard({ pins: PINS, ethers, location: { host: 'rektbull.test', origin: 'https://rektbull.test', pathname: '/safety' } });
-  await send(onApprovals, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n])));
+  await refused(send(onApprovals, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 0n]))), /on an NFT/); // the old cleanup page too
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [EVIL, 5n]))), /0x6666…6666/);
   await refused(send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [AH, ethers.MaxUint256]))), /all of a token/);
   await send(g, tx(USDC_BASE, ERC20.encodeFunctionData('approve', [MEME_ROUTER, ethers.MaxUint256]))); // RektBull's audited router

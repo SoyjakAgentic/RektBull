@@ -351,7 +351,7 @@ async function analyse(d) {
   if (!worst && tooLittle) {
     throw new LaunchRefused(!buyers.length
       ? 'No early buyers could be read for this token. Check the chain and the address, or try again in a minute.'
-      : `Too little of the launch could be read to say whether it was bundled (${notChecked.map(n => `${n.check}: ${n.reason}`).slice(0, 2).join('; ')}). Try again in a minute; you weren't charged.`, 503);
+      : `Too little of the launch could be read to say whether it was bundled (${notChecked.map(n => `${n.check}: ${n.reason}`).slice(0, 2).join('; ')}). Try again in a minute.`, 503);
   }
   const verdict = worst === 'critical' || worst === 'high' ? 'bundle_found' : worst === 'medium' ? 'possible_bundle' : 'no_bundle_found';
   const summary = verdict === 'no_bundle_found'

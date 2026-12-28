@@ -137,7 +137,7 @@ async function overview(accountId) {
   return {
     balance: b, value_usd: Math.round(b * c.point_usd * 100) / 100, point_usd: c.point_usd, rebate_pct: rebate / 100,
     referred_until: ref ? ref.ends_at : null,
-    how: `You earn RektBull Points worth ${rebate / 100}% of the trading fees you pay RektBull (swaps, perps, Polymarket trading fees and profit share), at $${c.point_usd} a point${ref ? `, plus ${env.referralRefereeCashBps / 100}% back in cash, because you signed up with a referral (until ${new Date(ref.ends_at).toISOString().slice(0, 10)})` : ''}. Spend them on subscriptions. At most ${CAP.toLocaleString('en-US')} points will ever be issued; ${s.remaining.toLocaleString('en-US', { maximumFractionDigits: 0 })} remain.`,
+    how: `You earn RektBull Points worth ${rebate / 100}% of the trading fees you pay RektBull (swaps, perps, Polymarket trading fees and profit share), at $${c.point_usd} a point${ref ? `, plus ${env.referralRefereeCashBps / 100}% back in cash, because you signed up with a referral (until ${new Date(ref.ends_at).toISOString().slice(0, 10)})` : ''}. They're held on your account until the token launch; RektBull sells nothing for them. At most ${CAP.toLocaleString('en-US')} points will ever be issued; ${s.remaining.toLocaleString('en-US', { maximumFractionDigits: 0 })} remain.`,
     token_note: c.token_note,
     supply: s,
     history: rows.map(r => ({ points: Number(r.points), kind: r.kind, source: SOURCES[r.source] || r.source, fee_usd: r.fee_usd === null ? null : Number(r.fee_usd), note: r.note, at: r.created_at })),

@@ -8,8 +8,7 @@
  * file come from a bucket only CI writes (docs/SIGNING_GUARD.md, "Hosting"), so the API can't change these rules.
  *
  * The rules, for every chain:
- *   approvals     only to pinned spenders (an approval of 0, a revoke, of a pinned spender, or of any on the approvals
- *                 page); an unlimited one only to a spender pinned for it; to GMX's Router and CoW's vault relayer at
+ *   approvals     only to pinned spenders (an approval of 0, a revoke, only of a pinned spender); an unlimited one only to a spender pinned for it; to GMX's Router and CoW's vault relayer at
  *                 most what the page registered; setApprovalForAll only to a pinned operator; no permits and no
  *                 Permit2 allowances, as a transaction or a signature (RektBull's pages never give one).
  *   gas           a transaction's gas limit × most fee per gas at most the chain's pinned cap.
@@ -306,10 +305,10 @@
     /* ── approvals and transfers, on any contract ── */
     function approval(ctx, spender, amount, what, token) {
       const s = spenderOf(ctx.chainId, spender);
-      // A revoke (0): to a pinned spender, or on the Safety page, whose approval cleanup revokes anyone's. Elsewhere it may be
-      // an NFT's approve(to, tokenId), which shares the selector and approves token #0 (audit GD-13).
+      // A revoke (0): only to a pinned spender. To any other it may be an NFT's approve(to, tokenId), which shares the
+      // selector and approves token #0 (audit GD-13). RektBull's pages no longer clean up other approvals.
       if (amount === 0n) {
-        if (!s && !(location && String(location.pathname || '').startsWith('/safety'))) no(`${what} names ${short(spender)}, and on an NFT it would let it take one of yours`);
+        if (!s) no(`${what} names ${short(spender)}, and on an NFT it would let it take one of yours`);
         return;
       }
       if (!s) no(`${what} lets ${short(spender)} take your tokens, and that isn't one of the contracts RektBull's pages use on this chain`);

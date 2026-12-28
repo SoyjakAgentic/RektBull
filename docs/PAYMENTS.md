@@ -24,7 +24,7 @@ nothing is paid for work that wasn't delivered. The rates RektBull sets itself a
 Checking a wallet for unclaimed airdrops and rewards is free. When RektBull
 prepares a claim, the wallet is given the claim call(s) and, after them, a
 plain ERC-20 `transfer` per token of **5% of what arrives** to
-`CLAIM_FEE_WALLET_EVM`, one rate for everyone (catalog `airdrop_claim`; an admin can lower it). That's
+`CLAIM_FEE_WALLET_EVM`, one rate for everyone (catalog `airdrop_claim`; an admin can change it, from 0 to 10%). That's
 the whole fee mechanism:
 
 - **No approval, nothing held.** It's the user's own transfer, shown in the
@@ -210,7 +210,7 @@ can switch the forecasts off (`forecasts` in the admin panel), which stops what 
 
 ## Where fees are recorded
 
-Each fee a confirmed trade or claim paid is recorded once (`fee_credits`, by source and reference); the admin
+Each trading fee a signed-in account's confirmed trade paid is recorded once (`fee_credits`, by source and reference; claim fees, paid in the claimed tokens, are counted separately); the admin
 dashboard's revenue is read from there, and RektBull Points' rebate is worked out from the same fee
 (docs/POINTS.md). Nothing is refunded, because nothing is paid in advance: a claim that fails, or an order that
 doesn't fill, pays no fee.

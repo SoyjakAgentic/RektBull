@@ -236,7 +236,7 @@ async function solanaPage(token) {
   return {
     ...marketParts(chain, token, m, pool, links, null),
     holders,
-    creator: { not_checked: 'not read for Solana tokens yet; the full token check shows who can still mint or freeze it' },
+    creator: { not_checked: 'not read for Solana tokens yet; the check before each trade reads who can still mint or freeze it' },
     launchpad: null,
     flags: await tokenSignals.flags({ chain, token }),
     note: NOTE,

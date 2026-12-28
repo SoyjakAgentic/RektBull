@@ -246,7 +246,7 @@ changes.
 
 ## Dashboard and health
 
-- **Dashboard:** trading fees earned, by source (`fee_credits`: each confirmed trade's or claim's fee, once),
+- **Dashboard:** trading fees earned, by source (`fee_credits`: each signed-in account's confirmed trading fee, once),
   fees paid in claimed tokens (counted, not priced), AI spend by day (estimated at list prices), and accounts.
   Each figure names the table it comes from.
 - **Health:** each background job's last success and failure (`job_runs`,

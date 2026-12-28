@@ -104,7 +104,7 @@ this is a **second builder profile** with its own code
   proposal's limit price; RektBull refuses to prepare it.
 - **Unset:** the AI's orders carry the main code at its rates. This is the
   owner's choice for now (22 November 2026): one profile at 0.1% for every
-  order, with the AI-credit fees on AI trades. One order carries one builder
+  order, AI trades included. One order carries one builder
   code, so the AI code, once set, replaces the 0.1% on AI trades; it doesn't
   add to it.
 - **Before switching it on:** Polymarket's docs neither allow nor forbid two

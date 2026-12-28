@@ -70,7 +70,7 @@ pages' guard. (Anywhere but production, the app builds the same site from its ow
 
 | Request | Allowed only when |
 |---------|-------------------|
-| `approve`, `increaseAllowance`, `increaseApproval` | the spender is pinned on that chain; an amount of 2^159 or more only to a spender pinned `unlimited`; to GMX's Router, at most what the page registered (`expect('allowance')`: an order's collateral, or the USDC and WETH typed for automatic trading); to CoW's vault relayer, at most the registered order's sale. An amount of 0 (a revoke) to a pinned spender, or to any spender on the Safety page only (its approval cleanup): on an NFT, `approve(x, 0)` (the same selector) approves token #0 |
+| `approve`, `increaseAllowance`, `increaseApproval` | the spender is pinned on that chain; an amount of 2^159 or more only to a spender pinned `unlimited`; to GMX's Router, at most what the page registered (`expect('allowance')`: an order's collateral, or the USDC and WETH typed for automatic trading); to CoW's vault relayer, at most the registered order's sale. An amount of 0 (a revoke) only to a pinned spender: on an NFT, `approve(x, 0)` (the same selector) approves token #0 |
 | `setApprovalForAll(op, true)` | the operator is pinned `operator` (false, a revoke, always) |
 | Permit2 `approve`, `permit` as a transaction | only an amount of 0: RektBull's pages never give a permit or a Permit2 allowance |
 | `eth_sendTransaction`'s network fee | a gas limit of at most 10,000,000; a priority fee no more than the most fee per gas; gas limit (1,000,000 when the page sets none, which the wallet then estimates) × most fee per gas at most the chain's `gasCapWei` |

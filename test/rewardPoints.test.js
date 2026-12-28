@@ -109,6 +109,7 @@ test('earning, the cap, spending, and the trades that credit points', { skip: !D
     assert.equal(p.status, 200);
     assert.ok(p.body.history.some(h => h.source === 'Polymarket trading fee'));
     assert.match(p.body.how, /30% of the trading fees/);
+    assert.doesNotMatch(p.body.how, /subscription|spend/i, 'nothing to spend points on before the launch');
     assert.equal((await call('POST', '/v1/points/passes/pro_30d')).status, 404, 'nothing to buy with points');
     const info = await (await fetch(`http://127.0.0.1:${server.address().port}/v1/points/info`)).json();
     assert.equal(info.cap, 600_000_000);
