@@ -10,9 +10,8 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', INDEXNOW_KEY: '0123456789abcdef0123456789abcdef', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ADMIN_WALLETS: ADMIN, PUBLIC_URL: 'https://rektbull.test', INDEXNOW_KEY: '0123456789abcdef0123456789abcdef', ...(DB ? { DATABASE_URL: DB } : {}) });
 
-require('../src/providers/llama').protocols = async () => []; // no network; protocol records are tested in dappPages.test.js
 // No network for the Research page's At a glance either: its hack figures come from DefiLlama, and a slow answer
 // (over its 1.5-second budget) left the block out and failed this test on CI.
 require('../src/providers/llama').hackList = async () => [];
@@ -24,7 +23,7 @@ test('digest pages, the sitemap and llms.txt from the published weeks', { skip: 
   const facts = JSON.stringify({ items: [
     { section: 'Hacks', text: '3 exploits recorded, $6.4B lost in all', source: 'DefiLlama hacks' },
     { section: 'Stablecoins', text: 'USDD ($1.5B supply): supply down 14% in a week', source: 'DefiLlama stablecoins' },
-  ], not_checked: [{ check: 'reward campaigns', reason: 'Merkl didn\'t answer' }] });
+  ], not_checked: [{ check: 'stablecoin pegs', reason: 'DefiLlama didn\'t answer' }] });
   const add = (week, end, status, text, reviewed) => db.query(
     `INSERT INTO research_digests (week_start, week_end, facts, checked, text, status, reviewed_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     [week, end, facts, text, status === 'published' ? text : null, status, reviewed],
@@ -53,7 +52,7 @@ test('digest pages, the sitemap and llms.txt from the published weeks', { skip: 
   assert.match(b, /<h2>The week in brief<\/h2>\n<p>Three exploits were recorded, <strong>\$6\.4B<\/strong> lost in all \[DefiLlama hacks\]/, 'the digest\'s sections as h2 under the page\'s h1');
   assert.ok(!b.includes('<script>alert'), 'nothing in a digest is read as markup');
   assert.match(b, /<li>USDD \(\$1\.5B supply\): supply down 14% in a week <span class="source">\[DefiLlama stablecoins\]<\/span><\/li>/);
-  assert.match(b, /Not checked that week: reward campaigns \(Merkl didn&#39;t answer\)/);
+  assert.match(b, /Not checked that week: stablecoin pegs \(DefiLlama didn&#39;t answer\)/);
   assert.match(b, /<p class="sp-label">Sponsored · Acme Wallet<\/p>/);
   assert.match(b, /href="https:\/\/rektbull\.test\/v1\/research\/sponsored\/\d+" rel="sponsored noopener"/, 'sponsored links marked and counted');
   assert.match(b, /<a href="\/research\/2026-10-12" rel="prev">← The week of 12 Oct 2026<\/a>/);
@@ -69,7 +68,7 @@ test('digest pages, the sitemap and llms.txt from the published weeks', { skip: 
 
   const factsOnly = (await get('/research/2026-10-12')).body;
   assert.match(factsOnly, /This week was published as its facts alone, below\./);
-  assert.match(factsOnly, /<meta name="description" content="Hacks, stablecoins, money flows and opportunities for the week of 12 Oct 2026, each fact with its source\. Not advice\.">/);
+  assert.match(factsOnly, /<meta name="description" content="Hacks, stablecoins and money flows for the week of 12 Oct 2026, each fact with its source\. Not advice\.">/);
   assert.match(factsOnly, /rel="next">The week of 19 Oct 2026 →/);
   for (const week of ['2026-10-26', '2026-11-02', '2026-01-05']) assert.equal((await get(`/research/${week}`)).status, 404, `${week}: skipped, draft or missing`);
   assert.equal((await get('/research/nope')).status, 404);

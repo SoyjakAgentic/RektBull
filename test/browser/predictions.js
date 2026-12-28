@@ -22,7 +22,7 @@ if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const BUILDER = '0x' + 'bb'.repeat(32);
 const AI_BUILDER = '0x' + 'ac'.repeat(32);
 // One visitor here does in a minute what a person does in an afternoon: the API's per-visitor limit is raised to match.
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', API_RATE_LIMIT_PER_MINUTE: '600' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMIT_PER_MINUTE: '600' });
 const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'polymarket', name), 'utf8'));
 
 (async () => {
@@ -296,26 +296,24 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
 
     // An AI proposal: shown with its reasoning and sources; reviewing it fills in a limit order the user then signs.
     const { rows: [acct] } = await db.query('SELECT id FROM accounts WHERE wallet = $1', [wallet.address.toLowerCase()]);
-    await db.query(`INSERT INTO passes (account_id, product, starts_at, ends_at) VALUES ($1, 'pro_30d', now(), now() + interval '30 days')`, [acct.id]);
     await require('../../src/forecasts/proposals').saveSettings(acct.id, { polymarket: true });
     const outcome0 = JSON.parse(m.outcomes)[0];
     const asset0 = JSON.parse(m.clobTokenIds)[0];
     const { rows: [f] } = await db.query(`INSERT INTO ai_forecasts (venue, stage, market, question, outcome, asset_id, ai_prob, market_prob, confidence, reasoning, sources, model, cost_usd)
       VALUES ('polymarket', 'research', $1, $2, $3, $4, 0.6, 0.02, 'medium', 'The evidence points higher than the price.', '["https://news.example/a"]', 'claude-sonnet-5-5', 0.12) RETURNING *`, [m.slug, m.question, outcome0, asset0]);
-    await require('../../src/forecasts/proposals').offer(acct.id, { forecast: f, side: outcome0, assetId: asset0, priceLimit: 0.03, priceUsd: 0.25 });
+    await require('../../src/forecasts/proposals').offer(acct.id, { forecast: f, side: outcome0, assetId: asset0, priceLimit: 0.03 });
     await page.reload();
     await page.locator('#ai-list', { hasText: 'The evidence points higher' }).waitFor();
     assert.match(await page.textContent('#ai-list'), /news\.example/);
-    assert.match(await page.textContent('#ai-credits'), /AI credits/);
-    assert.equal((await require('../../src/payments/aiAllowance').status(acct.id)).used_usd, 0, 'seeing a proposal is free');
-    await page.getByRole('button', { name: 'Review the order ($0.25)' }).click();
+    assert.equal(await page.locator('#ai-credits').count(), 0, 'no AI credits: seeing and acting on a proposal is free');
+    await page.getByRole('button', { name: 'Review the order', exact: true }).click();
     await page.locator('#order-msg', { hasText: 'Filled in from the AI proposal' }).waitFor();
     assert.equal(await page.inputValue('#o-type'), 'GTC');
     assert.equal(await page.inputValue('#o-price'), '0.03');
     assert.equal(await page.inputValue('#o-outcome'), asset0);
-    const { rows: [pr] } = await db.query('SELECT id, status, paid_from FROM ai_proposals');
-    assert.deepEqual([pr.status, pr.paid_from], ['approved', 'allowance']);
-    assert.equal((await require('../../src/payments/aiAllowance').status(acct.id)).used_usd, 0.25, 'acting on it: $0.25 of AI credits');
+    const { rows: [pr] } = await db.query('SELECT * FROM ai_proposals');
+    assert.equal(pr.status, 'approved');
+    assert.equal('paid_from' in pr, false, 'nothing charged: the AI builder fee on fills pays for it');
     // The order from it carries RektBull's AI builder code, at its rates, and names the proposal.
     await page.fill('#o-size', '10');
     await page.click('#o-prepare');
@@ -337,7 +335,7 @@ const fx = name => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtur
     await page.locator('#auto-disclosures', { hasText: 'fixed term of 180 days' }).waitFor();
     await page.getByRole('button', { name: 'Connect Test Wallet' }).click();
     const told = await page.textContent('#auto-disclosures');
-    for (const want of [/not onchain/, /The AI's entries: buys/, /Copies of traders you follow/, /at least \$25/, /AI builder fee of 1% of what fills/, /automation fee of 1% of what fills, at least \$0\.25/, /Polymarket wallet/, /checks your country/]) assert.match(told, want);
+    for (const want of [/not onchain/, /The AI's entries: buys/, /Copies of traders you follow/, /at least \$25/, /AI builder fee of 1% of what fills/, /Polymarket wallet/, /checks your country/]) assert.match(told, want);
     await page.click('#auto-start');
     await page.locator('#auto-msg', { hasText: 'tick the box' }).waitFor();
     assert.equal((await db.query('SELECT COUNT(*)::int AS n FROM polymarket_sessions')).rows[0].n, 0, 'nothing prepared before the user accepts');

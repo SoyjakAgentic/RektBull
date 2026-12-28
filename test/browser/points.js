@@ -10,7 +10,7 @@
 const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test' });
 
 (async () => {
   const db = require('../../src/config/db');
@@ -38,12 +38,10 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     assert.match(await page.textContent('#supply'), /of 600,000,000 reward points issued so far \(of a 1,000,000,000 total supply\)/);
     assert.match(await page.textContent('#history'), /Hyperliquid perps fee[\s\S]*\+120/);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2], fullPage: true });
-    await page.locator('#subs tr', { hasText: 'Safety Pro, 30 days' }).getByRole('button', { name: 'Buy with points' }).click();
-    await page.locator('#spend-msg', { hasText: 'is active until' }).waitFor();
-    // The page says "is active until" and then reloads the balance, so wait for it.
-    await page.locator('#balance', { hasText: /(^|\D)36 points/ }).waitFor();
-    const { rows } = await db.query("SELECT product FROM passes WHERE account_id = $1", [acct.id]);
-    assert.deepEqual(rows.map(r => r.product), ['pro_30d']);
+    // A rebate only: nothing on the page buys anything with points.
+    assert.equal(await page.locator('#subs').count(), 0);
+    assert.equal(await page.getByRole('button', { name: /Buy with points/ }).count(), 0);
+    assert.match(await page.textContent('footer, body'), /RektBull Points are a rebate of trading fees/);
     assert.deepEqual(errors, []);
     console.log('ok: the Points page');
   } finally {

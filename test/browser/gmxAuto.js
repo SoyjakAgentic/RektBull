@@ -19,7 +19,7 @@ if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const RECEIVER = '0x' + 'b1'.repeat(20);
 const AUTO_FEE = '0x' + 'b2'.repeat(20);
 Object.assign(process.env, {
-  DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10',
+  DATABASE_URL: DB, JWT_SECRET: 'test', GMX_ENABLED: 'true', GMX_UI_FEE_RECEIVER: RECEIVER, GMX_UI_FEE_TENTHS_BPS: '10',
   GMX_AUTO_ENABLED: 'true', GMX_AUTO_UI_FEE_RECEIVER: AUTO_FEE,
   HL_ENABLED: 'true', HL_NETWORK: 'testnet', HL_COPY_ENABLED: 'true', HL_WEIGHT_PER_MINUTE: '100000', HL_AUTO_HIP3_DEXES: '',
 });
@@ -164,6 +164,22 @@ Object.assign(process.env, {
     const ap = bundles.at(-1).calls.map(c => [c.to.toLowerCase(), ...C.ERC20.parseTransaction({ data: c.data }).args.map(String)]);
     assert.deepEqual(ap, [[C.ADDRESSES.usdc, ethers.getAddress(C.ADDRESSES.router), '250000000'], [C.ADDRESSES.weth, ethers.getAddress(C.ADDRESSES.router), '10000000000000000']]);
     await page.locator('#a-funds', { hasText: '250 approved' }).waitFor();
+    // The typed digits are cut to 6 decimals before they become a number, so nothing rounds up (#259 review):
+    // 0.0049999999999999999 would be 0.005 as a number.
+    await page.fill('#a-usdc', '250.0000009');
+    await page.fill('#a-weth', '0.0049999999999999999');
+    const sent = bundles.length;
+    await page.evaluate(() => { document.getElementById('a-msg').textContent = ''; }); // the first "Approved." is gone
+    await page.click('#a-approve');
+    await page.locator('#a-msg', { hasText: 'Approved.' }).waitFor();
+    assert.equal(bundles.length, sent + 1);
+    const cut = bundles.at(-1).calls.map(c => C.ERC20.parseTransaction({ data: c.data }).args.map(String)[1]);
+    assert.deepEqual(cut, ['250000000', '4999000000000000']);
+    // An exponent would round as it's read, so it's refused before anything is registered or sent.
+    await page.fill('#a-weth', '4.9999999999999999e-3');
+    await page.click('#a-approve');
+    await page.locator('#a-msg', { hasText: 'Type each amount as a plain number' }).waitFor();
+    assert.equal(bundles.length, sent + 1, 'nothing sent');
     console.log('✔ exact USDC and WETH approvals to GMX\'s Router, never unlimited');
 
     // A GMX trader followed automatically, then back to one tap.

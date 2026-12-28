@@ -45,12 +45,10 @@
     $('s-stable').textContent = r.stable_pct === null ? '–' : `${r.stable_pct}%`;
 
     const warn = [];
-    if (r.risk && r.risk.to_revoke) warn.push(el('span', {}, el('strong', {}, `${r.risk.to_revoke} approval${r.risk.to_revoke === 1 ? '' : 's'} worth revoking`), ` (of ${r.risk.open} open; they could take ${usd(r.risk.value_at_risk_usd)}). `, el('a', { href: r.risk.href }, 'See which →')));
-    if (r.flagged) warn.push(el('span', {}, ` ${r.flagged} holding${r.flagged === 1 ? ' is' : 's are'} flagged below.`));
+    if (r.flagged) warn.push(el('span', {}, `${r.flagged} holding${r.flagged === 1 ? ' is' : 's are'} flagged below.`));
     $('p-risk').replaceChildren(...warn);
     $('p-risk').hidden = !warn.length;
-    $('n-approvals').href = `/safety?wallet=${r.wallet}#approvals-card`;
-    $('n-opps').href = `/opportunities?wallet=${r.wallet}`;
+    $('n-opps').href = `/find?wallet=${r.wallet}`;
 
     const max = Math.max(...r.by_chain.map(c => c.usd), 1);
     $('by-chain').replaceChildren(...(r.by_chain.length ? r.by_chain.map(c => el('div', { class: 'bar-row' },

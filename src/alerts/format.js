@@ -8,21 +8,20 @@ const env = require('../config/env');
 const short = a => (a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 const SEVERITY = { critical: 'CRITICAL', high: 'HIGH', medium: 'MEDIUM', low: 'LOW', info: 'INFO' };
 
-function reviewUrl(alert) {
-  return `${env.publicUrl}/safety?wallet=${encodeURIComponent(alert.wallet)}#approvals-card`;
-}
+/** Where an alert with no page of its own opens: the inbox. */
+const INBOX = '/safety#alerts-card';
 
 function reasons(alert) {
-  const list = alert.detail?.reasons || (alert.detail?.risky || []).flatMap(r => r.reasons || []).slice(0, 4);
-  return list.slice(0, 4).map(r => `• ${r.text} (${r.source})`);
+  return (alert.detail?.reasons || []).slice(0, 4).map(r => `• ${r.text} (${r.source})`);
 }
+
+const tokenOf = a => require('../services/tokenLink').tokenLink(a.detail?.token?.chain, a.detail?.token?.token);
 
 /** Where the AI agents' own alerts link (src/services/myAgents.js). */
 const AGENT_LINKS = {
-  checkup: { action: 'See your checkup', path: a => `/?wallet=${encodeURIComponent(a.wallet)}#results` },
-  claimable: { action: 'Review and claim', path: a => `/find?wallet=${encodeURIComponent(a.wallet)}` },
-  token_watch: { action: 'See the token check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
-  launch_safety: { action: 'See the launch check', path: a => `/safety?chain=${encodeURIComponent(a.detail?.token?.chain || '')}&token=${encodeURIComponent(a.detail?.token?.token || '')}#check-card` },
+  // A token on a chain with no token page (Optimism, Polygon: services/tokenLink.js) opens the agent instead (#257 review).
+  token_watch: { action: a => (tokenOf(a) ? 'See the token' : 'See your agents'), path: a => tokenOf(a) || '/agents#yours' },
+  launch_safety: { action: a => (tokenOf(a) ? 'See the token' : 'See your agents'), path: a => tokenOf(a) || '/agents#yours' },
   trade_exit: { action: 'See the trade', path: () => '/trade' },
   agent_paused: { action: 'See your agents', path: () => '/agents#yours' },
   meme_watch: { action: 'Review the sell', path: a => a.detail?.sell || '/trade' },
@@ -38,9 +37,6 @@ const AGENT_LINKS = {
 
 /** { subject, text, url } for an alert. */
 function message(alert) {
-  if (alert.kind === 'pass_renewal') {
-    return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/safety#pro-card`, action: 'Renew Safety Pro' };
-  }
   if (alert.kind === 'digest_draft') {
     return { subject: `RektBull: ${alert.title}`.slice(0, 150), text: [alert.title, ...(alert.detail?.reasons || []).map(r => r.text)].join('\n'), url: `${env.publicUrl}/research#review`, action: 'Review and publish' };
   }
@@ -63,16 +59,11 @@ function message(alert) {
       ...(more.length ? { more } : {}),
     };
   }
-  const yieldRisk = alert.kind === 'yield_risk';
-  const governance = alert.kind === 'governance';
-  const url = alert.kind === 'depeg' ? `${env.publicUrl}/safety#monitor-card`
-    : yieldRisk ? `${env.publicUrl}/find?wallet=${encodeURIComponent(alert.wallet)}#yield-card`
-      : governance ? `${env.publicUrl}/governance?wallet=${encodeURIComponent(alert.wallet)}` : reviewUrl(alert);
   return {
     subject: `RektBull ${alert.severity === 'info' ? '' : `${SEVERITY[alert.severity]} `}alert: ${alert.title}`.slice(0, 150),
     text: lines.join('\n'),
-    url,
-    action: alert.kind === 'depeg' ? 'Open RektBull' : yieldRisk ? 'Review and withdraw' : governance ? 'Review and vote' : 'Review and revoke',
+    url: `${env.publicUrl}${INBOX}`,
+    action: 'Open RektBull',
   };
 }
 
@@ -89,7 +80,7 @@ function emailHtml(m, unsubscribeUrl) {
 
 /**
  * What an agent's alert offers in the inbox, [{ label, path }]: the alert's own links if it has them, else its agent's
- * action. Null for the risk monitor's own alerts (the inbox offers their approval cleanup).
+ * action. Null for an alert with no page of its own (it's read in the inbox).
  */
 function links(alert) {
   if (Array.isArray(alert.detail?.links) && alert.detail.links.length) return alert.detail.links.filter(l => typeof l.path === 'string' && l.path.startsWith('/'));
@@ -98,4 +89,4 @@ function links(alert) {
   return [{ label: typeof agent.action === 'function' ? agent.action(alert) : agent.action, path: agent.path(alert) }];
 }
 
-module.exports = { message, emailHtml, escapeHtml, reviewUrl, links };
+module.exports = { message, emailHtml, escapeHtml, links };

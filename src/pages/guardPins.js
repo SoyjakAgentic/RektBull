@@ -14,7 +14,7 @@
  *   evm[chainId].spenders   { address: { name, unlimited?, operator? } }: who an approval may name; `unlimited` for
  *                           an approval of everything (RektBull's audited routers, Polymarket's exchanges), `operator`
  *                           for setApprovalForAll.
- *   evmPayees               { address: name }: RektBull's fee wallets and treasuries (transfers may go there).
+ *   evmPayees               { address: name }: RektBull's fee wallets (transfers may go there).
  *   typed                   what EIP-712 messages may name (builders, agents, session keys, verifying contracts).
  *   solana                  programs a transaction may call, fee wallets, the order program's executor and checker.
  */
@@ -23,16 +23,40 @@ const { EVM, WALLET_EVM } = require('../providers/chains');
 const { TRADE_CHAINS } = require('../trade/chains');
 const cow = require('../trade/cow');
 const crosschain = require('../trade/crosschain');
+const lifiFacets = require('../trade/lifiFacets');
+const { ethers } = require('ethers');
 const gmx = require('../gmx/constants');
 const gmxSubaccount = require('../gmx/subaccount');
 const polymarket = require('../polymarket/contracts');
-const yieldVenues = require('../yield/venues');
 const launchpads = require('../services/launchpads');
 const memeRouterParams = require('../trade/memeRouterParams');
 const privateSend = require('../trade/privateSend');
 const networks = require('../trade/networks');
+const TRADE_ROUTER_SWAP = ethers.id('swap((address,address,uint256,uint256,address,address,bytes,uint256))').slice(0, 10);
 const solanaOrders = require('../trade/solanaOrderProgram');
 const { ZEROEX: ZEROEX_REGISTRY } = require('../trade/dexBudgetParams'); // 0x's Settler registry (the same on every chain)
+const memeBudgetParams = require('../trade/memeBudgetParams');
+const asterCore = require('../../public/aster-core');
+const dexBudgetParams = require('../trade/dexBudgetParams');
+
+/**
+ * Each budgets contract's quote assets by chain id, { meme: { address: { symbol, decimals } }, dex: … }, as
+ * src/trade/memeBudgets.js and src/trade/dexBudgets.js quotesOf() list them: the signing guard converts the limits you
+ * typed into their units (audit GD-8).
+ */
+function budgetQuotes() {
+  const out = {};
+  const put = (chainId, kind, address, symbol, decimals) => { if (isAddr(address) && !/^0x0{40}$/.test(address)) ((out[chainId] ||= {})[kind] ||= {})[lower(address)] = { symbol, decimals }; };
+  for (const [chain, p] of Object.entries(memeBudgetParams.PARAMS)) {
+    put(p.chainId, 'meme', p.wrapped, chain === 'bsc' ? 'WBNB' : 'WETH', 18);
+    put(p.chainId, 'meme', p.virtualToken, 'VIRTUAL', 18);
+  }
+  for (const [chain, p] of Object.entries(dexBudgetParams.PARAMS)) {
+    put(p.chainId, 'dex', p.wrapped, chain === 'bsc' ? 'WBNB' : 'WETH', 18);
+    (p.stableQuotes || []).forEach((a, i) => { const s = dexBudgetParams.STABLES[chain]?.[i]; if (s) put(p.chainId, 'dex', a, s[0], s[1]); });
+  }
+  return out;
+}
 
 const MERKL_DISTRIBUTOR = '0x3ef3d8ba38ebe18db133cec108f4d14ce00dd9ae'; // src/services/claims.js MERKL.distributor
 const HL_AGENT_NAME = 'rektbull-auto'; // src/hyperliquid/auto.js AGENT_NAME
@@ -43,12 +67,6 @@ const RELAY_SOLANA_DEPOSITORY = crosschain.RELAY_SOLANA_DEPOSITORY;
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(String(a || ''));
 const lower = a => String(a).toLowerCase();
 const chainIdOf = name => EVM[name]?.chainId || null;
-
-/** CRYPTO_DEPOSIT_XPUB as the pages get it: only once it checks out as the public key (never an xprv), else none. */
-function publicXpub(value) {
-  if (!value) return null;
-  try { return require('../payments/depositAddress').parseXpub(value).extendedKey; } catch { return null; }
-}
 
 function build(e = env) {
   const evm = {};
@@ -72,7 +90,7 @@ function build(e = env) {
   // CoW Swap: approvals only to its vault relayer; the settlement contract for an onchain cancel.
   for (const chain of Object.keys(cow.CHAINS)) {
     contract(chainIdOf(chain), cow.SETTLEMENT, 'CoW Protocol settlement', 'cow');
-    spender(chainIdOf(chain), cow.VAULT_RELAYER, 'CoW Protocol vault relayer');
+    spender(chainIdOf(chain), cow.VAULT_RELAYER, 'CoW Protocol vault relayer', { cow: true });
   }
   // Claims: Merkl's Distributor (the same address on every chain it runs on).
   for (const chain of WALLET_EVM) contract(chainIdOf(chain), MERKL_DISTRIBUTOR, 'Merkl Distributor', 'merkl');
@@ -80,7 +98,7 @@ function build(e = env) {
   contract(gmx.CHAIN_ID, gmx.ADDRESSES.exchangeRouter, 'GMX ExchangeRouter', 'gmx');
   // GMX's SubaccountRouter: adding and removing an automatic-trading key (src/gmx/subaccount.js, auto.js approval()).
   contract(gmx.CHAIN_ID, gmxSubaccount.SUBACCOUNT_ROUTER, 'GMX SubaccountRouter', 'gmx_subaccount');
-  spender(gmx.CHAIN_ID, gmx.ADDRESSES.router, 'GMX Router');
+  spender(gmx.CHAIN_ID, gmx.ADDRESSES.router, 'GMX Router', { gmx: true }); // held to what the page registered (audit GD-9)
   // Launchpads: four.meme's TokenManager on BNB Chain, Virtuals' bonding contracts on Base.
   contract(56, launchpads.FOURMEME.tokenManager, 'four.meme TokenManager', 'fourmeme');
   spender(56, launchpads.FOURMEME.tokenManager, 'four.meme TokenManager');
@@ -88,17 +106,6 @@ function build(e = env) {
   contract(8453, launchpads.ADDR.bondingV5, 'Virtuals bonding (v5)', 'virtuals');
   spender(8453, launchpads.ADDR.frouter, 'Virtuals router');
   spender(8453, launchpads.ADDR.frouterV3, 'Virtuals router (v3)');
-  // Yield venues (src/yield/venues.js) and the Yield Router (YIELD_ROUTERS).
-  for (const v of yieldVenues.VENUES) {
-    const id = chainIdOf(v.chain);
-    if (v.kind === 'aave') { contract(id, v.pool, v.name, 'aave'); spender(id, v.pool, v.name); }
-    if (v.kind === 'comet') { contract(id, v.comet, v.name, 'comet'); spender(id, v.comet, v.name); }
-    if (v.kind === 'spark') { contract(id, v.vault, v.name, 'erc4626'); spender(id, v.vault, v.name); }
-  }
-  for (const [chain, addr] of Object.entries(e.yieldRouters || {})) {
-    contract(chainIdOf(chain), addr, 'RektBull Yield Router', 'yield_router');
-    spender(chainIdOf(chain), addr, 'RektBull Yield Router', { unlimited: true, operator: true });
-  }
   // Wrapped native coins (deposit() to wrap, for the Meme Router's buys).
   for (const [chain, p] of Object.entries(memeRouterParams.PARAMS)) contract(p.chainId || chainIdOf(chain), p.wrapped, 'Wrapped native coin', 'wrapped');
   // RektBull's own contracts: the Meme Router, meme budgets and DEX budgets (addresses are settings, by chain name).
@@ -128,7 +135,8 @@ function build(e = env) {
     delegations[id] = {
       manager: lower(n.delegationManager), router: n.router,
       redeemer: lower(n.mm.RedeemerEnforcer), targets: lower(n.mm.AllowedTargetsEnforcer), methods: lower(n.mm.AllowedMethodsEnforcer),
-      nonce: lower(n.mm.NonceEnforcer),
+      nonce: lower(n.mm.NonceEnforcer), timestamp: lower(n.mm.TimestampEnforcer),
+      swap: TRADE_ROUTER_SWAP, maxDays: 30, // as src/trade/permissions.js (its SWAP_SELECTOR, MAX_DAYS; test/signingGuard.test.js holds them equal)
     };
   }
   // Polymarket on Polygon (src/polymarket/contracts.js).
@@ -148,20 +156,26 @@ function build(e = env) {
   const evmPayees = {};
   for (const [name, addr] of [
     ['RektBull swap fee wallet', e.swapFeeWalletEvm], ['RektBull claim fee wallet', e.claimFeeWalletEvm],
-    ['RektBull yield fee wallet', e.yieldFeeWalletEvm], ['RektBull Polymarket fee wallet', e.polymarketFeeWallet],
-    ['RektBull treasury', e.topupTreasuryEvm], ['RektBull x402 treasury', e.x402PayTo],
+    ['RektBull Polymarket fee wallet', e.polymarketFeeWallet],
   ]) if (isAddr(addr)) evmPayees[lower(addr)] = name;
 
   const hlMax = Math.max(e.hlBuilderFeeTenthsBps, e.hlProposalFeeTenthsBps, e.hlAutoFeeTenthsBps, e.hlAutoProfitCloseFeeTenthsBps);
   const asterMax = Math.max(...[e.asterBuilderFeeRate, e.asterAutoFeeRate, e.asterAutoProfitCloseFeeRate].map(Number).filter(Number.isFinite), 0);
   const typed = {
-    cow: { settlement: lower(cow.SETTLEMENT) },
+    // CoW's order terms (audit GD-5): its bases per chain (the side that isn't the coin you typed), how long an order may
+    // stay open, RektBull's app code, its partner fee's most and its fee wallet.
+    cow: {
+      settlement: lower(cow.SETTLEMENT), appCode: e.cowAppCode, maxValidSeconds: e.cowOrderValidSeconds + 120,
+      maxFeeBps: Math.min(e.swapFeeBps, cow.MAX_PARTNER_FEE_BPS), feeWallet: isAddr(e.swapFeeWalletEvm) ? lower(e.swapFeeWalletEvm) : null,
+      bases: Object.fromEntries(Object.keys(cow.CHAINS).map(c => [chainIdOf(c), Object.fromEntries(Object.entries(TRADE_CHAINS[c].bases).map(([k, b]) => [k, lower(b.address)]))])),
+    },
     memeExecutor: isAddr(e.memeOrdersExecutor) ? lower(e.memeOrdersExecutor) : null,
     memeRouters: Object.fromEntries(Object.entries(e.memeRouters || {}).filter(([c, a]) => chainIdOf(c) && isAddr(a)).map(([c, a]) => [chainIdOf(c), lower(a)])),
     sessionKey: isAddr(e.sessionKeyAddress) ? lower(e.sessionKeyAddress) : null,
     delegations,
-    hl: { builder: e.hlBuilderAddress || null, maxFeeTenthsBps: hlMax, agentName: HL_AGENT_NAME },
-    aster: { builder: e.asterBuilderAddress || null, maxFeeRate: asterMax, userChainId: ASTER_USER_CHAIN },
+    // An automatic key's most days (audit GD-7), and Aster's IP lock for it: RektBull's outbound address, public here.
+    hl: { builder: e.hlBuilderAddress || null, maxFeeTenthsBps: hlMax, agentName: HL_AGENT_NAME, maxAutoDays: 30 },
+    aster: { builder: e.asterBuilderAddress || null, maxFeeRate: asterMax, userChainId: ASTER_USER_CHAIN, ipWhitelist: e.asterAgentIpWhitelist || null, maxAutoDays: asterCore.MAX_AUTO_DAYS },
     polymarket: {
       chainId: pm, exchanges: [C.exchangeV2, C.exchangeCtf, C.exchangeNegRisk].map(lower),
       sessionKey: e.polymarketSessionAddress || null,
@@ -179,10 +193,15 @@ function build(e = env) {
       [RELAY_SOLANA_DEPOSITORY, 'Relay Depository'],
       ...(e.solanaOrdersProgramId ? [[e.solanaOrdersProgramId, 'RektBull order program']] : []),
     ]),
+    // The venues whose instructions the guard reads itself (audit GD-4): Jupiter's swaps, pump.fun's and PumpSwap's volume accounts.
+    venues: { jupiter: solanaOrders.P.jupiter, pumpFun: solanaOrders.P.pumpFun, pumpAmm: solanaOrders.P.pumpAmm },
     orderProgram: e.solanaOrdersProgramId || null,
     executor: e.solanaOrdersExecutor || null,
     checker: e.solanaBudgetsChecker || null,
-    payees: [...new Set([e.swapFeeWalletSolana, e.topupTreasurySolana, e.solanaOrdersFeeWallet].filter(Boolean))],
+    payees: [...new Set([e.swapFeeWalletSolana, e.solanaOrdersFeeWallet].filter(Boolean))],
+    // The Trade desk's fee wallet and most rate (src/trade/solana.js solanaFee): a transfer to it is held to that rate
+    // of the trade it pays for (audit GD-10).
+    feeWallet: e.swapFeeWalletSolana || null, maxFeeBps: Math.min(e.swapFeeBps, 100),
     // The user's own tip on a trade they sign (trade/privateSend.js userTips): only to Jito's and Helius Sender's fixed
     // tip accounts, each at most the cap, at most one per route, and only on a trade the Trade desk signs with your tip.
     tips: { routes: { jito: privateSend.JITO_TIP_ACCOUNTS, sender: privateSend.SENDER_TIP_ACCOUNTS }, maxLamports: privateSend.USER_TIP_MAX_LAMPORTS },
@@ -190,16 +209,23 @@ function build(e = env) {
     priorityMaxLamports: String(require('../trade/solana').PRIORITY_CAP_LAMPORTS),
   };
 
+  // The most network fee a transaction the page sends may allow, per chain, in its native coin's wei (audit GD-12):
+  // its gas limit (3,000,000 when the page sets none) times its most fee per gas. Far above any trade's real cost.
+  const ETHER = 10n ** 18n, milli = n => String(BigInt(n) * ETHER / 1000n);
+  const GAS_CAPS = { 1: milli(250), 56: milli(100), 137: milli(100_000), 999: milli(2000), 43114: milli(2000), 143: milli(200_000), 5042: milli(50_000) };
+  for (const id of Object.keys(evm)) evm[id].gasCapWei = GAS_CAPS[id] || milli(20); // ETH on the L2s (Base, Arbitrum, Optimism, Unichain, Robinhood Chain)
+
   return {
     v: 1,
     evm,
     evmPayees,
     zeroex: { registry: ZEROEX_REGISTRY.registry, feature: ZEROEX_REGISTRY.settlerFeature }, // 0x's Settler registry: confirmSettlers in public/guard.js
-    xpub: publicXpub(e.depositXpub), // only a checked extended public key is ever published
     signIn: { domain: e.siweDomain, uri: e.siweUri }, // src/auth/siwe.js, siws.js
-    budgets: { executor: isAddr(e.memeBudgetsExecutor) ? lower(e.memeBudgetsExecutor) : null, checker: isAddr(e.dexBudgetsChecker) ? lower(e.dexBudgetsChecker) : null },
+    budgets: { executor: isAddr(e.memeBudgetsExecutor) ? lower(e.memeBudgetsExecutor) : null, checker: isAddr(e.dexBudgetsChecker) ? lower(e.dexBudgetsChecker) : null, quotes: budgetQuotes() },
     gmx: {
       orderVault: lower(gmx.ADDRESSES.orderVault), uiFeeReceiver: e.gmxUiFeeReceiver || null,
+      // The tokens the page approves to GMX's Router: collateral, and WETH for an automatic key's gas.
+      tokens: { usdc: { address: lower(gmx.ADDRESSES.usdc), decimals: gmx.USDC_DECIMALS }, weth: { address: lower(gmx.ADDRESSES.weth), decimals: 18 } },
       // What an automatic-trading key may be given at most (src/gmx/subaccount.js GRANT_CAPS): wei and seconds as strings.
       subaccount: {
         maxFloatWei: String(BigInt(Math.round(gmxSubaccount.GRANT_CAPS.maxFloatEth * 1e6)) * 10n ** 12n),
@@ -208,6 +234,12 @@ function build(e = env) {
       },
     },
     feeWallets: { swap: isAddr(e.swapFeeWalletEvm) ? lower(e.swapFeeWalletEvm) : null },
+    // LI.FI: the reviewed bridges' functions, its fee step and the fees it may pay (src/trade/lifiFacets.js; GD-1, GD-2).
+    lifi: {
+      functions: lifiFacets.functions(ethers, e.lifiBridges), feeForwarder: lifiFacets.FEE_FORWARDER, lifiFeeWallet: lifiFacets.LIFI_FEE_WALLET,
+      maxLifiFeeBps: lifiFacets.LIFI_MAX_FEE_BPS, feeWallet: isAddr(e.swapFeeWalletEvm) ? lower(e.swapFeeWalletEvm) : null,
+      feeBps: e.crosschainFeeBps, integrator: e.lifiIntegrator,
+    },
     typed,
     solana,
   };

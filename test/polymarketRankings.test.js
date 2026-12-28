@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const crypto = require('crypto');
 
 const DB = process.env.TEST_DATABASE_URL;
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: DB || '', POLYMARKET_ENABLED: 'true' });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', POLYMARKET_ENABLED: 'true' });
 
 const rankings = require('../src/polymarket/rankings');
 const pm = require('../src/providers/polymarket');

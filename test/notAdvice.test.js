@@ -7,8 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
-require('../src/providers/llama').protocols = async () => [];
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test' });
 const seo = require('../src/pages/seo');
 
 let server, base;
@@ -28,16 +27,13 @@ test('every page says it in its footer, and links the full statement', async () 
 test('the About page states it in full, covering every desk', async () => {
   const html = await get('/about');
   const section = html.slice(html.indexOf('id="not-advice"'), html.indexOf('</section>', html.indexOf('id="not-advice"')));
-  for (const s of ['Nothing on RektBull is financial, investment, legal or tax advice', 'yield proposals', 'the governance tools', 'never how to vote', 'the trade desk', 'contract audits', 'the AI agents', 'qualified, licensed professional']) assert.ok(section.includes(s), s);
+  for (const s of ['Nothing on RektBull is financial, investment, legal or tax advice', 'the trade desk', 'launch checks', 'the AI agents', 'qualified, licensed professional']) assert.ok(section.includes(s), s);
 });
 
 test('the money pages carry a notice; the results say it too', async () => {
-  for (const [route, words] of [['/find', 'not recommendations'], ['/governance', 'never says how to vote'], ['/trade', 'never picks what to buy or sell'], ['/perps', 'never picks a market or a side'], ['/opportunities', 'never as a recommendation']]) {
+  for (const [route, words] of [['/find', 'not a recommendation'], ['/trade', 'never picks what to buy or sell'], ['/perps', 'never picks a market or a side']]) {
     const html = await get(route);
     assert.match(html, /<p class="notice" role="note"><strong>Not financial advice\.<\/strong>/, route);
     assert.ok(html.includes(words), `${route}: ${words}`);
   }
-  const src = f => require('fs').readFileSync(require('path').join(__dirname, '..', f), 'utf8');
-  assert.match(src('src/yield/proposals.js'), /They are not financial advice or a recommendation/);
-  assert.equal((src('src/services/governance.js').match(/It is not financial advice and not a recommendation on how to vote/g) || []).length, 2);
 });

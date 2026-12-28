@@ -152,7 +152,8 @@ trader):
   all reviewed (none was a real flaw), 0 open.
 - **Stateful fuzz tests** (`contracts/test/*.invariant.t.sol`, Hardhat 3's
   Solidity tests): 256 runs of random sequences each for this router, the
-  Trade Router, the Yield Router and the Safe Module (29 tests in all). The
+  Trade Router and the Safe Module (at the time, with the Yield Router since
+  removed, 29 tests in all). The
   invariants:
     - the router holds nothing;
     - users get their signed (or oracle) price;
@@ -178,13 +179,6 @@ trader):
       never limited. Fixed (only trades that counted earn the exemption),
       with a regression test, and listed for the auditor (AUDIT_BRIEF.md
       section 8).
-    - **Yield Router:** a hacked RektBull could withdraw and deposit to
-      make a move the rate rule refuses (fixed: deposits only into the best
-      venue, and no fee on putting money back within 7 days), or withdraw a
-      borrowing user's Aave collateral down toward liquidation (fixed: no
-      withdrawal may leave the health factor under 1.5). Rates read in the
-      same transaction can be pushed by a flash loan: accepted, and
-      documented in YIELD_ROUTER.md.
     - **Safe Module and the sign-in checker:** nothing found.
 - These are not an audit. They catch the common and mechanical bugs so the
   auditor's time goes to the design.

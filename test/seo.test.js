@@ -12,24 +12,15 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test', OPERATOR_NAME: 'Test Operator Ltd', PRIVACY_CONTACT: 'hello@rektbull.test', SAME_AS: 'https://x.com/rektbull, not-a-url' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '', PUBLIC_URL: 'https://rektbull.test', OPERATOR_NAME: 'Test Operator Ltd', PRIVACY_CONTACT: 'hello@rektbull.test', SAME_AS: 'https://x.com/rektbull, not-a-url' });
 const seo = require('../src/pages/seo');
 const glance = require('../src/pages/glance');
 
 // The data behind "At a glance", stood in for (no network in tests).
 const stand = {
   hacks: async () => ({ source: 'DefiLlama hacks', stats: [{ days: 30, lost_usd: 6.4e9, count: 3, unrecorded: 1, returned_usd: 5e5 }, { days: 90, lost_usd: 6.5e9, count: 4, unrecorded: 1 }, { days: 365, lost_usd: 7e9, count: 9, unrecorded: 2 }], techniques: [{ technique: 'Key Leaked via Infrastructure', lost_usd: 6.4e9, count: 1 }] }),
-  overview: async () => ({ tvl: { usd: 85e9, change_7d_pct: -0.9 }, dex_volume: { usd_24h: 8.3e9 }, stablecoins: { usd: 295e9, change_7d_pct: 0.4 }, sources: { tvl: 'DefiLlama TVL', dex_volume: 'DefiLlama DEX volumes', stablecoins: 'DefiLlama stablecoins' } }),
-  stablecoinList: async () => ({ source: 'DefiLlama stablecoins', stablecoins: [{ symbol: 'USDT', signals: [{ level: 'ok' }] }, { symbol: 'USDD', signals: [{ level: 'warn' }] }] }),
-  x402: async () => ({ total: 211, read: { endpoints: 500, listed: 114274 }, source: 'Coinbase x402 Bazaar', services: [{ name: 'Search Co', payers_30d: 300 }, { name: 'X Pay', payers_30d: 257 }] }),
-  dapps: async () => ({ total: 4000, dapps: [{ name: 'Aave', tvl_usd: 3e10 }, { name: 'Lido', tvl_usd: 2.5e10 }] }),
 };
 require('../src/services/research').hacks = (...a) => stand.hacks(...a);
-require('../src/services/markets').overview = (...a) => stand.overview(...a);
-require('../src/services/markets').stablecoinList = (...a) => stand.stablecoinList(...a);
-require('../src/services/agents').x402Services = (...a) => stand.x402(...a);
-require('../src/services/discover').dapps = (...a) => stand.dapps(...a);
-require('../src/providers/llama').protocols = async () => []; // no protocol records here (test/dappPages.test.js covers them)
 
 let server, base;
 test.before(() => { server = require('../src/app').createApp().listen(0); base = `http://127.0.0.1:${server.address().port}`; });
@@ -72,7 +63,7 @@ test('structured data: who RektBull is, each page\'s place, and FAQ data that ma
 
   const find = graph((await get('/find')).body);
   const crumbs = find.find(x => x['@type'] === 'BreadcrumbList').itemListElement.map(i => [i.position, i.name, i.item]);
-  assert.deepEqual(crumbs, [[1, 'Home', 'https://rektbull.test/'], [2, 'Opportunities', 'https://rektbull.test/opportunities'], [3, 'Find money', 'https://rektbull.test/find']]);
+  assert.deepEqual(crumbs, [[1, 'Home', 'https://rektbull.test/'], [2, 'Find money', 'https://rektbull.test/find']]);
   assert.equal(find.find(x => x['@type'] === 'WebPage').url, 'https://rektbull.test/find');
 
   for (const [route, qs] of Object.entries(seo.FAQ)) {
@@ -93,7 +84,7 @@ test('the About page: who runs it, how the checks work, every source', async () 
   assert.match(body, /RektBull is run by Test Operator Ltd/);
   assert.match(body, /mailto:hello@rektbull\.test/);
   for (const id of ['how', 'sources', 'digest', 'really-us']) assert.match(body, new RegExp(`id="${id}"`));
-  for (const source of ['GoPlus', 'DefiLlama', 'Merkl', 'Snapshot', 'Etherscan', 'x402 Bazaar', 'Anthropic']) assert.match(body, new RegExp(source));
+  for (const source of ['GoPlus', 'DefiLlama', 'Merkl', 'Etherscan', 'Anthropic']) assert.match(body, new RegExp(source));
   const g = graph(body);
   assert.equal(g.find(x => x['@type'] === 'AboutPage').publisher.name, 'RektBull');
   assert.ok(!body.includes('{{'), 'every placeholder filled');
@@ -107,10 +98,6 @@ test('"At a glance": facts from /v1/glance with their sources, shown by the page
   assert.deepEqual(research.items[0], { text: 'In the last 30 days: $6.4B lost in 3 recorded hacks (1 with no amount recorded); $500K returned.', source: 'DefiLlama hacks' });
   assert.ok(research.items.some(i => i.text === 'The costliest way in over 90 days: Key Leaked via Infrastructure, $6.4B across 1 hack.'));
   assert.match(research.as_of, /^\d{1,2} \w+ \d{4}, \d{2}:\d{2}$/);
-  const markets = (await facts('/markets')).items.map(i => i.text).join(' | ');
-  assert.match(markets, /Money locked in DeFi: \$85B, down 0\.9% on the week\.[\s\S]*1 stablecoin flagged \(off peg by over 0\.5%, or supply down 10% in a week\): USDD\./);
-  assert.ok((await facts('/agents')).items.some(i => i.text === '211 x402 services had 5 or more different payers in the last 30 days, from the busiest 500 of 114,274 listed endpoints.'));
-  assert.equal((await facts('/discover')).items[0].text, 'Largest dapps by money locked: Aave ($30B), Lido ($25B).');
   // The built page holds only the slot; a page without facts has neither.
   assert.match((await get('/research')).body, /<div data-glance><\/div>/);
   assert.ok(!(await get('/safety')).body.includes('data-glance'), 'only on data pages');
@@ -118,22 +105,24 @@ test('"At a glance": facts from /v1/glance with their sources, shown by the page
   assert.equal((await get('/v1/glance?page=https://evil.example')).status, 400);
 
   glance.clear();
-  stand.overview = async () => { throw new Error('DefiLlama didn\'t answer'); };
-  assert.equal(await facts('/markets'), null, 'no facts when the source failed');
+  const good = stand.hacks;
+  stand.hacks = async () => { throw new Error('DefiLlama didn\'t answer'); };
+  assert.equal(await facts('/research'), null, 'no facts when the source failed');
 
   glance.clear();
-  stand.dapps = () => new Promise(r => setTimeout(() => r({ total: 1, dapps: [] }), 4000));
+  stand.hacks = () => new Promise(r => setTimeout(() => r(good()), 4000));
   const t0 = Date.now();
-  assert.equal(await facts('/discover'), null);
+  assert.equal(await facts('/research'), null);
   assert.ok(Date.now() - t0 < 3000, `answered without waiting (${Date.now() - t0} ms)`);
 
   // Many requests at once for a cold block share one read of its sources (the route is public and not rate limited).
   glance.clear();
   let reads = 0;
-  stand.dapps = async () => { reads++; await new Promise(r => setTimeout(r, 50)); return { total: 2, dapps: [] }; };
-  const all = await Promise.all(Array.from({ length: 20 }, () => facts('/discover')));
+  stand.hacks = async () => { reads++; await new Promise(r => setTimeout(r, 50)); return good(); };
+  const all = await Promise.all(Array.from({ length: 20 }, () => facts('/research')));
   assert.equal(reads, 1, 'one read for 20 requests');
-  assert.ok(all.every(f => f && f.items.length === 2));
+  assert.ok(all.every(f => f && f.items.length === all[0].items.length && f.items.length > 0));
+  stand.hacks = good;
 });
 
 test('robots.txt, the sitemap, the icons and the preview image', async () => {
@@ -145,10 +134,9 @@ test('robots.txt, the sitemap, the icons and the preview image', async () => {
   assert.match(robots.body, /^Sitemap: https:\/\/rektbull\.test\/sitemap\.xml$/m);
   const llms = await get('/llms.txt');
   assert.match(llms.type, /text\/plain/);
-  assert.match(llms.body, /^# RektBull\n\n> Crypto safety and AI agents: free checks/);
+  assert.match(llms.body, /^# RektBull\n\n> Crypto trading with checks first:/);
   for (const route of Object.keys(seo.PAGES)) assert.ok(llms.body.includes(`(https://rektbull.test${route})`), `llms.txt links ${route}`);
-  assert.match(llms.body, /\[MCP server\]\(https:\/\/rektbull\.test\/mcp\)/);
-  assert.match(llms.body, /\[OpenAPI\]\(https:\/\/rektbull\.test\/v1\/openapi\.json\)/);
+  assert.ok(!/\/mcp\)|openapi\.json/.test(llms.body), 'no developer API listed');
   // One build's files, under its name (src/pages/site.js): kept for good, since a new build has a new name. The pages
   // are checked on every load, so a reload gets the new build's pages, which name only the new build's files.
   const home = await get('/');

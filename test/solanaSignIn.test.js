@@ -10,7 +10,7 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 // Before anything reads the settings (src/config/env.js reads them once, on first require).
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test-secret', ...(DB ? { DATABASE_URL: DB } : {}) });
 const base58 = require('../src/lib/base58');
 const siws = require('../src/auth/siws');
 
@@ -59,12 +59,6 @@ test('accounts: sign in with Solana or EVM, link the other, unlink, and EVM-only
   await db.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await require('../src/config/migrate').migrate();
   t.after(() => db.getPool().end());
-  // No network: a Solana wallet with one transaction (so not "new" for free points).
-  const rpc = require('../src/providers/rpc');
-  const realSolanaRpc = rpc.solanaRpc;
-  rpc.solanaRpc = async method => (method === 'getSignaturesForAddress' ? [{ signature: 'x' }] : null);
-  t.after(() => { rpc.solanaRpc = realSolanaRpc; });
-
   const { createApp } = require('../src/app');
   const server = createApp().listen(0);
   t.after(() => server.close());
@@ -101,8 +95,8 @@ test('accounts: sign in with Solana or EVM, link the other, unlink, and EVM-only
   const me = await call(token, 'GET', '/v1/me');
   assert.equal(me.status, 200);
   assert.deepEqual([me.body.account.wallet, me.body.account.solana_wallet], [null, sol.address]);
-  assert.equal(me.body.points.allowance, 30, 'a Solana wallet with history gets the full allowance');
-  for (const [m, p] of [['POST', '/v1/trading/preview'], ['POST', '/v1/trading/trades'], ['GET', '/v1/trading/auto/setup?chain=base'], ['POST', '/v1/yield/auto/permissions']]) {
+  assert.equal(me.body.points, undefined, 'no free points: nothing to spend them on');
+  for (const [m, p] of [['POST', '/v1/trading/preview'], ['POST', '/v1/trading/trades'], ['GET', '/v1/trading/auto/setup?chain=base']]) {
     const r = await call(token, m, p, m === 'GET' ? undefined : {});
     assert.equal(r.status, 409, `${m} ${p}`);
     assert.equal(r.body.error, 'evm_wallet_required');

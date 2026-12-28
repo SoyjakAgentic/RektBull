@@ -9,7 +9,7 @@
  */
 const assert = require('node:assert/strict');
 
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DATABASE_URL: '' });
+Object.assign(process.env, { JWT_SECRET: 'test', DATABASE_URL: '' });
 
 (async () => {
   const server = require('../../src/app').createApp().listen(0);
@@ -18,7 +18,7 @@ Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', DA
   const browser = await chromium.launch();
   try {
     const phone = await (await browser.newContext({ ...devices['iPhone 13'] })).newPage();
-    for (const [p, tab] of [['/', null], ['/trade', 'Trade'], ['/perps', 'Perps'], ['/launches', 'Launches'], ['/agents', 'Alerts'], ['/safety', null], ['/markets', null]]) {
+    for (const [p, tab] of [['/', null], ['/trade', 'Trade'], ['/perps', 'Perps'], ['/launches', 'Launches'], ['/agents', 'Alerts'], ['/safety', null], ['/research', null]]) {
       await phone.goto(url + p);
       const s = await phone.evaluate(() => ({
         sideways: document.documentElement.scrollWidth > window.innerWidth,

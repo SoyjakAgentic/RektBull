@@ -13,8 +13,8 @@
     <div class="wrap wide">
       <span class="eyebrow">AI agents</span>
       <h1>AI agents <em>that can't make facts up</em></h1>
-      <p>Agents that check your wallets, tokens and DAOs on a schedule and tell you what they find, by Telegram, email or browser, every fact with its source. They never sign or move your money: your wallet does. Below them: agents for crypto communities, and for builders, the paid APIs agents call and the onchain AI-agent protocols.</p>
-      <nav class="jump" aria-label="On this page"><a href="#yours">Your agents</a><a href="#communities">For communities</a><a href="#x402">x402 services</a><a href="#protocols">AI agent protocols</a><a href="#builders">For your agent</a></nav>
+      <p>Agents that check your wallets and tokens on a schedule and tell you what they find, by Telegram, email or browser, every fact with its source. They never sign or move your money: your wallet does. Below them: agents for crypto communities.</p>
+      <nav class="jump" aria-label="On this page"><a href="#yours">Your agents</a><a href="#communities">For communities</a></nav>
     </div>
   </section>
 
@@ -24,63 +24,24 @@
       <p class="small muted">Switch an agent on and it runs on its schedule, checks what its desk checks, and sends what it finds to your alert channels. Each one also runs on its desk whenever you open it.</p>
       <p id="ma-msg" class="msg"></p>
       <div class="agents" id="ma-list"></div>
-      <!--agent:contract_audit--><p><strong>On request:</strong> <a href="/agents/contract-audit">Contract Audit</a>, a first-pass security review of any verified contract: Slither's detectors, audit-checklist patterns, known compiler bugs and who holds power over it, in plain English, with a PDF report ({{price:contract_audit}}). <a href="/safety#audit-card">Audit a contract</a></p><!--/agent:contract_audit-->
       <p class="small">About each agent: <!--#agent-links--></p>
       <p class="source">Each agent runs the same check as its desk, with the same sources. An agent that couldn't check something says so; nothing found means nothing in those sources, not nothing anywhere.</p>
     </section>
 
     <section class="card" id="communities">
       <h2>For crypto communities</h2>
-      <p class="small muted">Agents a project adds to its own Telegram group or channel. Projects add RektBull's bot; RektBull never asks for anyone's account login.</p>
-      <div class="cards three">
-        <!--agent:group_guard--><a class="tile" href="/agents/group-guard"><h3>Group Guard</h3><p>Checks every link and contract address posted in your Telegram group. Removes known phishing links and requests for a wallet's private key or recovery phrase, warns about fake sites, fake contracts and risky tokens with the source, and flags members copying an admin's name.</p><span class="price">Free · add it to your group</span></a><!--/agent:group_guard-->
+      <p class="small muted">An agent a project adds to its own Telegram channel. Projects add RektBull's bot; RektBull never asks for anyone's account login.</p>
+      <div class="cards">
         <!--agent:channel_poster--><a class="tile" href="/agents/channel-poster"><h3>Channel Poster</h3><p>Drafts posts for your Telegram channel from RektBull's data: your DAO's votes, reward campaigns on your protocol, hacks on your chains. You approve each one before it goes out.</p><span class="price">Free · add it to your channel</span></a><!--/agent:channel_poster-->
       </div>
     </section>
 
-    <!--#facts-->
-    <section class="card" id="x402">
-      <div class="chart-head"><h2>Paid APIs for agents <span class="muted small">(x402)</span></h2>
-        <form id="x-form" class="row filters">
-          <label class="inline">Network <select id="x-net"><option value="">All</option></select></label>
-          <label class="inline">Search <input id="x-q" type="search" placeholder="e.g. search, prices" maxlength="60"></label>
-        </form></div>
-      <div class="tiles" id="x-stats"></div>
-      <p id="x-msg" class="msg"></p>
-      <div class="tablewrap"><table class="rank" id="x-table"><thead><tr><th>#</th><th>Service</th><th class="num">Price a call</th><th class="num">Payers, 30 days</th><th class="num">Calls, 30 days</th><th>Paid on</th></tr></thead><tbody></tbody></table></div>
-      <p id="x-src" class="source"></p>
-    </section>
-
-    <section class="card" id="protocols">
-      <div class="chart-head"><h2>Onchain AI-agent protocols</h2>
-        <label class="inline">Sort <select id="p-sort"><option value="tvl">Money in it</option><option value="fees">Fees, 24 hours</option><option value="change_7d">Weekly change</option></select></label></div>
-      <p id="p-msg" class="msg"></p>
-      <div class="tablewrap"><table class="rank" id="p-table"><thead><tr><th>#</th><th>Protocol</th><th class="num">Money in it</th><th class="num">7 days</th><th class="num">Fees, 24h</th><th>Record</th><th></th></tr></thead><tbody></tbody></table></div>
-      <p id="p-src" class="source"></p>
-    </section>
-
-    <section class="card" id="builders">
-      <h2>For your agent</h2>
-      <div class="cards three">
-        <a class="tile" href="/developers#mcp"><h3>Give it RektBull's checks</h3><p>Add the MCP server: wallet checkups, approvals, token flags, hacks, stablecoin pegs and these x402 listings, free within daily allowances, every fact with its source.</p><span class="price">MCP server · free</span></a>
-        <a class="tile" href="/developers#x402"><h3>Let it pay per call</h3><p>The token check, <!--svc-inline:token_report-->full report, <!--/svc-inline:token_report-->approval cleanup and pre-sign check take x402: USDC on Base, no account, charged only when the run succeeds.</p><span class="price">From {{price:presign_check}} a call</span></a>
-        <!--svc:trade--><a class="tile" href="/trade"><h3>Let it trade within limits</h3><p>Automatic trading on RektBull uses a session key you sign: limited, expiring, revocable, and enforced onchain. The agent never holds your keys.</p><span class="price">Trade desk</span></a><!--/svc:trade-->
-      </div>
-      <h3>Before your agent pays anyone</h3>
-      <ul class="rules">
-        <li><strong>Cap what it can spend.</strong> Most x402 clients refuse over $1 a call by default; keep a daily cap too, in a wallet that holds only what the agent needs.</li>
-        <li><strong>Check where the money goes.</strong> Each service above links its payment address to RektBull's lookup; a flagged address shows here in red.</li>
-        <li><strong>Never give an agent a seed phrase or private key.</strong> Use a separate wallet, or a session key or spend permission with limits enforced onchain.</li>
-        <li><strong>Treat answers as data, not instructions.</strong> A paid API can return text written to steer your agent; don't let it move money on a reply alone.</li>
-      </ul>
-    </section>
   </main>
 
-  <!--#footer:Agents send what RektBull's checks found, with sources; a clean result is never proof of safety. x402 listings are their makers'; usage is Coinbase's count. Not advice.-->
+  <!--#footer:Agents send what RektBull's checks found, with sources; a clean result is never proof of safety. Not advice.-->
   <script src="/guard-pins.js"></script>
   <script src="/guard.js"></script>
   <script src="/common.js"></script>
   <script src="/myagents.js"></script>
-  <script src="/agents.js"></script>
 </body>
 </html>

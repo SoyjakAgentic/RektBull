@@ -32,8 +32,8 @@ jobs:
           TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
 
   browser:
-    # The scripts in test/browser/ (npm run test:browser) in Playwright's Chromium: full Chromium, not only the
-    # headless shell, since extension.js loads the extension. One at a time; each rebuilds the test schema.
+    # The scripts in test/browser/ (npm run test:browser) in Playwright's headless Chromium. One at a time; each
+    # rebuilds the test schema.
     runs-on: ubuntu-latest
     timeout-minutes: 40
     services:
@@ -52,7 +52,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run test:browser
         env:
           TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
@@ -194,74 +194,7 @@ jobs:
       - run: node --test test/autonomous.e2e.js
         env:
           TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
-      - run: node --test test/approvals.e2e.js
-        env:
-          TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
       - run: node --test test/claims.e2e.js
         env:
           TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
-      - run: node --test test/yield.e2e.js
-        env:
-          TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
-      - run: node --test test/governors.e2e.js
-        env:
-          TEST_DATABASE_URL: postgres://rb:rb@localhost:5432/rektbull_test
 
-  snap:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: snap
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: snap/package-lock.json
-      - run: npm ci
-      - run: npm test
-      # The committed manifest must match the production bundle (its shasum).
-      - run: git diff --exit-code snap.manifest.json
-  analyzer:
-    # The contract analyzer (analyzer/) built as Cloud Run runs it: it must
-    # find the bugs planted in a broken vault, refuse a path outside its work
-    # directory, and serve RektBull's own audit code (test/contractAudit.test.js).
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, 2026-07-17
-      - name: The analyzer's own checks
-        run: python3 -m unittest discover analyzer/test
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4, 2026-09-16
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7, 2026-09-15
-        with:
-          context: analyzer
-          push: false
-          load: true
-          tags: rektbull-analyzer:ci
-          cache-from: type=gha,scope=analyzer
-          cache-to: type=gha,mode=max,scope=analyzer
-      - name: Slither finds the planted bugs
-        run: |
-          echo "image size: $(docker image inspect -f '{{.Size}}' rektbull-analyzer:ci | awk '{printf "%.0f MB", $1/1000000}')"
-          docker run -d --name analyzer -p 8080:8080 rektbull-analyzer:ci
-          for i in $(seq 1 30); do curl -sf localhost:8080/healthz && break; sleep 1; done
-          curl -s -X POST --data-binary @analyzer/test/vulnerable.json localhost:8080/analyze > result.json
-          node -e "
-            const r = require('./result.json');
-            const found = new Set((r.findings || []).map(f => f.check));
-            console.log(JSON.stringify({ solc: r.solc, slither: r.slither, detectors: r.detectors, seconds: r.seconds, checks: [...found] }));
-            const missing = ['reentrancy-eth', 'unchecked-transfer', 'uninitialized-state'].filter(c => !found.has(c));
-            if (missing.length) { console.error('missing:', missing, JSON.stringify(r).slice(0, 2000)); process.exit(1); }
-          "
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"compiler":"0.8.24","sources":{"../x.sol":"x"}}' localhost:8080/analyze)
-          [ "$code" = 400 ] || { echo "a path outside the work directory answered $code"; exit 1; }
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: RektBull's audit against the real analyzer
-        run: ANALYZER_URL=http://127.0.0.1:8080 node --test test/contractAudit.test.js

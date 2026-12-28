@@ -36,14 +36,14 @@ require('../../src/providers/rpc').solanaRpc = async (method, params) => {
   if (method === 'getMultipleAccounts') return { value: params[0].map(a => (a === WALLET ? { owner: '11111111111111111111111111111111' } : null)) };
   throw new Error(`unexpected ${method}`);
 };
-require('../../src/services/discover').goplusReport = async () => ({
+require('../../src/services/tokenSignals').goplusReport = async () => ({
   holder_count: 4200, top10_people_pct: 22.5, creator_address: CREATOR, mintable: true,
   top_holders: [{ address: POOL, is_contract: true, share: 0.41 }, { address: '0x' + '1c'.repeat(20), is_contract: true, is_locked: true, tag: 'UNCX', share: 0.2 }, { address: CREATOR, share: 0.05 }],
 });
 require('../../src/services/launchpads').identify = async () => ({ launchpad: 'virtuals', name: 'Virtuals', state: 'curve', link: 'https://app.virtuals.io/prototypes/x', source: 'Virtuals\' Bonding contract',
   curve: { progress_pct: 62.5, in_curve: 4100, in_curve_symbol: 'VIRTUAL', graduates_at: 125000000, buy_tax_pct: 1, sell_tax_pct: 1 } });
 require('../../src/providers/goplus').phishingSite = async origin => ({ phishing: origin === 'https://claim-test.example' });
-require('../../src/services/approvals').multicall = async (_c, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? 30n : 1000n] }));
+require('../../src/providers/multicall').multicall = async (_c, calls) => calls.map(c => ({ ok: true, value: [c.fn === 'balanceOf' ? 30n : 1000n] }));
 const gt = require('../../src/providers/geckoterminal');
 const now = Math.floor(Date.now() / 1000);
 gt.candles = async () => Array.from({ length: 48 }, (_, i) => { const o = 0.0007 + Math.sin(i / 5) * 0.00005; const c = o + (i % 3 - 1) * 0.00001; return [now - (48 - i) * 3600, o, Math.max(o, c) + 0.000005, Math.min(o, c) - 0.000005, c, 1000 + i]; });

@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 const DB = process.env.TEST_DATABASE_URL;
 if (!DB) { console.error('set TEST_DATABASE_URL'); process.exit(1); }
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', OPERATOR_POSTAL_ADDRESS: '1 Test Street' });
+Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', ANTHROPIC_API_KEY: 'test', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', OPERATOR_POSTAL_ADDRESS: '1 Test Street' });
 
 (async () => {
   const db = require('../../src/config/db');
@@ -30,13 +30,9 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', NEW_WALLET_CH
     H(day(w.start, 1), 'Small Vault', 1e6, 'Withdrawal Logic Flaw', { returned_usd: 5e5 }),
     H(day(today, -60), 'Older Pool', null, 'Oracle Manipulation'),
   ];
-  const markets = require('../../src/services/markets');
+  const markets = require('../../src/research/marketFacts');
   markets.overview = async () => ({ tvl: { usd: 85e9, change_7d_pct: -0.9 }, not_checked: [], sources: { tvl: 'DefiLlama TVL' } });
   markets.stablecoinList = async () => ({ source: 'DefiLlama stablecoins', stablecoins: [] });
-  require('../../src/services/discover').dapps = async () => ({ dapps: [] });
-  require('../../src/services/opportunities').campaigns = async () => ({ total: 0, campaigns: [] });
-  require('../../src/yield/rates').listRates = async () => [];
-  require('../../src/services/governors').REGISTRY.length = 0;
   require('../../src/providers/goplus').phishingSite = async origin => ({ source: 'GoPlus phishing site list', phishing: origin === 'https://drainer.example' });
   const sent = [];
   require('../../src/alerts/transports').email.send = async m => { sent.push(m); };

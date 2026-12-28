@@ -29,7 +29,7 @@ const baseToArb = () => {
 };
 const solToBase = () => ({ fromChain: 'solana', toChain: 'base', from: xc.tokenOf('solana', 'SOL'), to: xc.tokenOf('base', 'USDC'), amount: 500000000n, sender: SOL_U, recipient: U, feeBps: 50, feeWallet: FEE_WALLET });
 // LI.FI's quote as it reads with RektBull's fee set up on its portal: the integrator's share in the fee's feeSplit.
-const lifiWithFee = (ours = '500000') => { const q = fixture('lifi_base_usdc_to_arbitrum_eth_nofee'); q.estimate.feeCosts[0].feeSplit.integratorFee = ours; return q; };
+const { lifiWithFee } = require('./helpers/lifiQuote'); // the real quote, its transaction paying RektBull's fee
 const refused = (fn, re) => assert.throws(fn, err => err.isTradeBlocked && re.test(err.message), `expected a refusal matching ${re}`);
 
 test('tokens: by symbol, by address, the native coin; anything else is refused', () => {

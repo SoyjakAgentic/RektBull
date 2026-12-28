@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 
 const DB = process.env.TEST_DATABASE_URL;
 const ADMIN = '0x' + 'ad'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test', NEW_WALLET_CHECK_CHAINS: '', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', PUBLIC_URL: 'https://rektbull.test', ...(DB ? { DATABASE_URL: DB } : {}) });
+Object.assign(process.env, { JWT_SECRET: 'test', ADMIN_WALLETS: ADMIN, RESEND_API_KEY: 'test', PUBLIC_URL: 'https://rektbull.test', ...(DB ? { DATABASE_URL: DB } : {}) });
 const env = require('../src/config/env');
 const newsletter = require('../src/services/newsletter');
 const { email } = require('../src/alerts/transports');

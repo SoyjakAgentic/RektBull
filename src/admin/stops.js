@@ -11,8 +11,6 @@
  *                 every buy the Session Key makes (polymarket/auto.js
  *                 blockedReason); a copied sale of what copying bought still
  *                 goes out (exitBlockedReason).
- *   auto_yield    no automatic yield deposits or moves are sent; moves
- *                 already sent are still confirmed.
  */
 const settings = require('./settings');
 
@@ -20,10 +18,6 @@ const STOPS = {
   auto_trading: {
     name: 'Automatic trading',
     does: 'Stops automatic trades and stop-loss / take-profit exits, and cancels trades waiting to be sent. On Polymarket it stops every automatic buy; a copied sale of what copying bought still goes out. Users can still trade from their own wallet, and can always revoke.',
-  },
-  auto_yield: {
-    name: 'Automatic yield moves',
-    does: 'Stops automatic yield deposits and moves. Users can still withdraw and move from their own wallet, and can always revoke.',
   },
 };
 

@@ -13,8 +13,7 @@ const { ethers } = require('ethers');
 
 const DB = process.env.TEST_DATABASE_URL;
 const BUILDER = '0x' + 'b1'.repeat(20);
-Object.assign(process.env, { JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', HL_ENABLED: 'true', HL_NETWORK: 'testnet', DATABASE_URL: DB || '' });
-require('../src/providers/llama').protocols = async () => [];
+Object.assign(process.env, { JWT_SECRET: 'test-secret', PUBLIC_URL: 'https://rektbull.test', HL_ENABLED: 'true', HL_NETWORK: 'testnet', DATABASE_URL: DB || '' });
 const H = require('../public/hl-core.js');
 const hl = require('../src/providers/hyperliquid');
 const relay = require('../src/hyperliquid/relay');

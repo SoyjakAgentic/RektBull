@@ -24,14 +24,14 @@ const { cached } = require('../lib/cache');
 const dexscreener = require('../providers/dexscreener');
 const gt = require('../providers/geckoterminal');
 const goplus = require('../providers/goplus');
-const discover = require('./discover');
+const tokenSignals = require('./tokenSignals');
 const launchpads = require('./launchpads');
 const { DEAD } = require('./tokenRisk');
 const rpc = require('../providers/rpc');
 const env = require('../config/env');
 const { isOffCurveAddress } = require('@solana/kit');
 
-const CHAINS = { base: 'Base', ethereum: 'Ethereum', arbitrum: 'Arbitrum', bsc: 'BNB Chain', solana: 'Solana' };
+const { PAGE_CHAINS: CHAINS } = require('./tokenLink');
 const MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const INCINERATOR = '1nc1nerator11111111111111111111111111111111';
@@ -58,7 +58,7 @@ const poolAddress = (chain, a) => (a ? (chain === 'solana' ? String(a) : String(
 /*
  * Reads a minute, in this process, so token pages never take the capacity other desks need (docs/COST_LIMITS.md):
  * GeckoTerminal's trades and candles, whose free plan the Launches feed also falls back to
- * (TOKEN_GT_READS_PER_MINUTE), and the Solana RPC holder reads, on the endpoints the Safety desk's quick check uses
+ * (TOKEN_GT_READS_PER_MINUTE), and the Solana RPC holder reads, on the endpoints the Trade desk's token check uses
  * (TOKEN_SOLANA_HOLDER_READS_PER_MINUTE; up to four calls each). Only reads past the cache count. Over a cap, the
  * last answer read is shown again, marked as such, or the part says why it's not checked.
  */
@@ -137,7 +137,7 @@ async function checkedLinks(list) {
 /** What an address holds of the token now, as a share of the supply, read from the chain (30 s). */
 function holdsNow(chain, token, who) {
   return cached(`token:holds:${chain}:${token}:${who}`, 30, async () => {
-    const { multicall } = require('./approvals');
+    const { multicall } = require('../providers/multicall');
     const [bal, supply] = await multicall(chain, [
       { target: token, iface: ERC20, fn: 'balanceOf', args: [who] },
       { target: token, iface: ERC20, fn: 'totalSupply', args: [] },
@@ -174,9 +174,9 @@ async function page(input) {
   if (chain === 'solana') return solanaPage(token);
   const [m, gp, pad, flags] = await Promise.all([
     market(chain, token).catch(err => ({ not_checked: `DexScreener: ${err.message}` })),
-    discover.goplusReport(chain, token).catch(err => ({ not_checked: err.message })),
+    tokenSignals.goplusReport(chain, token).catch(err => ({ not_checked: err.message })),
     launchpads.identify(chain, token).catch(err => ({ launchpad: null, not_checked: `the launchpads couldn't be read: ${err.message}` })),
-    discover.flags({ chain, token }),
+    tokenSignals.flags({ chain, token }),
   ]);
   const pool = poolAddress(chain, m.main_pair?.address);
 
@@ -236,9 +236,9 @@ async function solanaPage(token) {
   return {
     ...marketParts(chain, token, m, pool, links, null),
     holders,
-    creator: { not_checked: 'not read for Solana tokens yet; the full token check shows who can still mint or freeze it' },
+    creator: { not_checked: 'not read for Solana tokens yet; the check before each trade reads who can still mint or freeze it' },
     launchpad: null,
-    flags: await discover.flags({ chain, token }),
+    flags: await tokenSignals.flags({ chain, token }),
     note: NOTE,
   };
 }

@@ -15,7 +15,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CONTRACTS = ['RektBullTradeRouter', 'RektBullSafeModule', 'RektBullYieldRouter', 'RektBullMemeRouter', 'RektBullMemeBudgets', 'RektBullMemeHold', 'RektBullDexBudgets'];
+const CONTRACTS = ['RektBullTradeRouter', 'RektBullSafeModule', 'RektBullMemeRouter', 'RektBullMemeBudgets', 'RektBullMemeHold', 'RektBullDexBudgets'];
 const FAILS = new Set(['High', 'Medium']);
 // The compiler each is built with, where it isn't 0.8.24 (hardhat.config.js's overrides). solc-select reads SOLC_VERSION.
 const SOLC = { RektBullDexBudgets: '0.8.39', RektBullMemeBudgets: '0.8.39', RektBullTradeRouter: '0.8.39', RektBullSafeModule: '0.8.39' };

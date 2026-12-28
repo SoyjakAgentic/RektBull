@@ -189,7 +189,7 @@ function trigger({ ctx, wallet, isLong, kind, price, sizeUsd, slip, fee }) {
  * take_profit?, stop_loss? }. `fitLeverage` lowers a leverage above the most allowed to it instead of refusing. The wallet sends one ExchangeRouter.multicall: the execution fees to GMX's order vault,
  * the USDC collateral to it, the market order, and any take-profit or stop-loss.
  */
-async function open(wallet, body = {}, { fitLeverage = false } = {}) {
+async function open(wallet, body = {}, { fitLeverage = false, stopWithinRoom = false } = {}) {
   const side = body.side;
   if (side !== 'long' && side !== 'short') refuse('bad_side', 'Pick long or short.');
   const isLong = side === 'long';
@@ -200,14 +200,9 @@ async function open(wallet, body = {}, { fitLeverage = false } = {}) {
   const ctx = { ...(await context(body.market)), referral: await referral(wallet) };
   const { m, s } = ctx;
 
-  // GMX's own leverage limit for this market (1 / its minimum collateral factor), and the server's. GMX checks it after
-  // taking its fees from the collateral, so RektBull stays 10% under it: an order right at GMX's limit would be
-  // cancelled at execution, and the user would pay the keeper for nothing.
-  const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
-  const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
-  const maxLev = Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage);
+  const { gmxMax, gmxRoom, maxLev } = leverageCap(s);
   // A copy (gmx/copy.js) asks for the trader's leverage, capped by the user's: brought down to what's allowed here.
-  if (fitLeverage && lev > maxLev) lev = Math.floor(maxLev * 10) / 10;
+  if (fitLeverage) lev = fitLeverageTo(s, lev);
   if (lev > maxLev) refuse('too_much_leverage', `The most leverage here is ${maxLev}× (${gmxMax ? `GMX allows ${gmxMax}× on ${m.symbol} before its fees; RektBull leaves room for them` : 'this server\'s limit'}${gmxRoom && env.gmxMaxLeverage < gmxRoom ? `, and RektBull's cap is ${env.gmxMaxLeverage}×` : ''}).`);
 
   const collateralUsd = collateral * 10n ** BigInt(30 - C.USDC_DECIMALS); // USDC counted at $1, as GMX's minimums are
@@ -225,7 +220,19 @@ async function open(wallet, body = {}, { fitLeverage = false } = {}) {
     acceptablePrice: acceptable(isLong ? m.max_price : m.min_price, isLong, slip), fee: inc.fee,
   })];
   if (body.take_profit) orders.push(trigger({ ctx, wallet, isLong, kind: 'take_profit', price: body.take_profit, sizeUsd, slip, fee: dec.fee }));
-  if (body.stop_loss) orders.push(trigger({ ctx, wallet, isLong, kind: 'stop_loss', price: body.stop_loss, sizeUsd, slip, fee: dec.fee }));
+  if (body.stop_loss) {
+    const stop = trigger({ ctx, wallet, isLong, kind: 'stop_loss', price: body.stop_loss, sizeUsd, slip, fee: dec.fee });
+    // A copy's stop-loss (gmx/copy.js) checked again on this read of GMX's settings, at the leverage this order opens at:
+    // the copy worked out its room on an earlier read, and GMX may have raised the market's minimum collateral since
+    // (the #260 review). One past where GMX liquidates first is refused, never sent.
+    const room = stopWithinRoom ? stopRoomPct(s, lev) : null;
+    if (room !== null) {
+      const mid = (m.min_price + m.max_price) / 2n;
+      const away = Number(((isLong ? mid - stop.numbers.triggerPrice : stop.numbers.triggerPrice - mid) * 1000000n) / mid) / 10000;
+      if (!(away <= room)) refuse('stop_past_liquidation', `GMX would liquidate this copy (${lev}×) within a ${Math.max(room, 0).toFixed(2)}% move, before its ${away.toFixed(2)}% stop-loss: GMX's settings changed as it was prepared. Try again.`, 409);
+    }
+    orders.push(stop);
+  }
 
   const value = orders.reduce((n, o) => n + o.numbers.executionFee, 0n);
   const w = await chain.wallet(wallet);
@@ -333,4 +340,34 @@ async function referralLive() {
   catch (err) { logger.warn('GMX referral lookup failed', { code: env.gmxReferralCode, error: err.message }); return false; }
 }
 
-module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
+/**
+ * How far the price can move against a position at `lev` before GMX liquidates it, in percent, less a margin for GMX's
+ * fees (GX2-7): GMX liquidates once the collateral left is under the market's minimum collateral factor of the size
+ * (MIN_COLLATERAL_FACTOR in its DataStore, `s` from chain.settings({ market })), before its closing, borrowing and
+ * funding fees. A stop-loss must trigger within this to be reached. null when the factor or the leverage is unknown.
+ */
+const LIQ_FEE_MARGIN_PCT = 0.5;
+/**
+ * GMX's own leverage limit for a market (1 / its minimum collateral factor), and the server's. GMX checks it after
+ * taking its fees from the collateral, so RektBull stays 10% under it: an order right at GMX's limit would be cancelled
+ * at execution, and the user would pay the keeper for nothing.
+ */
+function leverageCap(s) {
+  const gmxMax = s.MIN_COLLATERAL_FACTOR > 0n ? Number(C.PRECISION * 100n / s.MIN_COLLATERAL_FACTOR) / 100 : null;
+  const gmxRoom = gmxMax ? Math.floor(gmxMax * 9) / 10 : null;
+  return { gmxMax, gmxRoom, maxLev: Math.min(env.gmxMaxLeverage, gmxRoom || env.gmxMaxLeverage) };
+}
+
+/** A leverage above the most allowed in this market, brought down to it (as `open` does with `fitLeverage`). */
+function fitLeverageTo(s, lev) {
+  const { maxLev } = leverageCap(s);
+  return lev > maxLev ? Math.floor(maxLev * 10) / 10 : lev;
+}
+
+function stopRoomPct(s, lev) {
+  if (!(Number(lev) > 0) || !(s?.MIN_COLLATERAL_FACTOR > 0n)) return null;
+  const mcf = Number((s.MIN_COLLATERAL_FACTOR * 1000000n) / C.PRECISION) / 10000; // percent of the size
+  return 100 / Number(lev) - mcf - LIQ_FEE_MARGIN_PCT;
+}
+
+module.exports = { open, close, protect, cancel, referral, referralLive, REFERRAL_WAIT, executionFee, acceptable, units, feeSettings, stopRoomPct, leverageCap, fitLeverageTo, LIQ_FEE_MARGIN_PCT, OrderRefused, MAX_SLIPPAGE_BPS, DEFAULT_SLIPPAGE_BPS };
