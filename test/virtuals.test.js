@@ -66,7 +66,7 @@ test('Virtuals: a BondingV5 token, read from its contracts', async t => {
         ? lp.BONDING.encodeFunctionResult('tokenInfo', [T(1), OLD, PAIR, ethers.ZeroAddress, [OLD, 'o', 'o', 'OLD', e18(1_000_000_000), 0, 0, 0, 0, 0, 0, 0], '', '', '', '', '', '', true, false])
         : lp.BONDING.encodeFunctionResult('tokenInfo', [ethers.ZeroAddress, ethers.ZeroAddress, ethers.ZeroAddress, ethers.ZeroAddress, [ethers.ZeroAddress, '', '', '', 0, 0, 0, 0, 0, 0, 0, 0], '', '', '', '', '', '', false, false]);
     }
-    throw new Error(`call reverted: ${t2}`); // Clanker, Zora: not theirs
+    throw Object.assign(new Error(`call reverted: ${t2}`), { fromNode: true, code: 3 }); // Clanker, Zora: not theirs (the node's own answer)
   };
 
   const v = await lp.identify('base', V5);

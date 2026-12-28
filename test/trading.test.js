@@ -12,7 +12,7 @@ const { wire } = require('./helpers/kmsWire'); // KMS's real wire format and int
 // A fake Base node (balances and receipts), started before the modules read env.
 const chain = { balances: {}, receipts: {}, txs: {}, traces: {}, agentTokens: {} };
 // AgentToken's controls (src/trade/virtualsControls.js): a plain token has no such functions, so its node reverts them.
-const AGENT_CALLS = new Set(['blacklists(address)', 'isLiquidityPool(address)', 'projectBuyTaxBasisPoints()', 'projectSellTaxBasisPoints()'].map(f => ethers.id(f).slice(0, 10)));
+const AGENT_CALLS = require('./helpers/agentToken').SELECTORS;
 const rpc = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => { body += c; });
