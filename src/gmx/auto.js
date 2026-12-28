@@ -604,13 +604,23 @@ async function leftOfCopy(row, g) {
   if (lost?.at && !lost.own) {
     const { rows: known } = await db.query(`SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE account_id = $1 AND order_key IS NOT NULL`, [row.account_id]);
     const { rows: subs } = await db.query(`SELECT lower(subaccount) AS s FROM gmx_auto_grants WHERE account_id = $1 AND subaccount IS NOT NULL`, [row.account_id]);
+    // The stop-losses of this position whose order no row knows, by the key and nonce that sent them: a decrease is
+    // another copy's only when the transaction that created it is one of that copy's own (the key alone is shared by
+    // every copy of the account: #265 review 8).
+    const { rows: unkeyed } = await db.query(
+      `SELECT i.close_of = $4 AS own, i.nonce, lower(g.subaccount) AS s FROM gmx_auto_intents i JOIN gmx_auto_grants g ON g.id = i.grant_id
+        WHERE i.account_id = $1 AND i.market = $2 AND i.is_long = $3 AND i.kind = 'stop' AND i.order_key IS NULL AND i.nonce IS NOT NULL`,
+      [row.account_id, row.market, row.is_long, open.id]);
     const back = Math.ceil((Date.now() - new Date(lost.at).getTime()) / 250) + 240;
     const theirs = new Set();
     for (const c of red.changes) {
       if (!c.key || known.some(x => x.k === c.key)) continue;
       let by;
       try { by = await chain.createdBy(g.wallet, c.key, { fromBlock: Math.max(0, head - back), toBlock: head }); } catch (err) { return { wait: `who created a decrease of this position couldn't be read (${String(err.message).slice(0, 100)})` }; }
-      if (by && subs.some(x => x.s === by.from)) theirs.add(c.id);
+      if (!by || !subs.some(x => x.s === by.from)) continue; // not one of the account's keys: counted, as any other reduction
+      const sent = unkeyed.find(x => x.s === by.from && Number(x.nonce) === by.nonce);
+      if (sent && !sent.own) theirs.add(c.id);
+      else if (!sent) return { wait: 'a decrease of this position made by one of the account\'s keys can\'t be matched to a copy yet' };
     }
     red.changes = red.changes.filter(c => !theirs.has(c.id));
   }

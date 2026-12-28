@@ -76,6 +76,8 @@ function install({ U, RECEIVER }) {
     referral: { owners: {}, traderCodes: {}, referrerTiers: {}, discountShares: {}, tiers: { 0: [1000n, 5000n], 1: [2000n, 5000n], 2: [2500n, 4000n] } },
   };
   const calls = [];
+  // The log-query endpoints are this same stand-in (never the network).
+  rpc.evmLogs = (chain, filter) => rpc.evmRpc(chain, 'eth_getLogs', [filter]);
   rpc.evmRpc = async (chain, method, params) => {
     assert.equal(chain, 'arbitrum');
     calls.push(method);

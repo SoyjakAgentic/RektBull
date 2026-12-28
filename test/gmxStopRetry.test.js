@@ -733,3 +733,59 @@ test('#265 review 7: a decrease another copy\'s unresolved stop-loss made (creat
     assert.equal(left.size, Math.floor(Number(open.filled_usd) * 1e6) / 1e6);
   } finally { squid.changes = squid.changes.filter(c => c.id !== 'b-stop'); }
 });
+
+/* CodeRabbit's eighth review of #265 (6535963300). */
+
+/** A copy (A) with its stop-loss sent, and a second copy (B) of the same position whose stop-loss was given up on
+ *  unresolved (at nonce 996); then a decrease of half of A's size by an order no row knows, created by the key at `nonce`. */
+async function unkeyedDecrease(nonce, { head = null, refuseOver = null } = {}) {
+  const { db, chainState, node, squid, position, e30, ethers } = T;
+  const { acct, open: queued, stop } = await copyWithStop();
+  const open = await T.intent(queued.id);
+  const { rows: [b] } = await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status, exec_block, filled_usd, finished_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'open', size_usd, source, follow_id, 'done', exec_block, filled_usd, now() FROM gmx_auto_intents WHERE id = $1 RETURNING *`, [open.id]);
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, error, finished_at, stop_gave_up_at, stop_unresolved, created_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, 5, source, follow_id, $2, 'failed', '0x' || repeat('d6', 32), 996, 'Not known: …', now(), now(), true, now() - $3::interval
+       FROM gmx_auto_intents WHERE id = $1`, [open.id, b.id, head ? '20 hours' : '0 seconds']);
+  const K = '0x' + 'e8'.repeat(32); const TX = '0x' + '74'.repeat(32);
+  node.head = head || node.head + 4; squid.height = node.head;
+  const half = BigInt(Math.round(Number(open.filled_usd) / 2));
+  squid.changes.push({ id: 'x-stop', orderKey: K, sizeDeltaUsd: String(half * e30), block: node.head - 1 });
+  createdIn(K, TX);
+  node.txs[TX] = { hash: TX, from: T.SUB, nonce: ethers.toQuantity(nonce === 'own' ? Number(stop.nonce) : nonce) };
+  chainState.positions = [position({ sizeUsd: BigInt(Math.round(Number(open.filled_usd))) * e30 - half * e30 })];
+  const reads = T.rpc.evmRpc;
+  if (refuseOver) {
+    T.rpc.evmRpc = async (c, m, p) => {
+      if (m === 'eth_getLogs' && p[0].topics?.[1] === T.EV.created && Number(BigInt(p[0].toBlock)) - Number(BigInt(p[0].fromBlock)) >= refuseOver) throw Object.assign(new Error('block range too large'), { fromNode: true });
+      return reads(c, m, p);
+    };
+  }
+  const { rows: [g] } = await db.query('SELECT * FROM gmx_auto_grants WHERE account_id = $1', [acct.id]);
+  try {
+    return { open, half: Number(half), left: await T.auto._internals.leftOfCopy({ id: crypto.randomUUID(), kind: 'close', close_of: open.id, account_id: acct.id, market: open.market, is_long: open.is_long }, g) };
+  } finally {
+    T.rpc.evmRpc = reads;
+    squid.changes = squid.changes.filter(c => c.id !== 'x-stop');
+  }
+}
+
+test('#265 review 8: a decrease made by this copy\'s own stop-loss (at its nonce) is counted as this copy\'s, though another copy\'s is unresolved', { skip }, async () => {
+  const { open, half, left } = await unkeyedDecrease('own');
+  assert.equal(left.wait, undefined, JSON.stringify(left));
+  assert.deepEqual(left.charged, [{ key: '0x' + 'e8'.repeat(32), usd: half }], 'this copy\'s own stop-loss reduced it');
+  assert.ok(left.size < Number(open.filled_usd), 'only what\'s left of the copy is closed');
+});
+
+test('#265 review 8: a decrease made by the account\'s key at a nonce no copy\'s stop-loss has waits: whose it is can\'t be told', { skip }, async () => {
+  const { left } = await unkeyedDecrease(1234);
+  assert.match(left.wait || '', /can't be matched to a copy yet/);
+});
+
+test('#265 review 8: its creation log is read back a day in spans an endpoint answers, never refused whole', { skip }, async () => {
+  const { left } = await unkeyedDecrease(996, { head: 400000, refuseOver: 20000 });
+  assert.equal(left.wait, undefined, JSON.stringify(left));
+  assert.deepEqual(left.charged, [], 'the other copy\'s');
+});

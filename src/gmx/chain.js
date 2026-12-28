@@ -124,10 +124,17 @@ function createdKeys(receipt, account) {
  * The transaction that created the account's order `key`, from GMX's OrderCreated log between two blocks and that
  * transaction itself: { tx_hash, from, nonce }, or null if no such log is there.
  */
+const CREATED_SPAN = 10000; // blocks a log read asks for at once: well within what endpoints answer (#265 review 8)
 async function createdBy(account, key, { fromBlock, toBlock }) {
   const want = String(key).toLowerCase();
-  const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [{ address: C.ADDRESSES.eventEmitter, fromBlock: ethers.toQuantity(fromBlock), toBlock: ethers.toQuantity(toBlock), topics: [EVENT_LOG2, ORDER_CREATED, want, pad32(account)] }]);
-  const log = (logs || []).find(l => isCreated(l, account) && String(l.topics[2]).toLowerCase() === want);
+  // Read in spans, newest first, so a range back a day or more is never refused whole; a span the configured endpoint
+  // refuses is asked of the endpoints that answer log queries (#265 review 8). A span that can't be read throws.
+  let log = null;
+  for (let to = Number(toBlock); !log && to >= Number(fromBlock); to -= CREATED_SPAN) {
+    const filter = { address: C.ADDRESSES.eventEmitter, fromBlock: ethers.toQuantity(Math.max(Number(fromBlock), to - CREATED_SPAN + 1)), toBlock: ethers.toQuantity(to), topics: [EVENT_LOG2, ORDER_CREATED, want, pad32(account)] };
+    const logs = await rpc.evmRpc(C.CHAIN, 'eth_getLogs', [filter]).catch(() => rpc.evmLogs(C.CHAIN, filter));
+    log = (logs || []).find(l => isCreated(l, account) && String(l.topics[2]).toLowerCase() === want) || null;
+  }
   if (!log) return null;
   const tx = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionByHash', [log.transactionHash]);
   if (!tx) throw new Error('the transaction that created the order couldn\'t be read');

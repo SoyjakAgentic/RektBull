@@ -373,9 +373,12 @@ loses none):
   After that the user is told to set one on the GMX page, and the 24-hour hold starts, but only while something of the
   copy is left to protect: closed meanwhile (by hand), it's failed without the hold; a position that can't be read
   leaves it for the next pass (#265 review 7). One left `sending` when the trade service stopped, with nothing signed
-  for it, is queued again under the same intent, not dropped (#265 review 7). A decrease made by an order no row knows
-  that one of the account's keys created, while another copy's stop-loss is given up on unresolved, is that copy's, not
-  counted against this one's close (#265 review 7);
+  for it, is queued again under the same intent, not dropped (#265 review 7). A decrease made by an order no row knows,
+  while another copy's stop-loss is given up on unresolved, is that copy's, not counted against this one's close, only
+  when the transaction that created it is that copy's stop-loss's own (the account's key at that stop-loss's nonce); at
+  this copy's own nonce it's this copy's, and at a nonce no copy's stop-loss has, the close waits rather than guess
+  (#265 review 7, review 8). The creation log is read back in spans of 10,000 blocks, newest first, and a span the
+  configured endpoint refuses is asked of the endpoints that answer log queries (#265 review 8);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less
   whatever else reduced that USDC position since the copy executed (the user's own closes, its stop-loss, a
