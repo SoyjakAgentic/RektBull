@@ -380,4 +380,10 @@ test('a coin known by its own code: AgentToken\'s controls, whoever made it', as
   const COIN5 = '0x' + 'a5'.repeat(20);
   await assert.rejects(virtuals.isAgentToken(async () => { throw new Error('every endpoint failed'); }, COIN5), /every endpoint failed/);
   assert.equal(await virtuals.isAgentToken(agent, COIN5), true, 'a read that failed isn\'t kept as "no"');
+  // A node's own error that isn't a revert (a rate limit) says nothing about the coin: a failed read, not a no.
+  const COIN6 = '0x' + 'a6'.repeat(20);
+  const limited = async () => { throw Object.assign(new Error('rate limit exceeded'), { fromNode: true, code: -32005 }); };
+  await assert.rejects(virtuals.isAgentToken(limited, COIN6), /rate limit/);
+  assert.equal(await virtuals.isAgentToken(agent, COIN6), true, 'a rate-limited read isn\'t kept as "no"');
+  assert.equal(await virtuals.isAgentToken(async () => { throw Object.assign(new Error('execution reverted'), { fromNode: true, code: -32000 }); }, '0x' + 'a7'.repeat(20)), false, 'a revert by message: a no');
 });

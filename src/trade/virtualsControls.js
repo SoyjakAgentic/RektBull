@@ -98,12 +98,13 @@ async function forWallet(read, token, wallet) {
 /**
  * Does the coin's own code have AgentToken's controls (a blacklist, "pools" and their tax)? A Virtuals agent token that
  * a graduation made, at its own address, isn't in the curve's records, so it's known by its code: every coin that
- * answers these is warned of them, whoever made it. A call the coin refuses, or an answer that isn't one, is a no;
- * a read that fails throws and isn't kept. Kept a day.
+ * answers these is warned of them, whoever made it. A call the coin refuses (a revert), or an answer that isn't one,
+ * is a no; a read that fails (no endpoint answered, or a node's own error such as a rate limit) throws and isn't
+ * kept. Kept a day.
  */
 const isAgentToken = (read, token) => require('../lib/cache').cached(`virtuals:agent_token:${token}`, 86400, async () => {
   const answers = (fn, args) => read('base', token, AGENT, fn, args).then(() => true, err => {
-    if (err.fromNode || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return false;
+    if (require('../providers/rpc').isRevert(err) || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return false;
     throw err;
   });
   const [tax, pool, list] = await Promise.all([

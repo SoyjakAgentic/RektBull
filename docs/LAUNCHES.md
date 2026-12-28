@@ -106,7 +106,9 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   answers AgentToken's blacklist, "pool" and tax calls gets the same checks and
   notice, whoever made it. When it can't be told whether a coin is Virtuals' (the
   launchpads, or the coin's code, couldn't be read), that is a risk to confirm,
-  saying why, and a failed lookup isn't kept as "no launchpad". Sales skip all of
+  saying why, and a failed lookup isn't kept as "no launchpad". Only the
+  contract's own refusal (a revert) counts as "not there": a node's other errors,
+  such as a rate limit, are failed reads. Sales skip all of
   it: a sale is how you get out.
 - **A token not open yet** (made with `preLaunch`, `launchExecuted` false) is
   refused: Virtuals' contract refuses its buys and sells until it launches.

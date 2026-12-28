@@ -118,10 +118,11 @@ async function call(to, iface, fn, args = [], chain = 'base') {
   return iface.decodeFunctionResult(fn, raw);
 }
 const tryCall = (...a) => call(...a).catch(() => null);
-// For the launchpads' records: a call the contract refuses, or an answer that isn't one, is "not there"; a read that
-// fails (no endpoint answered) throws, so it isn't kept as "no launchpad".
+// For the launchpads' records: a call the contract refuses (a revert), or an answer that isn't one, is "not there"; a
+// read that fails (no endpoint answered, or a node's own error such as a rate limit) throws, so it isn't kept as
+// "no launchpad".
 const lookUp = (...a) => call(...a).catch(err => {
-  if (err.fromNode || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return null;
+  if (rpc.isRevert(err) || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return null;
   throw err;
 });
 const bsc = (to, iface, fn, args) => call(to, iface, fn, args, 'bsc');

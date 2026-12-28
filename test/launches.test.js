@@ -276,6 +276,9 @@ test('four.meme (BNB Chain): recognised from its helper contract; its curve; the
     const BASE_COIN = T('6');
     rpc.evmRpc = async () => { throw Object.assign(new rpc.RpcError('eth_call on base: every endpoint failed (timeout)'), { transient: true }); };
     await assert.rejects(lp.identify('base', BASE_COIN), /every endpoint failed/);
+    // Nor is a node's own error that isn't a revert (a rate limit): it says nothing about the coin.
+    rpc.evmRpc = async () => { throw Object.assign(new rpc.RpcError('rate limit exceeded'), { fromNode: true, code: -32005 }); };
+    await assert.rejects(lp.identify('base', BASE_COIN), /rate limit/);
     let calls = 0;
     rpc.evmRpc = async () => { calls++; throw Object.assign(new rpc.RpcError('execution reverted'), { fromNode: true, code: 3 }); };
     assert.deepEqual(await lp.identify('base', BASE_COIN), { launchpad: null }, 'each launchpad\'s own answer: not its coin');
