@@ -346,7 +346,14 @@ cost is a few dollars a month in total.
   with `acknowledge_risks` set to the ids in that 422's `risks` confirms those
   alone, so a risk that turns up after the refusal is asked again too; what an
   approval confirmed is kept with the proposal even when another risk refuses
-  it, so each retry names only the risk the latest refusal shows).
+  it, so each retry names only the risk the latest refusal shows). Every
+  confirmation on the Trade desk works this way, by id (`acknowledge_risks` is
+  the list of the risks' ids, and anything else is refused with a 400): proposing,
+  a one-click trade and its preview, and a CoW quote. A risk found after the page
+  showed the others is asked again, and a proposal keeps only the ids of the
+  risks it was shown. Two approvals of the same proposal at once can't undo each
+  other: one whose re-check is refused fails the proposal only while it's still
+  proposed, so it never fails one that the other approval already approved.
 - **The 1% fee** is taken by 0x inside the swap, in the base asset.
 - **KMS signer** (`src/trade/kmsSigner.js`): signs transactions, messages and
   typed data with a secp256k1 HSM key, converting KMS's DER signatures to

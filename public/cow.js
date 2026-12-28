@@ -10,14 +10,14 @@
   let config = null;
   let quote = null;
   let quotedAt = 0;
-  let acknowledged = false;
+  let acknowledged = []; // the ids of the risks shown and confirmed
   const FRESH_MS = 150 * 1000; // CoW's quote is signed within 3 minutes; past 2.5, a fresh one is asked for
 
   RB.onSignedIn(load);
   document.addEventListener('DOMContentLoaded', () => {
     $('cow-chain').addEventListener('change', () => { showBases(); reset(); });
     $('cow-side').addEventListener('change', () => { showSide(); reset(); });
-    for (const id of ['cow-base', 'cow-token', 'cow-amount', 'cow-fraction']) $(id).addEventListener('input', () => { acknowledged = false; reset(); });
+    for (const id of ['cow-base', 'cow-token', 'cow-amount', 'cow-fraction']) $(id).addEventListener('input', () => { acknowledged = []; reset(); });
     $('cow-quote').addEventListener('click', getQuote);
     $('cow-go').addEventListener('click', go);
   });
@@ -55,7 +55,7 @@
     return {
       chain: $('cow-chain').value, side, token: $('cow-token').value.trim(), base: $('cow-base').value,
       ...(side === 'buy' ? { amount_usd: Number($('cow-amount').value) } : { sell_fraction: Number($('cow-fraction').value) / 100 }),
-      ...(acknowledged ? { acknowledge_risks: true } : {}),
+      ...(acknowledged.length ? { acknowledge_risks: acknowledged } : {}),
     };
   };
   const money = v => (v === null || v === undefined ? '' : `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: v < 1 ? 3 : 2 })}`);
@@ -81,7 +81,7 @@
 
   function showRisks(d) {
     const ok = el('button', { class: 'btn' }, 'I\'ve read them: quote anyway');
-    ok.addEventListener('click', () => { acknowledged = true; getQuote(); });
+    ok.addEventListener('click', () => { acknowledged = [...new Set([...acknowledged, ...(d.risks || []).map(r => r.id)])]; getQuote(); });
     $('cow-risks').replaceChildren(
       el('p', {}, el('strong', {}, 'RektBull\'s checks found risks')),
       el('ul', { class: 'small' }, ...(d.risks || []).map(r => el('li', {}, `${r.title}${r.evidence ? ` (${r.evidence})` : ''} `, r.source ? el('span', { class: 'muted' }, `(${r.source})`) : ''))),

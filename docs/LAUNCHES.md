@@ -98,15 +98,16 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   contract for the user's wallet: a wallet blocked from receiving the coin is
   refused (the buy couldn't deliver it), even if another of the reads failed; a
   wallet marked a pool, or a tax above Virtuals' usual 1%, is one more risk to
-  confirm, named by the value read (approving a proposal confirms by id, so a
-  changed value is asked again there; the one-click path's confirmation covers
-  the trade as it's checked again); a read that fails is one too, saying why. A
+  confirm, named by the value read (every confirmation names the risks by id,
+  so a changed value is asked again); a read that fails is one too, saying why. A
   Virtuals agent token that graduation made at its own address isn't in the
   curve's records, so a coin on Base is also known by its own code: one that
   answers AgentToken's blacklist, "pool" and tax calls gets the same checks and
   notice, whoever made it. When it can't be told whether a coin is Virtuals' (the
-  launchpads, or the coin's code, couldn't be read), that is a risk to confirm,
-  saying why, and a failed lookup isn't kept as "no launchpad". Only the
+  launchpads, or the coin's code, couldn't be read), the buy is refused, saying
+  why, and asks the user to try again in a moment (the owner, 28 December 2026):
+  it's a failed read, which usually clears, and what it could hide can't be undone
+  after buying. A failed lookup isn't kept as "no launchpad". Only the
   contract's own refusal (a revert) counts as "not there": a node's other errors,
   such as a rate limit, and answers that don't decode are failed reads (a coin
   that answers "0x" is checked for code: none there is "not an AgentToken"). One

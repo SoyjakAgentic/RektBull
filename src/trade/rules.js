@@ -161,16 +161,17 @@ function virtualsRisks({ reading, error }, checks) {
 }
 
 /**
- * A buy's Virtuals risks off the curve: a Virtuals coin's or an AgentToken's (`v`, from readVirtuals), and, when it
- * isn't known whether the coin is either (the launchpads, or the coin's own code, couldn't be read), one risk saying so.
+ * A buy's Virtuals risks off the curve: a Virtuals coin's or an AgentToken's (`v`, from readVirtuals). When it isn't
+ * known whether the coin is either (the launchpads, or the coin's own code, couldn't be read), the buy is refused
+ * (the owner, 28 December 2026): it's a failed read, which a moment later usually isn't, and what it could hide (a
+ * coin Virtuals can freeze or tax at any rate) can't be undone after buying. Sales never come here.
  */
 function virtualsBuyRisks(chainName, v, pad, checks) {
   if (chainName !== 'base') return []; // Virtuals' coins are on Base: a lookup that failed elsewhere isn't about them
   if (v && !v.unknown) return virtualsRisks(v, checks);
   const why = [pad.unread && `the launchpads couldn't be read (${pad.unread})`, v?.unknown && `the coin's own code couldn't be read (${v.unknown})`].filter(Boolean);
   if (!why.length || pad.launchpad) return [];
-  checks.push({ check: 'virtuals_controls', ok: false, detail: `couldn't tell whether this is a Virtuals coin: ${why.join('; ')}`, source: require('./virtualsControls').SOURCE });
-  return [{ id: 'virtuals_unknown', severity: 'high', title: 'RektBull couldn\'t tell whether this is a Virtuals coin, whose code lets Virtuals block its transfers and tax them at any rate', evidence: why.join('; '), source: 'Virtuals\' Bonding contracts and the coin\'s own contract on Base' }];
+  throw new TradeBlocked(`RektBull couldn't tell whether this is a Virtuals coin, whose code lets Virtuals block its transfers and tax them at any rate: ${why.join('; ')}. Not buying: try again in a moment. Sales still work.`);
 }
 
 /**
@@ -178,10 +179,20 @@ function virtualsBuyRisks(chainName, v, pad, checks) {
  * throws TradeBlocked saying which check failed.
  */
 /**
- * The high risks still to acknowledge. `ack`: true (the user confirmed the risks just shown to them) or the ids they
- * confirmed when the trade was proposed (approving one: audit TD-5): a high risk that is new since then is asked again.
+ * The high risks still to acknowledge. `ack`: the ids of the risks the user confirmed, those a refusal showed them (on
+ * approval, also those confirmed when it was proposed: audit TD-5). A risk that turned up since, which they never saw,
+ * is asked again: there is no blanket yes (#266 review).
  */
-const unacknowledged = (ack, high) => (ack === true ? [] : high.filter(f => !(Array.isArray(ack) && ack.includes(f.id))));
+const unacknowledged = (ack, high) => high.filter(f => !(Array.isArray(ack) && ack.includes(f.id)));
+/**
+ * What a request's `acknowledge_risks` confirms: the list of risk ids (a refusal's risks[].id), or nothing. Anything
+ * else, `true` among it, is refused (400): a yes to "whatever the checks find" would cover risks never shown.
+ */
+function riskIdsOf(v) {
+  if (v === undefined || v === null || v === false) return [];
+  if (Array.isArray(v) && v.length <= 50 && v.every(id => typeof id === 'string' && id.length > 0 && id.length <= 100)) return [...new Set(v)];
+  throw Object.assign(new Error('acknowledge_risks is the list of risk ids you confirm (the ids in the refusal\'s risks)'), { status: 400 });
+}
 /** Refuses with needsAcknowledgement while any high risk isn't acknowledged; returns the ids now acknowledged. */
 const listRisks = left => `RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`;
 function acknowledge(ack, high, message = listRisks) {
@@ -198,7 +209,7 @@ function acknowledge(ack, high, message = listRisks) {
 /** The risk ids a prepared trade's checks record as acknowledged: what approving it later may take as confirmed. */
 const acknowledgedIn = checks => [...new Set((checks || []).flatMap(c => c.acknowledged || []))];
 
-async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = false, timer = untimed }) {
+async function prepare({ accountId, wallet, chain: chainName, side, token, base: baseSymbol, amountUsd, sellFraction, acknowledgeRisks = [], timer = untimed }) {
   if (!env.tradingEnabled) throw new TradeBlocked('Trading is switched off (TRADING_ENABLED).');
   chainName = String(chainName || '').toLowerCase(); // "Base" and "base" alike: the chain gates below compare names
   const chain = tradeChain(chainName);
@@ -555,4 +566,4 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
   };
 }
 
-module.exports = { prepare, acknowledge, acknowledgedIn, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };
+module.exports = { prepare, acknowledge, acknowledgedIn, riskIdsOf, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };

@@ -91,12 +91,14 @@ function present(row) {
   };
 }
 
-const { acknowledgedIn } = require('./rules');
+const { acknowledgedIn, riskIdsOf } = require('./rules');
 const planView = p => ({ summary: p.summary, checks: p.checks, value_usd: p.valueUsd });
 
 const inputOf = (account, input) => ({
   accountId: account.id, wallet: walletFor(account, input.chain), chain: String(input.chain || '').toLowerCase(), side: input.side, token: input.token,
-  base: input.base, amountUsd: input.amount_usd, sellFraction: input.sell_fraction, acknowledgeRisks: !!input.acknowledge_risks,
+  base: input.base, amountUsd: input.amount_usd, sellFraction: input.sell_fraction,
+  // The risks confirmed, by id (rules.riskIdsOf): one-click, preview and proposing alike, as approving takes them.
+  acknowledgeRisks: riskIdsOf(input.acknowledge_risks),
   // "Snipe now" (Solana only): the buy goes before the risk checks, once the user has confirmed it (trade/solana.js).
   snipe: isSolana(input.chain) && input.side === 'buy' && !!input.snipe,
   // The wallet can sign a Solana transaction without sending it: the user's tip can go in (trade/solana.js tipsOf).
@@ -217,7 +219,7 @@ async function approve(account, id, input = {}) {
   // A paused Trade desk stops buys at approval too: approving re-quotes and rebuilds the calls (the route answers 503 first).
   if (row.side === 'buy') await require('../admin/services').refuseIfPaused('trade');
   if (Date.now() - new Date(row.created_at).getTime() > APPROVE_WINDOW_MINUTES * 60 * 1000) {
-    await db.query(`UPDATE trade_proposals SET status = 'expired', finished_at = now() WHERE id = $1`, [id]);
+    await db.query(`UPDATE trade_proposals SET status = 'expired', finished_at = now() WHERE id = $1 AND status = 'proposed'`, [id]);
     throw Object.assign(new Error('this proposal has expired; propose the trade again'), { status: 409 });
   }
   // Made from the wallet it was proposed from, and only while that is still the account's wallet.
@@ -226,25 +228,23 @@ async function approve(account, id, input = {}) {
   }
   // Confirming again names the risks the user read (the refusal's risks[].id): a blanket yes would also cover a risk that
   // turned up after that refusal, which they never saw.
-  const more = input?.acknowledge_risks;
-  if (more !== undefined && !(Array.isArray(more) && more.length <= 50 && more.every(id => typeof id === 'string' && id.length <= 100))) {
-    throw Object.assign(new Error('acknowledge_risks on approval is the list of risk ids you confirm (the ids in the refusal\'s risks)'), { status: 400 });
-  }
+  const more = riskIdsOf(input?.acknowledge_risks);
   let p;
   try {
     p = await prepare({
       accountId: account.id, wallet: row.wallet, chain: row.chain, side: row.side, token: row.token, base: row.base,
       // Only the risks confirmed when it was proposed, and those the user names now (risks a refusal showed them).
-      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: [...new Set([...(row.plan?.acknowledged_risks || []), ...(more || [])])], exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
+      amountUsd: row.amount_usd, sellFraction: row.sell_fraction, acknowledgeRisks: [...new Set([...(row.plan?.acknowledged_risks || []), ...more])], exits: row.plan?.exits_asked || null, snipe: !!row.plan?.snipe,
       signOnly: isSolana(row.chain) && !!input?.sign_only,
     });
   } catch (err) {
     // A risk to confirm leaves it proposed: the user reads it and approves again, confirming it.
-    if (err.isTradeBlocked && !err.needsAcknowledgement) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, [id, `on approval: ${err.message}`]);
+    // Only while it's still proposed: an approval at the same time that already won keeps its result (#266 review).
+    if (err.isTradeBlocked && !err.needsAcknowledgement) await db.query(`UPDATE trade_proposals SET status = 'failed', error = $2, finished_at = now() WHERE id = $1 AND status = 'proposed'`, [id, `on approval: ${err.message}`]);
     // What they confirmed in this attempt is kept, so the retry names only the risk the refusal shows now; the risks found
     // in this attempt are not added: they're asked.
     // Added to the row as it is now (not as this attempt read it), so two attempts at once can't erase each other's (#259).
-    if (err.needsAcknowledgement && more?.length) {
+    if (err.needsAcknowledgement && more.length) {
       await db.query(
         `UPDATE trade_proposals SET plan = plan || jsonb_build_object('acknowledged_risks',
            (SELECT COALESCE(jsonb_agg(v ORDER BY at), '[]'::jsonb) FROM (SELECT v, min(n) AS at FROM jsonb_array_elements_text(COALESCE(plan->'acknowledged_risks', '[]'::jsonb) || $2::jsonb) WITH ORDINALITY AS e(v, n) GROUP BY v) AS kept))
