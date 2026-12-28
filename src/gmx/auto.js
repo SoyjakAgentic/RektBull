@@ -915,13 +915,8 @@ async function readBack(row) {
     const used = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, 'latest'])));
     if (used > Number(row.nonce)) {
       // Its nonce is used, and not by it (no receipt): it can never be mined. A stop-loss is signed again only once that's
-      // certain: its receipt read again after the nonce (it may have been mined in between), and still none NEVER_MINED_MS
-      // after it was sent (a node behind the one that answered the nonce), so it's never placed twice (#265 review).
-      if (row.kind === 'stop') {
-        const again = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.tx_hash]);
-        if (again) return { id: row.id, status: 'sent' }; // mined after all: read back as such next pass
-        return age > NEVER_MINED_MS ? stopAgain(row, 'another transaction of the key took its place') : { id: row.id, status: 'sent' };
-      }
+      // certain (#265 review), so it's never placed twice: takenNonce.
+      if (row.kind === 'stop') return takenNonce(row, g);
       if (age > REBROADCAST_MS) return fail(row, 'Not sent: another transaction of the key took its place.');
       return { id: row.id, status: 'sent' };
     }
@@ -973,6 +968,45 @@ async function readBack(row) {
 }
 
 /**
+ * A stop-loss whose nonce is used with no receipt for it: which transaction used it is established before it's signed
+ * again, so it's never placed twice (#265 review). Its receipt is read again (mined after the first read: read back as
+ * such next pass). Then GMX's own orders for the account: a stop-loss there of the key's own (the automatic fee receiver,
+ * this market and side) that no row tracks is this one's, landed: recorded as placed. With another stop-loss of the
+ * account there still being read back (no order key yet), or GMX unread, which it is can't be told: it waits. With none,
+ * it's signed again only once that has held NEVER_MINED_MS (nonce_gone_at: a node behind would show its receipt by then).
+ */
+async function takenNonce(row, g) {
+  const sent = { id: row.id, status: 'sent' };
+  if (await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.tx_hash])) return sent;
+  let held;
+  try { held = await chain.orders(g.wallet); } catch { return sent; }
+  const mine = held.filter(o => o.order_type === C.ORDER_TYPE.StopLossDecrease && o.market === lower(row.market) && o.is_long === row.is_long
+    && o.ui_fee_receiver === lower(env.gmxAutoUiFeeReceiver));
+  if (mine.length) {
+    const { rows: known } = await db.query(
+      `SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE order_key IS NOT NULL AND account_id = $1 AND kind IN ('stop', 'cancel')`, [row.account_id]);
+    const lost = mine.filter(o => !known.some(x => x.k === lower(o.key)));
+    if (lost.length) {
+      const { rows: [other] } = await db.query(
+        `SELECT 1 FROM gmx_auto_intents WHERE account_id = $1 AND kind = 'stop' AND id <> $2 AND market = $3 AND is_long = $4 AND status = 'sent' AND order_key IS NULL LIMIT 1`,
+        [row.account_id, row.id, row.market, row.is_long]);
+      if (other || lost.length > 1) return sent; // can't tell which is this one's yet
+      await db.tx(async c => {
+        const { rows: [r] } = await c.query(
+          `UPDATE gmx_auto_intents SET status = 'done', order_key = $2, nonce_gone_at = NULL, finished_at = now() WHERE id = $1 AND status = 'sent' RETURNING *`,
+          [row.id, lower(lost[0].key)]);
+        if (r && await copyClosed(r.close_of, c)) await cancelStopOf({ id: r.close_of }, c);
+      });
+      return { id: row.id, status: 'done' };
+    }
+  }
+  const { rows: [r] } = await db.query(
+    `UPDATE gmx_auto_intents SET nonce_gone_at = COALESCE(nonce_gone_at, now()) WHERE id = $1 RETURNING nonce_gone_at < now() - ($2 || ' milliseconds')::interval AS long`,
+    [row.id, String(NEVER_MINED_MS)]);
+  return r?.long ? stopAgain(row, 'another transaction of the key took its place') : sent;
+}
+
+/**
  * A copy's stop-loss whose transaction can never place it (refused onchain, or its nonce taken by another: neither
  * created an order, so there's never a second one): queued again to be built and signed afresh, as its next attempt's
  * intent, while the copy is open (#260 review). After STOP_ATTEMPTS, the user is told to set one.
@@ -985,7 +1019,7 @@ async function stopAgain(row, why) {
   const error = `Waiting: placed again, as ${why}.`;
   const { rows: [r] } = await db.query(
     `UPDATE gmx_auto_intents SET status = 'queued', attempt = attempt + 1, nonce = NULL, tx_hash = NULL, order_key = NULL, mined_block = NULL,
-       sent_at = NULL, unanswered_at = NULL, error = $2, tried_at = now() WHERE id = $1 AND status = 'sent' RETURNING id`, [row.id, error]);
+       sent_at = NULL, unanswered_at = NULL, nonce_gone_at = NULL, error = $2, tried_at = now() WHERE id = $1 AND status = 'sent' RETURNING id`, [row.id, error]);
   return r ? { id: row.id, status: 'queued', error } : { id: row.id, status: 'skipped' };
 }
 

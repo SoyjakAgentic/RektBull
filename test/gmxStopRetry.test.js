@@ -82,8 +82,9 @@ test('a stop-loss whose nonce another transaction took is signed again, not fail
   await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 minutes' WHERE id = $1`, [stop.id]);
   await auto.tick();
   assert.deepEqual([(await T.intent(stop.id)).status, (await T.intent(stop.id)).attempt], ['sent', 0]);
-  // Still no receipt 15 minutes after it was sent: it never was mined.
-  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
+  // Still no receipt, and no stop-loss of its own on GMX, 15 minutes after that was first seen: it never was mined.
+  assert.ok((await T.intent(stop.id)).nonce_gone_at, 'first seen gone');
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes', nonce_gone_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
   await auto.tick();
   const r = await T.intent(stop.id);
   assert.equal(r.attempt, 1, `${r.status}: ${r.error}`);
@@ -202,4 +203,50 @@ test('#265 review: a retry still in flight no longer holds opens once copying cl
      SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'close', size_usd, source, follow_id, id, 'done', '{}'::jsonb, now() FROM gmx_auto_intents WHERE id = $1`, [open.id]);
   const o = await openAgain();
   assert.doesNotMatch(o.row.error || '', /earlier copy's stop-loss/);
+});
+
+/* CodeRabbit's reply on #265 (5069479808): a receipt endpoint that's behind. */
+
+/** GMX holding a stop-loss of the key's own (the automatic fee receiver) for the account, ETH long. */
+function heldStop(key) {
+  const o = T.order(key);
+  o.order.addresses.uiFeeReceiver = T.AUTO_FEE;
+  return o;
+}
+
+test('#265 review: a stop-loss whose receipt a node behind never shows, but GMX holds, is recorded as placed, never signed again', { skip }, async () => {
+  const { auto, db, signer, node, chainState } = T;
+  const { stop } = await copyWithStop();
+  const KEY = '0x' + 'c4'.repeat(32);
+  // Mined long after it was sent (it waited in the pool), its nonce used; the receipt endpoint never shows it.
+  node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1);
+  node.lagging = new Set([stop.tx_hash]);
+  chainState.orders = [heldStop(KEY)];
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['done', 0, KEY], r.error);
+    assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0, 'no second stop-loss');
+  } finally { node.lagging = null; chainState.orders = []; }
+});
+
+test('#265 review: with another stop-loss of the account still being read back, a taken nonce waits (which is whose can\'t be told)', { skip }, async () => {
+  const { auto, db, signer, node, chainState } = T;
+  const { stop } = await copyWithStop();
+  node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1);
+  node.lagging = new Set([stop.tx_hash]);
+  // Another stop-loss of the account in the same market and side, sent, its order key not read yet: which is whose
+  // can't be told.
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, sent_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, stop_loss_pct, source, follow_id, NULL, 'sent', '0x' || repeat('d1', 32), 999, now() FROM gmx_auto_intents WHERE id = $1`, [stop.id]);
+  chainState.orders = [heldStop('0x' + 'c5'.repeat(32))];
+  try {
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 hours', nonce_gone_at = now() - interval '1 hour' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.attempt, r.order_key], ['sent', 0, null], r.error);
+    assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0);
+  } finally { node.lagging = null; chainState.orders = []; }
 });
