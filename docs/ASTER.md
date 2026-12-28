@@ -269,9 +269,10 @@ orders for them, within the terms their wallet signed. The key is free.
   the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
   until it's placed, so a revoke meanwhile waits for it, and the hold is checked again just before each request (lost,
   nothing more is sent: the next pass goes on); the position and the market's trades are read again inside that hold,
-  so none is placed on a position closed and opened again since, and then its exits once more, just before, so one
-  that filled more since (even during those reads) is subtracted (a fill in the moment after that read is the one gap
-  left). A cancel sent again is
+  so none is placed on a position closed and opened again since, and then its exits once more just before each one is
+  placed (those placed in that pass included), so one that filled more since (even during those reads, or as the one
+  before it was placed) is subtracted, and none is placed once nothing of the copy is left (a fill in the moment after
+  that read is the one gap left). A cancel sent again is
   held the same way. A copy's close also cancels a retry recorded under 2 minutes ago that Aster doesn't show yet (the
   signing service may still send it: within 15 seconds, never after `send_by`), and keeps cancelling it until then;
   after that, Aster's unknown-order answer, or the signing service's `no_order`, means it's gone. The signing service
@@ -280,8 +281,10 @@ orders for them, within the terms their wallet signed. The key is free.
   warned. A copy's close read back as filled in full is marked (`exits_missing_since`, with a `sweep` entry) in the
   same write that records it, so if the service stops before its copy's exits are cancelled, the next pass does it
   (with no key left to read them with for 30 minutes, the user is told to check the Aster page). So is a copy's close
-  that ends without closing anything (nothing left of the copy, or no position at all: what still rests of its exits,
-  one a later pass placed too, is cancelled), in the write that fails it. Its reads and sends
+  that ends without closing anything (nothing left of the copy, no position at all, or the position now on the other
+  side: what still rests of its exits, one a later pass placed too, is cancelled), in the write that fails it, and a
+  copy's close answered as filled in full, in the write that records it, before its exits are cancelled. Those cancels
+  are sent only with the grant held, as a recovery's are. Its reads and sends
   are protective (`usage.protective`), as closes are. RektBull's pause doesn't hold this up: it only protects a position. Nothing is
   placed, and the user is told why and to set it on the Aster page, when the position is gone or on the other side
   (none is needed), something in that market was sold back (bought back, for a short) since the open filled (from its

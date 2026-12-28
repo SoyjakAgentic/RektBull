@@ -537,7 +537,9 @@ async function copiedQty(intent, pos, g, purpose) {
   if (og?.wallet !== g.wallet) return { none: `the copy was opened in ${og?.wallet || 'another wallet'}'s Aster account, not ${g.wallet}'s: close it there on the Aster page` };
   const amt = Number(pos.positionAmt);
   const side = amt > 0 ? 'long' : 'short';
-  if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it` };
+  // What still rests of the copy's exits is cancelled (failSweeping): one a later pass placed could close part of a
+  // position on the copy's side the user opens later (#264 review).
+  if (side !== open.side) return { none: `your ${intent.symbol} position is a ${side}, and the copy was a ${open.side}: copying didn't open it`, sweep: true };
   if (open.status === 'unknown') { // read it from Aster first: the close is sized from what it filled, never what it asked for
     open = await settle(open);
     if (open.status === 'unknown') return { wait: `what the copy filled can't be read from Aster yet (${open.why || 'it isn\'t settled'})` };
@@ -889,11 +891,19 @@ async function restoreExitsOf(r) {
         if (!held || (held > 0) !== buy) return { gone: true };
         if (await reducedElsewhere(seen)) return { reduced: true };
         // Read once more after those reads, and sized from that: one that filled during them is counted (#264 review).
-        const now = await readExits(g, r.symbol, past, purpose);
-        const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
-        const q = A.toStep(Math.min(opened - closed - took, Math.abs(held)), m.step);
-        if (now.some(({ st }) => st?.status === 'FILLED') || !(Number(q) > 0)) return { spent: true };
-        await placeExits(g, r, m, { types: placeNow, qty: q, avg, liq, results, purpose, triggers, cids, before: alive, notes: placedNotes });
+        // Sized again before each exit, the ones placed this pass included: one that fills while the next is sent leaves
+        // that one only what's still the copy's, or nothing (#264 review).
+        const sized = async () => {
+          const now = await readExits(g, r.symbol, [...past, ...results], purpose);
+          const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
+          const q = A.toStep(Math.min(opened - closed - took, Math.abs(held)), m.step);
+          return now.some(({ st }) => st?.status === 'FILLED') || !(Number(q) > 0) ? null : q;
+        };
+        for (const type of placeNow) {
+          const q = await sized();
+          if (!q) return { spent: true };
+          await placeExits(g, r, m, { types: [type], qty: q, avg, liq, results, purpose, triggers, cids, before: alive, notes: placedNotes });
+        }
         return {};
       });
       if (h.ended) return handBack(x => left(x, 'automatic trading ended for this account first'));
@@ -1065,12 +1075,19 @@ async function afterCopyClosed(row, g) {
     retry = why === PAUSED;
     warning = retry ? cancelLeftWarning(row.symbol) : `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${row.symbol} position.`;
   } else {
+    // Sent only while the grant is still on, held until the cancels are: a revoke meanwhile waits (#264 review).
+    let h;
     try {
-      warning = await cancelExits(exits, row, g, purpose, results, { fresh });
+      h = await whileGrantOn(row.grant_id, alive => cancelExits(exits, row, g, purpose, results, { fresh, before: alive }));
     } catch (err) {
       results.push({ exit: true, not_cancelled: exits.map(exitName), error: err.message });
       warning = cancelLeftWarning(row.symbol);
     }
+    if (h?.ended) {
+      results.push({ exit: true, not_cancelled: exits.map(exitName), error: 'automatic trading has ended for this account' });
+      retry = false;
+      warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${row.symbol} position.`;
+    } else if (h) warning = h.out;
   }
   const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2, error = CASE WHEN $3::text IS NULL THEN error ELSE concat_ws(' ', error, $3::text) END,
      exits_missing_since = CASE WHEN $4 THEN COALESCE(exits_missing_since, now()) END WHERE id = $1 RETURNING *`,
@@ -1168,6 +1185,7 @@ async function execute(row) {
     let warning = null; // something the user must see on an order that otherwise went through
     let exitsMissing = false; // an open's exits still to place, or a copy's close's still to cancel: the next passes (restoreExits)
     let rest = null; // a copy's close that took only part of it: what the user is told as the rest is queued
+    let sweepAfter = false; // a copy's close that took all of it: its exits cancelled after it's recorded (afterCopyClosed)
 
     if (intent.side === 'close') {
       if (!pos) {
@@ -1179,7 +1197,6 @@ async function execute(row) {
       const buy = amt < 0;
       let qty = String(Math.abs(amt));
       let exits = [];
-      let freshExits;
       if (intent.close_of) { // a copy's close: only what the copy itself opened, never the user's own position
         let c;
         try {
@@ -1191,11 +1208,10 @@ async function execute(row) {
         if (c.none) {
           // What still rests of its exits is cancelled: marked in the same write that fails it, so a stop before the
           // cancel leaves the next passes to do it (#264 review).
-          if (c.exits?.length) return void await failSweeping(intent, g, `Nothing to close: ${c.none}. Nothing was sent.`);
+          if (c.exits?.length || c.sweep) return void await failSweeping(intent, g, `Nothing to close: ${c.none}. Nothing was sent.`);
           return fail(intent, `Nothing to close: ${c.none}. Nothing was sent.`);
         }
         exits = c.exits;
-        freshExits = c.fresh;
         qty = A.toStep(c.qty, m.step);
         if (!(Number(qty) > 0)) return fail(intent, `What copying opened in ${intent.symbol} is smaller than Aster's smallest order. Nothing was sent.`);
       }
@@ -1214,8 +1230,9 @@ async function execute(row) {
         // again, queued in the same transaction that records this close (below).
         rest = `Aster closed ${Number(o.executedQty)} of the copy's ${qty} ${intent.symbol}`;
       } else if (exits.length) {
-        warning = await cancelExits(exits, intent, g, purpose, results, { fresh: freshExits });
-        exitsMissing = !!warning; // cancelled again by the next passes (AS2-2)
+        // Closed in full: the copy's resting exits are cancelled once the close is recorded with its sweep marker, so a
+        // stop before the cancels leaves the next passes to do them (#264 review).
+        sweepAfter = true;
       }
     } else {
       // The signing service holds opens to the terms it has: until it has the grant's latest, nothing new is opened.
@@ -1298,13 +1315,15 @@ async function execute(row) {
       if (h.out?.unknown) return unknown(intent, h.out.unknown, [h.out.sent]);
     }
     const filled = filledOf(results.find(x => !x.exit));
+    let doneRow;
     await db.tx(async c => {
       if (rest) warning = await closeRest(intent, rest, c);
-      await c.query(`UPDATE aster_auto_intents SET status = 'done', result = $2, filled_usd = $3, error = $4, finished_at = now(),
-         exits_missing_since = CASE WHEN $5 THEN now() END WHERE id = $1`,
-        [intent.id, JSON.stringify(results), Math.round(filled * 100) / 100, warning, exitsMissing]);
+      ({ rows: [doneRow] } = await c.query(`UPDATE aster_auto_intents SET status = 'done', result = $2, filled_usd = $3, error = $4, finished_at = now(),
+         exits_missing_since = CASE WHEN $5 THEN now() END WHERE id = $1 RETURNING *`,
+        [intent.id, JSON.stringify(sweepAfter ? [...results, { exit: true, sweep: true }] : results), Math.round(filled * 100) / 100, warning, exitsMissing || sweepAfter]));
     });
     recorded = true;
+    if (sweepAfter && doneRow) await afterCopyClosed(doneRow, g);
     logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
   } catch (err) {
     // Aster's own refusal (an error code, HTTP 4xx) or the relay's means nothing was placed; anything else may have been.

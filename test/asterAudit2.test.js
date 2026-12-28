@@ -662,7 +662,9 @@ test('#264 review 4: a close marked to sweep with no key left to read with is ha
   await auto.tick();
   const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
   await auto.tick();
-  await s.db.query(`UPDATE aster_auto_intents SET result = COALESCE(result, '[]'::jsonb) || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [c.id]);
+  // As if the service stopped before the sweep: its marker recorded, its exits not looked for yet.
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(result) e WHERE NOT (e ? 'sweep' OR e ? 'swept'))
+      || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [c.id]);
   // No key reads for the account any more: the grant ended, and its key's hour of reads is over.
   await s.db.query(`UPDATE aster_auto_grants SET status = 'revoked'`);
   await s.db.query(`UPDATE aster_agent_keys SET status = 'ended', reads_until = now() - interval '1 minute'`);
@@ -670,4 +672,79 @@ test('#264 review 4: a close marked to sweep with no key left to read with is ha
   const r = await row(s, c.id);
   assert.equal(r.exits_missing_since, null, 'handed back, not retried for ever');
   assert.match(r.error, /whether its stop-loss or take-profit is still resting couldn't be read: cancel it on the Aster page/);
+});
+
+test('#264 review 5: restoring both exits, one that fills as soon as it\'s placed leaves the other nothing to close', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  s.positions.ETHUSDT.positionAmt = '1'; // the user's own besides
+  // The stop-loss fills in full as soon as it's placed, before the take-profit is sent.
+  s.onExit = async o => { if (o.type === 'STOP_MARKET') Object.assign(o, { status: 'FILLED', executedQty: o.origQty }); };
+  await due(s, i.id);
+  await auto.restoreExits();
+  s.onExit = null;
+  assert.equal(heldStops(s).length, 1);
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'no take-profit against the user\'s own ETH');
+});
+
+test('#264 review 5: a copy\'s close that finds the position on the other side cancels the copy\'s exits', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  const tp = Object.values(s.orders).find(o => o.type === 'TAKE_PROFIT_MARKET');
+  s.positions.ETHUSDT.positionAmt = '-2'; // the user turned it into a short of their own
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  const r = await row(s, c.id);
+  assert.equal(r.status, 'failed'); assert.match(r.error, /position is a short, and the copy was a long/);
+  assert.deepEqual([stop.status, tp.status], ['CANCELED', 'CANCELED'], 'neither can close a long the user opens later');
+  assert.equal(s.positions.ETHUSDT.positionAmt, '-2', 'the user\'s short is left as it is');
+});
+
+test('#264 review 5: a copy closed in full is recorded, with its sweep marker, before its exits are cancelled', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.answer = 'result';
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  let atCancel = null;
+  s.onCancel = async () => { atCancel = await row(s, c.id); };
+  await auto.tick();
+  assert.ok(atCancel, 'a cancel was sent');
+  assert.equal(atCancel.status, 'done', 'recorded first: a stop now leaves the next pass to cancel');
+  assert.ok(atCancel.exits_missing_since && atCancel.result.some(x => x.sweep));
+  const r = await row(s, c.id);
+  assert.equal(stop.status, 'CANCELED');
+  assert.equal(r.exits_missing_since, null);
+});
+
+test('#264 review 5: a resumed sweep cancels only with the grant held: a revoke meanwhile waits for it', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  s.cancelDown = true; // the close's own cancel gets no answer
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  s.cancelDown = false;
+  // As if the service stopped before the sweep: its marker recorded, its exits not looked for yet.
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(result) e WHERE NOT (e ? 'sweep' OR e ? 'swept' OR e ? 'not_cancelled'))
+      || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [c.id]);
+  let revoking = null; let doneWhileSending = null;
+  s.onCancel = async () => {
+    revoking = auto.revoke(s.acct);
+    let done = false; revoking.then(() => { done = true; });
+    await new Promise(r => setTimeout(r, 300));
+    doneWhileSending = done;
+  };
+  await auto.restoreExits();
+  assert.ok(revoking, 'the sweep sent its cancel');
+  assert.equal(doneWhileSending, false, 'the revoke waited for the cancel');
+  assert.equal((await revoking).revoked, true);
+  assert.equal(stop.status, 'CANCELED');
 });

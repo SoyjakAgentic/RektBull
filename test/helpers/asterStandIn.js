@@ -67,6 +67,7 @@ async function setup(t, limits) {
       return o ? ok({ ...o }) : { status: 400, data: { code: -2013, msg: 'Order does not exist.' } }; // a copy, as over the wire
     }
     if (path === '/fapi/v3/order' && method === 'DELETE') {
+      if (s.onCancel) { const f = s.onCancel; s.onCancel = null; await f(p); } // as the first cancel reaches Aster
       if (s.cancelDown) return { status: 504, data: 'Gateway Timeout' }; // no answer: not cancelled
       const o = p.origClientOrderId ? s.orders[p.origClientOrderId] : Object.values(s.orders).find(x => String(x.orderId) === p.orderId);
       if (!o || !['NEW', 'PARTIALLY_FILLED'].includes(o.status)) return { status: 400, data: { code: -2011, msg: 'Unknown order sent.' } };
@@ -81,6 +82,7 @@ async function setup(t, limits) {
         if (s.refuseExit) { const code = s.refuseExit; s.refuseExit = null; return { status: 400, data: { code, msg: 'Order would immediately trigger.' } }; }
         const o = { orderId, clientOrderId: p.newClientOrderId || `x${orderId}`, symbol: p.symbol, side: p.side, type: p.type, origType: p.type, status: 'NEW', executedQty: '0', avgPrice: '0', origQty: p.quantity || '0', price: '0', stopPrice: p.stopPrice || '0', time: Date.now() };
         s.orders[o.clientOrderId] = o;
+        if (s.onExit) await s.onExit(o); // as an exit is placed (the test may fill it at once)
         if (s.lostExit) { s.lostExit = false; return { status: 504, data: 'Gateway Timeout' }; } // taken, its answer lost
         return ok(o);
       }
