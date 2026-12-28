@@ -35,6 +35,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
+  require('../../src/trade/virtualsControls').isAgentToken = async () => false; // not an AgentToken: no real Base node
   // The token's chart (docs/CHARTS.md): its main pool from DexScreener, 48 hourly candles from GeckoTerminal, the last closing at 2.
   const dexscreener = require('../../src/providers/dexscreener');
   const realMarket = dexscreener.market;
