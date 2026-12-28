@@ -271,15 +271,19 @@ orders for them, within the terms their wallet signed. The key is free.
   waited for (the signing service may still send it), never sent again beside it under another id. The rest are placed
   under a new client order id (the signing service
   signs each id once: a retry's carries its attempt's number, `sl1` and on, up to 9 retries; each is recorded on the
-  open before it's sent, so if the service stops first the next pass reads it back and a copy's close cancels it), at
+  open just before its own hand-off to the signing service, after the reads, so if the service stops first the next
+  pass reads it back and a copy's close cancels it, and its 2 minutes to settle cover all the time the signing service
+  may still send it: #264 review 8), at
   what the open filled less what a copy's closes and its own exits already took (each exit counted once, though it may
   be recorded under its client and Aster's order ids; never more than the position now, and nothing once they used it
   up, so a new exit never reduces the user's own position; what's left under Aster's lot size can't be protected, and
   the user is told so, #264 review 8), from its fill price, with the stop-loss checked against
   the liquidation price as above. It's signed only while the grant, read again then, is still on, held (`FOR SHARE`)
   until it's placed, so a revoke meanwhile waits for it, and the hold is checked again just before each request (lost,
-  nothing more is sent: the next pass goes on); the position and the market's trades are read again inside that hold,
-  so none is placed on a position closed and opened again since, and then its exits once more just before each one is
+  nothing more is sent: the next pass goes on); the position and the market's trades are read again inside that hold
+  before each exit (the second one too), so none is placed on a position closed and opened again since, even while the
+  first was being placed (that one stays, and the user is told to check it: #264 review 8), and then its exits once
+  more just before each one is
   placed (those placed in that pass included), so one that filled more since (even during those reads, or as the one
   before it was placed) is subtracted, and none is placed once nothing of the copy is left (a fill in the moment after
   that read is the one gap left). A cancel sent again is
@@ -290,8 +294,9 @@ orders for them, within the terms their wallet signed. The key is free.
   "Order does not exist" (-2013); any other refusal of that read is `not_verified`: kept to cancel again, and the user
   warned. A copy's close read back as filled in full is marked (`exits_missing_since`, with a `sweep` entry) in the
   same write that records it, so if the service stops before its copy's exits are cancelled, the next pass does it
-  (within the same 30 minutes as any cancel of a copy's exits: after them, or with no key left to read them with for
-  that long, nothing is sent and the user is told to check the Aster page). So is a copy's close
+  (within the same 30 minutes as any cancel of a copy's exits, checked again just before each cancel is handed over:
+  after them, or with no key left to read them with for that long, nothing is sent and the user is told to check the
+  Aster page; #264 review 8). So is a copy's close
   that ends without closing anything (nothing left of the copy, no position at all, or the position now on the other
   side: what still rests of its exits, one a later pass placed too, is cancelled), in the write that fails it, and a
   copy's close answered as filled in full, in the write that records it, before its exits are cancelled. Those cancels

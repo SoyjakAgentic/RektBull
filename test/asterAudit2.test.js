@@ -906,3 +906,78 @@ test('#264 review 8: a copy\'s close left unknown says its copy\'s stop-loss or 
   await auto.tick();
   assert.doesNotMatch((await row(s, o.id)).error, /If it closed the copy/);
 });
+
+test('#264 review 8: a position closed and opened again while the first missing exit is placed gets no second one', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  const amt = s.positions.ETHUSDT.positionAmt;
+  // As the stop-loss is placed, the user closes the position and opens the same again on the Aster page.
+  s.onExit = async o => {
+    if (o.type !== 'STOP_MARKET') return;
+    s.onExit = null;
+    s.trades = [
+      { symbol: 'ETHUSDT', id: 1, orderId: 777012, side: 'SELL', qty: amt, price: '3000', time: Date.now() },
+      { symbol: 'ETHUSDT', id: 2, orderId: 777013, side: 'BUY', qty: amt, price: '3000', time: Date.now() },
+    ];
+  };
+  await due(s, i.id);
+  await auto.restoreExits();
+  assert.equal(heldStops(s).length, 1, 'the stop-loss, placed before the change');
+  assert.equal(Object.values(s.orders).filter(o => o.type === 'TAKE_PROFIT_MARKET').length, 0, 'no take-profit from the old fill on the new position');
+  const r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /Its stop-loss was placed, but the position changed while the rest was being placed: check on the Aster page/);
+  assert.match(r.error, /take-profit couldn't be placed: the position was reduced or closed since it opened/);
+  assert.doesNotMatch(r.error, /though the answer was lost/);
+});
+
+test('#264 review 8: a missing exit\'s attempt is timed from just before its own hand-off, not from before the reads', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true;
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  // The reads inside the hold take long: the take-profit's attempt is recorded only once they're done.
+  let reads = 0; const real = Date.now;
+  t.after(() => { Date.now = real; });
+  s.onPositions = async () => { if (++reads === 2) { const at = real() + 90000; Date.now = () => at; } };
+  await due(s, i.id);
+  const start = real();
+  await auto.restoreExits();
+  s.onPositions = null;
+  const tp = (await row(s, i.id)).result.find(x => x.exit === 'TAKE_PROFIT_MARKET' && x.attempt);
+  assert.ok(tp, 'recorded');
+  assert.ok(Number(tp.at) >= start + 90000, 'timed after the reads, so it counts as on its way for the whole time it may be sent');
+});
+
+test('#264 review 8: a resumed sweep whose 30 minutes run out while it reads sends no cancel', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const [stop] = heldStops(s);
+  s.cancelDown = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' }, { closeOf: i.id });
+  await auto.tick();
+  s.cancelDown = false;
+  await s.db.query(`UPDATE aster_auto_intents SET result = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(result) e WHERE NOT (e ? 'sweep' OR e ? 'swept' OR e ? 'not_cancelled'))
+      || '[{"exit": true, "sweep": true}]'::jsonb, exits_missing_since = now() - interval '29 minutes 50 seconds' WHERE id = $1`, [c.id]);
+  // Just inside the 30 minutes when it starts; past them by the time the exits are read.
+  const real = Date.now;
+  t.after(() => { Date.now = real; });
+  s.onQuery = async () => { s.onQuery = null; const at = real() + 20000; Date.now = () => at; };
+  const before = cancels(s).length;
+  await auto.restoreExits();
+  Date.now = real;
+  assert.equal(cancels(s).length, before, 'nothing sent past the 30 minutes');
+  assert.equal(stop.status, 'NEW');
+  // The next pass, past the 30 minutes: the user is told.
+  await s.db.query(`UPDATE aster_auto_intents SET exits_missing_since = now() - interval '31 minutes' WHERE id = $1`, [c.id]);
+  await auto.restoreExits();
+  assert.equal(cancels(s).length, before);
+  const r = await row(s, c.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /couldn't be cancelled: cancel it on the Aster page/);
+});
