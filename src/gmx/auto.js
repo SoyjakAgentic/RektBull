@@ -411,14 +411,15 @@ async function queueHl(accountId, o, { inTx } = {}) {
 
 /* ── sending ── */
 
-async function fail(row, message, status = 'failed') {
+async function fail(row, message, status = 'failed', { gaveUp = false } = {}) {
   // A claimed row whose earlier request went unanswered within SIGNING_MS isn't given up yet: that request may still be
   // signed and sent (the signing service keeps it up to a minute after its claim), and a row failed then would never be
   // read back, leaving its position without its stop-loss or close. It waits, and is decided once that can't happen.
   const { rows: [done] } = await db.query(
-    `UPDATE gmx_auto_intents SET status = $2, error = $3, charged = NULL, finished_at = now() WHERE id = $1 AND status IN ('queued', 'sending', 'sent')
+    `UPDATE gmx_auto_intents SET status = $2, error = $3, charged = NULL, finished_at = now(), stop_gave_up_at = CASE WHEN $5 THEN now() ELSE stop_gave_up_at END
+      WHERE id = $1 AND status IN ('queued', 'sending', 'sent')
         AND NOT (status IN ('queued', 'sending') AND nonce IS NOT NULL AND COALESCE(unanswered_at > now() - ($4 || ' milliseconds')::interval, false)) RETURNING id`,
-    [row.id, status, message, String(SIGNING_MS)]);
+    [row.id, status, message, String(SIGNING_MS), gaveUp]); // a stop-loss given up on and its hold in one write (#265 review)
   if (!done) {
     const { rows: [unsure] } = await db.query(`SELECT 1 FROM gmx_auto_intents WHERE id = $1 AND status IN ('queued', 'sending') AND nonce IS NOT NULL AND unanswered_at > now() - ($2 || ' milliseconds')::interval`, [row.id, String(SIGNING_MS)]);
     if (unsure) return later(row, `Waiting: an earlier request to sign it went unanswered and may still be signed, so it isn't given up yet (${message}).`);
@@ -744,14 +745,15 @@ async function execute(row) {
     if (row.source === 'copy' && await services.isPaused('gmx_copy')) return fail(row, 'Not sent: copying GMX traders is paused by RektBull for now.');
     const where = require('../compliance/regions').placeBlocked(g.country, ['gmx', 'gmx_auto']);
     if (where) return fail(row, `Not sent: ${where}`);
-    // No new copy while an earlier one's stop-loss can't be placed (GX2-4): waiting, being placed again after its first
-    // transaction couldn't land, or given up on that with the copy still open, for a day (#260 review).
+    // No new copy while an earlier one's stop-loss can't be placed (GX2-4): waiting (past its first few minutes), being
+    // placed again after a transaction of it couldn't land (at any age), or given up on that, for a day; in each case
+    // only while copying hasn't closed that copy (#260 and #265 reviews).
     const { rows: [unprotected] } = await db.query(
       `SELECT 1 FROM gmx_auto_intents s WHERE s.account_id = $1 AND s.kind = 'stop' AND (
-         (s.status = 'queued' AND s.created_at < now() - ($2 || ' milliseconds')::interval)
+         (s.status = 'queued' AND (s.attempt > 0 OR s.created_at < now() - ($2 || ' milliseconds')::interval))
          OR (s.status IN ('sending', 'sent') AND s.attempt > 0)
-         OR (s.status = 'failed' AND s.stop_gave_up_at > now() - ($3 || ' milliseconds')::interval
-             AND NOT EXISTS (SELECT 1 FROM gmx_auto_intents c WHERE c.close_of = s.close_of AND c.kind = 'close' AND (c.status = 'done' OR (c.status = 'failed' AND c.charged IS NOT NULL))))) LIMIT 1`,
+         OR (s.status = 'failed' AND s.stop_gave_up_at > now() - ($3 || ' milliseconds')::interval))
+       AND NOT EXISTS (SELECT 1 FROM gmx_auto_intents c WHERE c.close_of = s.close_of AND c.kind = 'close' AND (c.status = 'done' OR (c.status = 'failed' AND c.charged IS NOT NULL))) LIMIT 1`,
       [row.account_id, String(STOP_HOLD_MS), String(STOP_GAVE_UP_HOLD_MS)]);
     if (unprotected) return fail(row, 'Not sent: an earlier copy\'s stop-loss couldn\'t be placed yet, so no new copy is opened until it is.');
   } else if (age > CLOSE_WAIT_MS && (row.kind === 'close' || (['stop', 'cancel'].includes(row.kind) && g.status !== 'active'))) {
@@ -912,8 +914,15 @@ async function readBack(row) {
   if (!receipt) {
     const used = Number(BigInt(await rpc.evmRpc(C.CHAIN, 'eth_getTransactionCount', [g.subaccount, 'latest'])));
     if (used > Number(row.nonce)) {
-      // Its nonce is used, and not by it (no receipt): it can never be mined.
-      if (age > REBROADCAST_MS) return row.kind === 'stop' ? stopAgain(row, 'another transaction of the key took its place') : fail(row, 'Not sent: another transaction of the key took its place.');
+      // Its nonce is used, and not by it (no receipt): it can never be mined. A stop-loss is signed again only once that's
+      // certain: its receipt read again after the nonce (it may have been mined in between), and still none NEVER_MINED_MS
+      // after it was sent (a node behind the one that answered the nonce), so it's never placed twice (#265 review).
+      if (row.kind === 'stop') {
+        const again = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.tx_hash]);
+        if (again) return { id: row.id, status: 'sent' }; // mined after all: read back as such next pass
+        return age > NEVER_MINED_MS ? stopAgain(row, 'another transaction of the key took its place') : { id: row.id, status: 'sent' };
+      }
+      if (age > REBROADCAST_MS) return fail(row, 'Not sent: another transaction of the key took its place.');
       return { id: row.id, status: 'sent' };
     }
     // Not mined, and its nonce still free: it can still be mined, so it stays in flight, however old (it ends when it's
@@ -971,9 +980,7 @@ async function readBack(row) {
 async function stopAgain(row, why) {
   if (await copyClosed(row.close_of)) return fail(row, 'Not placed: the copy was already closed.');
   if (Number(row.attempt) >= STOP_ATTEMPTS) {
-    const r = await fail(row, `Not placed: ${why}, ${STOP_ATTEMPTS + 1} times. Set a stop-loss on the GMX page: no new copy is opened for ${STOP_GAVE_UP_HOLD_MS / 3600000} hours unless this one is closed first.`);
-    if (r.status === 'failed') await db.query('UPDATE gmx_auto_intents SET stop_gave_up_at = now() WHERE id = $1', [row.id]);
-    return r;
+    return fail(row, `Not placed: ${why}, ${STOP_ATTEMPTS + 1} times. Set a stop-loss on the GMX page: no new copy is opened for ${STOP_GAVE_UP_HOLD_MS / 3600000} hours, unless copying closes this one first (when the trader closes, or you stop copying with a close).`, 'failed', { gaveUp: true });
   }
   const error = `Waiting: placed again, as ${why}.`;
   const { rows: [r] } = await db.query(

@@ -78,7 +78,12 @@ test('a stop-loss whose nonce another transaction took is signed again, not fail
   const { stop } = await copyWithStop();
   // Another transaction of the key is mined at its nonce; it never can be.
   node.nonce += 1;
+  // Not signed again at once: a node behind could still show its own receipt (#265 review).
   await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '2 minutes' WHERE id = $1`, [stop.id]);
+  await auto.tick();
+  assert.deepEqual([(await T.intent(stop.id)).status, (await T.intent(stop.id)).attempt], ['sent', 0]);
+  // Still no receipt 15 minutes after it was sent: it never was mined.
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '16 minutes' WHERE id = $1`, [stop.id]);
   await auto.tick();
   const r = await T.intent(stop.id);
   assert.equal(r.attempt, 1, `${r.status}: ${r.error}`);
@@ -132,4 +137,69 @@ test('a refused stop-loss of a copy closed meanwhile is failed as not needed, ne
   assert.equal(r.error, 'Not placed: the copy was already closed.');
   assert.equal(r.stop_gave_up_at, null);
   assert.ok(!signer.signed.some(x => x.intent === `gmx:${stop.id}:1`));
+});
+
+/* CodeRabbit's review of #265 (6524828925). */
+
+test('#265 review: a stop-loss mined between its receipt read and its nonce read is never signed again', { skip }, async () => {
+  const { auto, db, signer, node } = T;
+  const { stop } = await copyWithStop();
+  await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+  // Its receipt is read (none yet); it's mined; then the nonce is read (used).
+  T.mine({ key: '0x' + 'c3'.repeat(32), tx: stop.tx_hash, executed: false });
+  node.nonce = Math.max(node.nonce, Number(stop.nonce) + 1); // its nonce used (by it)
+  node.notYet = stop.tx_hash;
+  await auto.tick();
+  let r = await T.intent(stop.id);
+  assert.deepEqual([r.status, r.attempt], ['sent', 0], r.error);
+  assert.equal(signer.signed.filter(x => x.intent === `gmx:${stop.id}:1`).length, 0, 'no second stop-loss signed');
+  await auto.tick();
+  r = await T.intent(stop.id);
+  assert.equal(r.status, 'done');
+  assert.equal(r.order_key, '0x' + 'c3'.repeat(32), 'the one placed, tracked');
+});
+
+test('#265 review: a retry queued within the first minutes of its stop-loss holds new opens all the same', { skip }, async () => {
+  const { auto, db } = T;
+  const { stop } = await copyWithStop();
+  refuse();
+  T.signer.refuse = req => (req.kind === 'stop' ? 'the signing service is down' : null); // the retry stays queued
+  try {
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    if (r.status !== 'queued') return assert.fail(`${r.status}: ${r.error}`);
+    assert.equal(r.attempt, 1);
+    await db.query(`UPDATE gmx_auto_intents SET created_at = now() WHERE id = $1`, [stop.id]); // within its first minutes
+    var o = await openAgain();
+  } finally { T.signer.refuse = null; }
+  assert.equal(o.sent, false);
+  assert.match(o.row.error, /earlier copy's stop-loss couldn't be placed yet/);
+});
+
+test('#265 review: given up, the failure and its hold are one write', { skip }, async () => {
+  const { auto, db } = T;
+  const { stop } = await copyWithStop();
+  await db.query(`UPDATE gmx_auto_intents SET attempt = 3 WHERE id = $1`, [stop.id]);
+  // The write that fails it also holds opens: a second write failing can't leave it failed without its hold.
+  const real = db.query;
+  db.query = (sql, ...a) => (/SET stop_gave_up_at = now\(\) WHERE/.test(String(sql)) ? Promise.reject(new Error('lost')) : real.call(db, sql, ...a));
+  try {
+    refuse();
+    await auto.tick();
+  } finally { db.query = real; }
+  const r = await T.intent(stop.id);
+  assert.equal(r.status, 'failed', r.error);
+  assert.ok(r.stop_gave_up_at, 'held');
+  assert.match(r.error, /unless copying closes this one first/);
+});
+
+test('#265 review: a retry still in flight no longer holds opens once copying closed its copy', { skip }, async () => {
+  const { auto, db } = T;
+  const { open, stop } = await copyWithStop();
+  await db.query(`UPDATE gmx_auto_intents SET attempt = 1 WHERE id = $1`, [stop.id]); // a retry, sent, unmined
+  await db.query(
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, close_of, status, charged, finished_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'close', size_usd, source, follow_id, id, 'done', '{}'::jsonb, now() FROM gmx_auto_intents WHERE id = $1`, [open.id]);
+  const o = await openAgain();
+  assert.doesNotMatch(o.row.error || '', /earlier copy's stop-loss/);
 });

@@ -317,8 +317,10 @@ loses none):
   capped by the follow's, the terms' and `GMX_AUTO_MAX_LEVERAGE`, and at most the per-trade amount (never copied when
   the trader's leverage couldn't be read, rather than at the user's cap). Not sent while `gmx_copy` (or, for a copy of a
   Hyperliquid trader, `perps_copy`) is paused, checked again just before it's signed, nor while an earlier copy's
-  stop-loss of the account has waited over 5 minutes to be placed, is being placed again, or was given up on in the last
-  24 hours with its copy still open (below; no new copy without the last one's protection), nor
+  stop-loss of the account has waited over 5 minutes to be placed, is being placed again (queued, at any age, or on its
+  way), or was given up on in the last 24 hours (that state and the hold one write), each only while copying hasn't
+  closed that copy: its close executed or found nothing left (a position closed by hand on GMX counts once copying's
+  close finds it gone, when the trader closes; below; no new copy without the last one's protection), nor
   with a stop-loss GMX's liquidation would always come before at the copy's leverage in that market (within a 0.1%
   move). Not sent once the trader has closed that
   position (as recorded, and as read from GMX's Reader just before it's sent, as a one-tap copy is: unread, it waits,
@@ -332,7 +334,9 @@ loses none):
   hand. It keeps trying while the grant is on (it's never given up while the copy is open, nor when GMX has since raised
   the market's minimum collateral so its liquidation comes first: it waits; once the position is closed, it's failed as
   not needed). One whose transaction can never place it (refused onchain, or another transaction of the key took its
-  nonce: neither created an order) is built and signed again, up to 3 more times, each as its own intent at the signing
+  nonce: neither created an order) is built and signed again (a taken nonce only once its receipt, read again after
+  the nonce, is still missing 15 minutes after it was sent: one mined just as it was read, or shown late by a node
+  behind, is never placed twice), up to 3 more times, each as its own intent at the signing
   service (`gmx:<id>:<attempt>`, migration 116); one mined with no order logged isn't, as GMX might hold it after all.
   After that the user is told to set one on the GMX page;
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
