@@ -80,12 +80,44 @@ const TRADE_RISK = {
 };
 const TRADE_RISK_MESSAGE = 'This is a Virtuals coin: its code lets Virtuals block transfers of it to any address (its pool too, which stops sales) and raise its tax on sales, or on moving it out of a smart-contract wallet, to any rate. That\'s what the code allows, not a claim that Virtuals has done it. Read it, then confirm to go ahead.';
 
-/** For the Trade desk, read now: { wallet_blocked, wallet_is_pool, buy_tax_bps, sell_tax_bps } for the wallet that would hold the coin. A read that fails throws. */
+/**
+ * For the Trade desk, read now: { wallet_blocked, wallet_is_pool, buy_tax_bps, sell_tax_bps } for the wallet that would
+ * hold the coin. A read that fails throws, except that a wallet read as blocked is { wallet_blocked: true } whatever
+ * else failed: that alone refuses the buy.
+ */
 async function forWallet(read, token, wallet) {
-  const [blocked, pool, t] = await Promise.all([
+  const [blocked, pool, t] = await Promise.allSettled([
     read('base', token, AGENT, 'blacklists', [wallet]), read('base', token, AGENT, 'isLiquidityPool', [wallet]), readTaxes(read, token),
   ]);
-  return { wallet_blocked: !!blocked, wallet_is_pool: !!pool, ...t };
+  if (blocked.status === 'fulfilled' && blocked.value) return { wallet_blocked: true };
+  const failed = [blocked, pool, t].find(r => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  return { wallet_blocked: false, wallet_is_pool: !!pool.value, ...t.value };
+}
+
+/**
+ * Does the coin's own code have AgentToken's controls (a blacklist, "pools" and their tax)? A Virtuals agent token that
+ * a graduation made, at its own address, isn't in the curve's records, so it's known by its code: every coin that
+ * answers these is warned of them, whoever made it. A call the coin refuses, or an answer that isn't one, is a no;
+ * a read that fails throws and isn't kept. Kept a day.
+ */
+const isAgentToken = (read, token) => require('../lib/cache').cached(`virtuals:agent_token:${token}`, 86400, async () => {
+  const answers = (fn, args) => read('base', token, AGENT, fn, args).then(() => true, err => {
+    if (err.fromNode || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return false;
+    throw err;
+  });
+  const [tax, pool, list] = await Promise.all([
+    answers('projectBuyTaxBasisPoints'), answers('isLiquidityPool', [ZERO]), answers('blacklists', [ZERO]),
+  ]);
+  return tax && pool && list;
+});
+const ZERO = '0x0000000000000000000000000000000000000000';
+
+/** A view call on Base through RektBull's RPC (providers/rpc, counted like every call), for callers without their own. */
+async function readOnBase(chain, to, iface, fn, args = []) {
+  const raw = await require('../providers/rpc').evmRpc(chain, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']);
+  const r = iface.decodeFunctionResult(fn, raw);
+  return r.length === 1 ? r[0] : r;
 }
 
 /** What's changed from Virtuals' usual for that wallet, as high risks to confirm (each id names the value seen); the block is the caller's refusal. */
@@ -101,4 +133,4 @@ function walletRisks(c) {
 /** The warnings as one sentence. */
 const describe = list => list.map(w => w.text).join('; ');
 
-module.exports = { controls, taxes, warnings, describe, forWallet, walletRisks, TRADE_RISK, TRADE_RISK_MESSAGE, AGENT, USUAL_TAX_BPS, SOURCE };
+module.exports = { controls, taxes, warnings, describe, forWallet, isAgentToken, readOnBase, walletRisks, TRADE_RISK, TRADE_RISK_MESSAGE, AGENT, USUAL_TAX_BPS, SOURCE };

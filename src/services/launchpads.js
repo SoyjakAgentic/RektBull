@@ -118,6 +118,12 @@ async function call(to, iface, fn, args = [], chain = 'base') {
   return iface.decodeFunctionResult(fn, raw);
 }
 const tryCall = (...a) => call(...a).catch(() => null);
+// For the launchpads' records: a call the contract refuses, or an answer that isn't one, is "not there"; a read that
+// fails (no endpoint answered) throws, so it isn't kept as "no launchpad".
+const lookUp = (...a) => call(...a).catch(err => {
+  if (err.fromNode || err.code === 'BAD_DATA' || err.code === 'CALL_EXCEPTION') return null;
+  throw err;
+});
 const bsc = (to, iface, fn, args) => call(to, iface, fn, args, 'bsc');
 const ZERO = '0x0000000000000000000000000000000000000000';
 
@@ -280,10 +286,10 @@ async function identify(chain, token) {
   if (chain !== 'base') return { launchpad: null };
   const who = await cached(`launchpad:id:${token}`, 86400, async () => {
     const [c, z, v5, v] = await Promise.all([
-      tryCall(ADDR.clanker, CLANKER, 'deploymentInfoForToken', [token]),
-      tryCall(ADDR.zora, ZORA, 'getVersionForDeployedCoin', [token]),
-      tryCall(ADDR.bondingV5, BONDING_V5, 'tokenInfo', [token]),
-      tryCall(ADDR.bonding, BONDING, 'tokenInfo', [token]),
+      lookUp(ADDR.clanker, CLANKER, 'deploymentInfoForToken', [token]),
+      lookUp(ADDR.zora, ZORA, 'getVersionForDeployedCoin', [token]),
+      lookUp(ADDR.bondingV5, BONDING_V5, 'tokenInfo', [token]),
+      lookUp(ADDR.bonding, BONDING, 'tokenInfo', [token]),
     ]);
     if (c && String(c.token).toLowerCase() === token) return { launchpad: 'clanker', hook: String(c.hook).toLowerCase(), locker: String(c.locker).toLowerCase() };
     if (z && Number(z[0]) > 0) return { launchpad: 'zora', version: Number(z[0]) };

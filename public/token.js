@@ -110,7 +110,9 @@
     if (pad.legacy) out.push(el('p', { class: 'small muted' }, 'On Virtuals\' old bonding curve, which has had no launches or buys since Virtuals moved to a new contract. RektBull only sells on it, so holders can get out.'));
     if (pad.agent_token && pad.agent_token !== token) out.push(el('p', {}, `It now trades as `, el('a', { href: `/token?chain=${chain}&token=${pad.agent_token}` }, el('code', {}, short(pad.agent_token))), '.'));
     for (const f of pad.facts || []) out.push(el('p', { class: 'small' }, f));
-    out.push(el('p', {}, el('a', { href: pad.link, rel: 'noopener', target: '_blank' }, `Its page on ${pad.name}`), el('span', { class: 'source' }, ` (${pad.source})`)));
+    out.push(pad.link
+      ? el('p', {}, el('a', { href: pad.link, rel: 'noopener', target: '_blank' }, `Its page on ${pad.name}`), el('span', { class: 'source' }, ` (${pad.source})`))
+      : el('p', { class: 'source' }, `(${pad.source})`));
     if (pad.state === 'curve' && ['virtuals', 'fourmeme'].includes(pad.id)) out.push(gradWatch());
     $('tp-pad').replaceChildren(...out);
   }

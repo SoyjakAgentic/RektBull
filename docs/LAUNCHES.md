@@ -92,12 +92,22 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   pools at any rate. Every Virtuals buy on the Trade desk, curve or graduated,
   asks the user to confirm that (`virtuals_controls`, from
   `src/trade/virtualsControls.js`), as what the code allows, not a claim that
-  Virtuals has used it; the token page says it too. Before the buy, RektBull also reads the coin's
+  Virtuals has used it; the token page says it too. On the curve, a "Project 60
+  days" curve's drain risk is asked in the same confirmation, so confirming covers
+  only risks the user was shown. Before the buy, RektBull also reads the coin's
   contract for the user's wallet: a wallet blocked from receiving the coin is
-  refused (the buy couldn't deliver it); a wallet marked a pool, or a tax above
-  Virtuals' usual 1%, is one more risk to confirm, named by the value read, so a
-  later change is asked again; a read that fails is one too, saying why. Sales
-  skip all of it: a sale is how you get out.
+  refused (the buy couldn't deliver it), even if another of the reads failed; a
+  wallet marked a pool, or a tax above Virtuals' usual 1%, is one more risk to
+  confirm, named by the value read (approving a proposal confirms by id, so a
+  changed value is asked again there; the one-click path's confirmation covers
+  the trade as it's checked again); a read that fails is one too, saying why. A
+  Virtuals agent token that graduation made at its own address isn't in the
+  curve's records, so a coin on Base is also known by its own code: one that
+  answers AgentToken's blacklist, "pool" and tax calls gets the same checks and
+  notice, whoever made it. When it can't be told whether a coin is Virtuals' (the
+  launchpads, or the coin's code, couldn't be read), that is a risk to confirm,
+  saying why, and a failed lookup isn't kept as "no launchpad". Sales skip all of
+  it: a sale is how you get out.
 - **A token not open yet** (made with `preLaunch`, `launchExecuted` false) is
   refused: Virtuals' contract refuses its buys and sells until it launches.
 - **The old curve** is only sold on: a buy there is refused, saying why, and

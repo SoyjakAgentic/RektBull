@@ -41,8 +41,7 @@ const PADS = {
   pumpfun: { name: 'pump.fun', dex: 'PumpSwap' },
 };
 const GRADUATED_ALERT_HOURS = 24; // a graduation is told for a day after RektBull saw it, to anyone watching it in that day
-// "Not a curve coin" is read again after a day: a launchpad lookup that failed reads the same (launchpads.identify keeps
-// a token's launchpad a day, and a contract call that fails there counts as "none").
+// "Not a curve coin" is read again after a day (launchpads.identify keeps a token's launchpad a day).
 const NOT_CURVE_RECHECK_HOURS = 24;
 const SWING = 'Prices often swing hard around graduating.';
 
@@ -57,9 +56,9 @@ const buyLink = (chain, token) => `/trade?chain=${chain}&token=${token}&side=buy
 
 /**
  * A Virtuals (Base) or four.meme (BNB Chain) coin, from that launchpad's own curve contracts, kept 30 seconds:
- * { launchpad, state, progress_pct, symbol, source, agent_token }. Read directly, not through identify(), which turns a
- * failed call into "no launchpad" (and keeps that a day): here a failed read throws, so the coin is read again next
- * pass, and only a launchpad's own answer that the coin isn't its own makes it "not a curve coin".
+ * { launchpad, state, progress_pct, symbol, source, agent_token }. Read directly, not through identify(), which keeps a
+ * token's launchpad a day: here a failed read throws, so the coin is read again next pass, and only a launchpad's own
+ * answer that the coin isn't its own makes it "not a curve coin".
  */
 async function evmCurve(chain, token) {
   const lp = require('./launchpads');

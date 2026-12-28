@@ -10,13 +10,23 @@ const { ethers } = require('ethers');
 const { wire } = require('./helpers/kmsWire'); // KMS's real wire format and integrity fields
 
 // A fake Base node (balances and receipts), started before the modules read env.
-const chain = { balances: {}, receipts: {}, txs: {}, traces: {} };
+const chain = { balances: {}, receipts: {}, txs: {}, traces: {}, agentTokens: {} };
+// AgentToken's controls (src/trade/virtualsControls.js): a plain token has no such functions, so its node reverts them.
+const AGENT_CALLS = new Set(['blacklists(address)', 'isLiquidityPool(address)', 'projectBuyTaxBasisPoints()', 'projectSellTaxBasisPoints()'].map(f => ethers.id(f).slice(0, 10)));
 const rpc = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => { body += c; });
   req.on('end', () => {
     const { method, params, id } = JSON.parse(body);
     let result = null;
+    if (method === 'eth_call' && AGENT_CALLS.has(String(params[0].data).slice(0, 10))) {
+      const agent = chain.agentTokens[params[0].to.toLowerCase()];
+      res.setHeader('content-type', 'application/json');
+      if (!agent) return res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted' } }));
+      const sel = String(params[0].data).slice(0, 10);
+      const value = sel === ethers.id('projectBuyTaxBasisPoints()').slice(0, 10) || sel === ethers.id('projectSellTaxBasisPoints()').slice(0, 10) ? 100n : 0n;
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: ethers.toBeHex(value, 32) }));
+    }
     if (method === 'eth_call') result = ethers.toBeHex(chain.balances[params[0].to.toLowerCase()] || 0n, 32);
     if (method === 'eth_getBalance') result = ethers.toBeHex(chain.native || 0n);
     if (method === 'eth_getTransactionReceipt') result = chain.receipts[params[0]] || null;
@@ -392,9 +402,13 @@ test('trading', async t => {
     const sellDuring = await proposals.propose(account, { chain: 'base', side: 'sell', token: CURVE, sell_fraction: 1 });
     assert.match(sellDuring.plan.checks[0].detail, /anti-sniper tax of 62% to buy and 0% to sell/, 'a sale goes ahead, saying what it pays');
     pad = { ...v5, project_60_days: true };
+    // Virtuals' controls and the drain are asked in one confirmation: confirming covers only risks the user was shown.
+    await assert.rejects(rules.prepare({ accountId: account.id, wallet, chain: 'base', side: 'buy', token: CURVE, amountUsd: 100 }),
+      e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls,virtuals_project_60_days' && /"Project 60 days" Virtuals launch/.test(e.message) && /not a claim that Virtuals has done it/.test(e.message));
     await assert.rejects(rules.prepare({ accountId: account.id, wallet, chain: 'base', side: 'buy', token: CURVE, amountUsd: 100, acknowledgeRisks: ['virtuals_controls'] }), e => e.needsAcknowledgement && e.risks[0].id === 'virtuals_project_60_days' && /can withdraw all the money and tokens from its curve/.test(e.message));
     const confirmed = await proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100, acknowledge_risks: true });
-    assert.ok(confirmed.plan.checks.some(c => c.check === 'drain_risk'));
+    assert.deepEqual(confirmed.plan.checks.find(c => c.check === 'drain_risk').acknowledged, ['virtuals_project_60_days']);
+    assert.deepEqual(confirmed.plan.checks.find(c => c.check === 'virtuals_controls').acknowledged, ['virtuals_controls']);
     pad = { ...v5, state: 'prelaunch' };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 }), /hasn't opened for trading yet/);
 
@@ -424,6 +438,40 @@ test('trading', async t => {
     // A graduated token is refused, naming the token that replaced it; a tampered route is never used.
     pad = { ...v5, state: 'graduated', agent_token: '0x' + 'a9'.repeat(20) };
     await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: CURVE, amount_usd: 100 }), /graduated.*0xa9a9/);
+    // The token that replaced it, at its own address, isn't in the curve's records: it's known by its own code
+    // (AgentToken's blacklist, "pool" and tax calls), and gets the same risk and wallet read.
+    const AGENT_TOKEN = '0x' + 'a9'.repeat(20);
+    chain.agentTokens[AGENT_TOKEN] = true;
+    const curveReading = vc.forWallet;
+    const readFor = [];
+    vc.forWallet = async (_read, t, w) => { readFor.push(t); assert.equal(w, wallet); return reading; };
+    const riskWas = risk;
+    risk = { verdict: 'low', flags: [], disagreements: [] };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100 }), e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_controls');
+    assert.deepEqual(readFor, [AGENT_TOKEN], 'read for the user\'s wallet');
+    reading = { ...usual, wallet_blocked: true };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100, acknowledge_risks: true }), /blocked your wallet from receiving this coin/);
+    reading = usual;
+    const agentBuy = await proposals.propose(account, { chain: 'base', side: 'buy', token: AGENT_TOKEN, amount_usd: 100, acknowledge_risks: true });
+    assert.ok(agentBuy.plan.checks.some(c => c.check === 'virtuals_controls' && c.ok));
+    // A plain token (its node reverts AgentToken's calls) gets none of it.
+    const plain = await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 });
+    assert.ok(!plain.plan.checks.some(c => c.check === 'virtuals_controls'), 'not a Virtuals coin, and its code says so');
+    // Not known either way: the coin's code couldn't be read, or the launchpads couldn't. A risk to confirm, saying why.
+    const isAgent = vc.isAgentToken;
+    vc.isAgentToken = async () => { throw new Error('every endpoint failed'); };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 }),
+      e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_unknown' && /couldn't tell whether this is a Virtuals coin/.test(e.message) && /coin's own code couldn't be read/.test(e.risks[0].evidence));
+    vc.isAgentToken = isAgent;
+    const identify = lp.identify;
+    lp.identify = async () => { throw new Error('every endpoint failed'); };
+    await assert.rejects(proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100 }),
+      e => e.needsAcknowledgement && e.risks.map(r => r.id).join() === 'virtuals_unknown' && /launchpads couldn't be read \(every endpoint failed\)/.test(e.risks[0].evidence));
+    const unsure = await proposals.propose(account, { chain: 'base', side: 'buy', token: TOKEN, amount_usd: 100, acknowledge_risks: true });
+    assert.match(unsure.plan.checks.find(c => c.check === 'virtuals_controls').detail, /couldn't tell whether this is a Virtuals coin: the launchpads couldn't be read/);
+    lp.identify = identify;
+    risk = riskWas;
+    vc.forWallet = curveReading;
     const { walletCalls: wc } = require('../src/trade/calls');
     assert.throws(() => wc({ chain: 'base', side: 'buy', token: CURVE, route: { kind: 'virtuals_curve', bonding: '0x' + 'ee'.repeat(20), frouter: lp.ADDR.frouter, virtual: VIRTUAL } }), /doesn't use/);
     assert.throws(() => wc({ chain: 'base', side: 'sell', token: CURVE, route: { kind: 'virtuals_curve', bonding: lp.ADDR.bondingV5, frouter: lp.ADDR.frouter, virtual: VIRTUAL } }), /doesn't use/, 'a contract with another\'s router');

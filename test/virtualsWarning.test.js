@@ -63,10 +63,15 @@ test('the Trade desk\'s reading for a wallet that holds the coin itself, and the
   assert.deepEqual(await virtuals.forWallet(read, COIN, 'me'), { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 2500 });
   assert.deepEqual(asked.map(a => a.slice(2).join(' ')).sort(), ['blacklists me', 'isLiquidityPool me', 'projectBuyTaxBasisPoints', 'projectSellTaxBasisPoints'], 'read from the coin for that wallet, nothing cached');
   assert.ok(asked.every(([chain, to]) => chain === 'base' && to === COIN));
-  blocked = true;
-  assert.equal((await virtuals.forWallet(read, COIN, 'smart-wallet')).wallet_blocked, true);
   assert.equal((await virtuals.forWallet(read, COIN, 'smart-wallet')).wallet_is_pool, true);
+  blocked = true;
+  assert.deepEqual(await virtuals.forWallet(read, COIN, 'smart-wallet'), { wallet_blocked: true }, 'blocked: that alone refuses the buy');
   await assert.rejects(virtuals.forWallet(async () => { throw new Error('timeout'); }, COIN, 'me'), /timeout/, 'a read that fails throws: the Trade desk asks the user to confirm without it');
+  // A wallet read as blocked stays blocked when another read fails: the refusal isn't lost to a failed tax read.
+  const taxDown = async (chain, to, iface, fn) => { if (fn.startsWith('project')) throw new Error('timeout'); return fn === 'blacklists'; };
+  assert.deepEqual(await virtuals.forWallet(taxDown, COIN, 'me'), { wallet_blocked: true });
+  const listDown = async (chain, to, iface, fn) => { if (fn === 'blacklists') throw new Error('timeout'); return fn === 'isLiquidityPool' ? false : 100; };
+  await assert.rejects(virtuals.forWallet(listDown, COIN, 'me'), /timeout/, 'the blacklist unread: a read that failed');
 
   const usual = { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 100 };
   assert.deepEqual(virtuals.walletRisks(usual), []);
@@ -360,4 +365,19 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   const { rows: [{ n: unqueued }] } = await db.query(
     `SELECT count(*)::int AS n FROM monitor_alerts a WHERE a.account_id = $1 AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`, [acct]);
   assert.equal(unqueued, 0, 'no notice left without its delivery');
+});
+
+test('a coin known by its own code: AgentToken\'s controls, whoever made it', async () => {
+  const node = () => Object.assign(new Error('execution reverted'), { fromNode: true, code: 3 });
+  const agent = async (chain, to, iface, fn) => { assert.equal(chain, 'base'); return fn.startsWith('project') ? 100n : false; };
+  assert.equal(await virtuals.isAgentToken(agent, '0x' + 'a1'.repeat(20)), true);
+  const plain = async () => { throw node(); };
+  assert.equal(await virtuals.isAgentToken(plain, '0x' + 'a2'.repeat(20)), false, 'a call the coin refuses: not an AgentToken');
+  const fallback = async () => { throw Object.assign(new Error('could not decode result data'), { code: 'BAD_DATA' }); };
+  assert.equal(await virtuals.isAgentToken(fallback, '0x' + 'a3'.repeat(20)), false, 'an answer that isn\'t one: not an AgentToken');
+  const partly = async (chain, to, iface, fn) => { if (fn === 'blacklists') throw node(); return fn.startsWith('project') ? 100n : false; };
+  assert.equal(await virtuals.isAgentToken(partly, '0x' + 'a4'.repeat(20)), false, 'all three, or not one');
+  const COIN5 = '0x' + 'a5'.repeat(20);
+  await assert.rejects(virtuals.isAgentToken(async () => { throw new Error('every endpoint failed'); }, COIN5), /every endpoint failed/);
+  assert.equal(await virtuals.isAgentToken(agent, COIN5), true, 'a read that failed isn\'t kept as "no"');
 });
