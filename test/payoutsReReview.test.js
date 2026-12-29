@@ -305,7 +305,8 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
     const p = await pair({ solana: true }); await earn(p, 600);
     const held = await withdrawEvm(p, 600);
     assert.strictEqual(held.status, 'review');
-    assert.strictEqual((await call('POST', '/v1/auth/unlink', siwe.issueToken(p.R), { kind: 'evm' })).status, 200);
+    // (Unlinked from the Solana wallet's session: a wallet can't unlink itself, sign-in audit SI-1.)
+    assert.strictEqual((await call('POST', '/v1/auth/unlink', siwe.issueToken(p.R, { signer: p.R.solana_wallet }), { kind: 'evm' })).status, 200);
     await referrals.review(held.id, true, { wallet: ADMIN, reason: 'looks fine' });
     await payouts.tick();
     const row = await wd(held.id);
