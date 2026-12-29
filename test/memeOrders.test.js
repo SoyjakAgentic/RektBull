@@ -278,6 +278,16 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
   assert.match(acked.checks.find(c => c.check === 'token_risk').detail, /you confirmed 2 high risks/);
   await orders.cancel(account, acked.order.id);
   dd.quickCheck = async () => ({ verdict: 'low', flags: [] });
+  // Each of the launch check's flags is its own risk: a bundle confirmed doesn't cover another found since.
+  const bundle = funder => ({ id: `bundle:${funder}`, severity: 'high', title: `A bundle funded from ${funder} bought 12% of the supply at launch`, source: 'Block explorer and RPC' });
+  let launchFlags = [bundle('0xaa')];
+  launches.forTrade = async () => ({ young: true, risk: 'confirm', detail: 'launched 2 hours ago (test)', flags: launchFlags });
+  await assert.rejects(orders.prepare(account, lbBody), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'bundle:0xaa');
+  launchFlags = [bundle('0xaa'), bundle('0xbb')];
+  await assert.rejects(orders.prepare(account, { ...lbBody, acknowledge_risks: ['bundle:0xaa'] }), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'bundle:0xbb');
+  const bothBundles = await orders.prepare(account, { ...lbBody, acknowledge_risks: ['bundle:0xaa', 'bundle:0xbb'] });
+  await orders.cancel(account, bothBundles.order.id);
+  launches.forTrade = async () => ({ young: false, risk: 'ok', detail: 'old enough' });
   const lb = await orders.prepare(account, lbBody);
   assert.equal(lb.order.spend_native, '0.05');
   assert.equal(lb.order.coins_when_placed, 990, '0.0495 BNB after the fee, at 20,000 a BNB');

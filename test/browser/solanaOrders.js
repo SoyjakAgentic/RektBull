@@ -46,6 +46,7 @@ const SIGNATURE = '5'.repeat(88);
   orders.prepare = async (_a, body) => {
     calls.push(['prepare', body]);
     if (body.kind === 'limit_buy') {
+      if (body.spend_sol === 0.7) await new Promise(r => setTimeout(r, 1500)); // a slow check, edited while it runs
       if (!body.acknowledge_risks?.includes('mint')) throw Object.assign(new Error('RektBull\'s checks found 1 high risk: Its supply can still be increased. Read them, then confirm to go ahead.'), { isTradeBlocked: true, status: 422, needsAcknowledgement: true, risks: [{ id: 'mint', title: 'Its supply can still be increased', source: 'RektBull\'s token check' }] });
       return {
         order: { ...open, id: 9, kind: 'limit_buy', kind_name: 'Limit buy', side: 'buy', spend_sol: '0.5', min_coins: 600.19, trigger_coins: 618.75, coins_when_placed: 495, bought_coins: 0 },
@@ -146,7 +147,13 @@ const SIGNATURE = '5'.repeat(88);
     assert.equal(await page.isVisible('#so-spend-wrap'), true);
     assert.equal(await page.isVisible('#so-dip-wrap'), true);
     assert.equal(await page.isVisible('#so-share-wrap'), false);
+    // A reply that comes back after the form was edited is dropped: nothing from the old order is shown or signed.
+    await page.fill('#so-spend', '0.7');
+    await page.click('#so-prepare');
     await page.fill('#so-spend', '0.5');
+    await page.waitForFunction(() => /The order changed while it was checked/.test(document.getElementById('so-msg').textContent), null, { timeout: 10000 });
+    assert.equal(await page.isVisible('#so-plan'), false, 'the old order\'s refusal isn\'t shown');
+    assert.equal(await page.isVisible('#so-sign'), false);
     await page.click('#so-prepare');
     await page.locator('#so-plan button:has-text("I\'ve read them")').waitFor();
     assert.match(await page.textContent('#so-plan'), /Its supply can still be increased/);
@@ -156,8 +163,9 @@ const SIGNATURE = '5'.repeat(88);
     assert.match(await page.textContent('#so-plan'), /your 0\.5 SOL buys 600\.19 BULL/);
     assert.match(await page.textContent('#so-plan'), /wrapped/);
     const buys = calls.filter(c => c[0] === 'prepare' && c[1].kind === 'limit_buy');
-    assert.deepEqual(buys.map(c => c[1].acknowledge_risks || false), [false, ['mint']], 'the ids of the risks shown, not a blanket yes');
-    assert.deepEqual(Object.keys(buys[0][1]).sort(), ['days', 'dip_pct', 'kind', 'slippage_pct', 'spend_sol', 'token']);
+    assert.deepEqual(buys.map(c => c[1].acknowledge_risks || false), [false, false, ['mint']], 'the ids of the risks shown, not a blanket yes');
+    assert.equal(buys[0][1].spend_sol, 0.7);
+    assert.deepEqual(Object.keys(buys[1][1]).sort(), ['days', 'dip_pct', 'kind', 'slippage_pct', 'spend_sol', 'token']);
     assert.deepEqual(errors, []);
     console.log('ok: the Solana orders card: off with its reason; the worst case before signing; placed from the wallet; cancelled; a limit buy with its risks read first');
   } finally {

@@ -408,7 +408,7 @@ async function prepareBuy(account, body, { cfg, owner, token, days, settings }) 
   if (launch.risk === 'block') throw refuse(`RektBull's bundle check found a critical risk: ${launch.flags.find(f => f.severity === 'critical').title}. Not placing a buy.`);
   const high = [
     ...risk.flags.filter(f => f.severity === 'high'),
-    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
   // Confirmed by id, as on the Trade desk: a risk the user wasn't shown (one that turned up since) is asked again.

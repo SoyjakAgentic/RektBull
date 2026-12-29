@@ -292,7 +292,7 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     }
     const high = [
       ...risk.flags.filter(f => f.severity === 'high'),
-      ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+      ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
       // A Virtuals token that graduated: Virtuals' controls over it don't end at graduation.
       ...virtualsBuyRisks(chainName, virtualsP && take(virtualsR), pad, checks),
@@ -425,7 +425,7 @@ async function curveBundleCheck({ chainName, token, checks, acknowledgeRisks }) 
   const launch = await require('../services/launches').forTrade({ chain: chainName, token });
   if (launch.risk === 'block') throw new TradeBlocked(`RektBull's bundle check found a critical risk: ${launch.flags.find(f => f.severity === 'critical').title}. Not buying.`);
   const high = [
-    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'RektBull couldn\'t check this new token for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
   const acked = acknowledge(acknowledgeRisks, high);
