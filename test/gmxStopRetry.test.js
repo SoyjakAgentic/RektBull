@@ -934,9 +934,13 @@ test('#265 review 12: two copies cut by hand once: only one placed stop-loss is 
     const stops = (await T.intents('stop')).filter(s => s.status === 'done');
     assert.equal(stops.length, 2);
     assert.ok(stops.every(s => s.position_checked_at), 'both read back');
+    // Whichever copy is read back first takes the cut (the order isn't fixed); the other keeps its stop-loss.
+    const cancelled = stops.find(s => s.id === cancels[0].close_of);
     const kept = stops.find(s => s.id !== cancels[0].close_of);
+    assert.ok(cancelled && kept, 'one of the two copies\' stop-losses is cancelled, the other kept');
+    assert.ok(stops.some(s => s.id === stop.id), 'copy A\'s stop-loss is one of them');
+    assert.deepEqual(cancelled.charged, [{ key: '0x' + 'aa'.repeat(32), usd: Number(usd) }], 'the cut kept with that cancel');
     assert.equal(kept.charged, null, 'the other copy counted none of that cut');
-    assert.ok([stop.id, kept.id].includes(cancels[0].close_of));
   } finally { squid.changes = squid.changes.filter(c => c.id !== 'by-hand-2'); reset5(); }
 });
 
