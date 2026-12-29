@@ -829,3 +829,23 @@ test('#265 review 9: with the fee receivers made the same, a closed copy\'s stop
     assert.equal((await T.intent(o.id)).status, 'queued', 'the open waits');
   } finally { env.gmxUiFeeReceiver = was; reset5(); }
 });
+
+/* CodeRabbit's tenth review of #265 (6538341642). */
+
+test('#265 review 10: with the fee receivers made the same, a stop-loss GMX holds is still adopted by its nonce, never signed again', { skip }, async () => {
+  const { auto, db, chainState, signer } = T;
+  const env = require('../src/config/env');
+  const stop = await takenStop();
+  const KEY = '0x' + 'f4'.repeat(32);
+  const was = env.gmxUiFeeReceiver;
+  try {
+    chainState.orders = [heldStop(KEY, stop)];
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+    env.gmxUiFeeReceiver = env.gmxAutoUiFeeReceiver;
+    signer.signed.length = 0;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', KEY, stop.tx_hash], 'adopted, as with the receivers apart');
+    assert.equal(signer.signed.filter(x => x.kind === 'stop').length, 0, 'no second stop-loss');
+  } finally { env.gmxUiFeeReceiver = was; reset5(); }
+});

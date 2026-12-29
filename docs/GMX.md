@@ -353,8 +353,9 @@ loses none):
   after that interrupted) is placed with that key, and one seen mined without one waits for its receipt; otherwise its
   receipt is read again after the nonce; then GMX's own orders for the account (every page of them, up to a thousand),
   at one block whose transaction count already shows the nonce used, where a stop-loss of that market, USDC and side
-  that no row tracks, last changed since the row was made, and not naming the manual receiver (whatever automatic
-  receiver it names, one set before a change included), and that GMX's OrderCreated log shows created by the key's own
+  that no row tracks, last changed since the row was made (whatever receiver it names, one set before a change
+  included, and one naming what's also the manual receiver while the two are set the same: #265 review 10), and that
+  GMX's OrderCreated log shows created by the key's own
   transaction at this one's nonce (not the user's, even naming the automatic receiver, nor the key's at another nonce;
   each such order is looked up, so the user's own beside it doesn't hide it; looked for back to before the row's first
   signing; a log that can't be read, or isn't found, leaves it unresolved this pass: never signed again without proof

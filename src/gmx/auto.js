@@ -1069,12 +1069,12 @@ async function takenNonce(row, g) {
     held = await chain.orders(g.wallet, { block: at });
   } catch { return unsure(); }
   // Any stop-loss of that position GMX holds that GMX last changed since this row was made (one it placed is no older),
-  // whatever automatic receiver it names (one set before a change of GMX_AUTO_UI_FEE_RECEIVER is still the key's), but
-  // not the user's own through RektBull (the manual receiver): which of them, if any, is this one's is told by who
-  // created it, below (#265 review 7).
+  // whatever receiver it names (one set before a change of GMX_AUTO_UI_FEE_RECEIVER is still the key's, and one naming
+  // what's now also the manual receiver too): which of them, if any, is this one's is told only by who created it, below
+  // (#265 review 7, review 10).
   const since = Math.floor(new Date(row.created_at).getTime() / 1000) - 60;
   const mine = held.filter(o => o.order_type === C.ORDER_TYPE.StopLossDecrease && o.market === lower(row.market) && o.is_long === row.is_long
-    && o.collateral_token === lower(C.ADDRESSES.usdc) && o.ui_fee_receiver !== lower(env.gmxUiFeeReceiver) && !(Number(o.updated_at) < since));
+    && o.collateral_token === lower(C.ADDRESSES.usdc) && !(Number(o.updated_at) < since));
   if (mine.length) {
     const { rows: known } = await db.query(
       `SELECT lower(order_key) AS k FROM gmx_auto_intents WHERE order_key IS NOT NULL AND account_id = $1 AND kind IN ('stop', 'cancel')`, [row.account_id]);
