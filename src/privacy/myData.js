@@ -78,6 +78,13 @@ async function deleteMine(account, { confirm } = {}) {
     const live = async table => (await c.query(`SELECT state FROM ${ident(table, ['solana_orders', 'meme_orders'])} WHERE account_id = $1 FOR UPDATE`, [account.id])).rows.some(o => ['open', 'triggered'].includes(o.state));
     if (await live('solana_orders')) throw new DataRefused('Cancel your Solana orders first (on the Trade page), so none is left for RektBull to fill.', 409);
     if (await live('meme_orders')) throw new DataRefused('Cancel your orders on BNB Chain and Base first (on the Trade page), so none is left for RektBull to fill.', 409);
+    // A budget still open keeps buying and selling for the account, its alerts going nowhere once the channels are gone
+    // (sign-in audit SI-5). Locked and read as the orders are: one opened meanwhile is seen here.
+    const BUDGETS = { sol_budgets: 'Solana', meme_budgets: 'BNB Chain and Base meme', dex_budgets: 'DEX copy-trading' };
+    for (const [table, label] of Object.entries(BUDGETS)) {
+      const { rows } = await c.query(`SELECT state, valid_until > now() AS current FROM ${ident(table, Object.keys(BUDGETS))} WHERE account_id = $1 FOR UPDATE`, [account.id]);
+      if (rows.some(b => b.state === 'open' && b.current)) throw new DataRefused(`End your ${label} budgets first (on the page where you set each one up), so none is left trading for you.`, 409);
+    }
     const removed = {};
     const run = async (name, sql) => { removed[name] = (await c.query(sql, [account.id])).rowCount; };
     await run('alert_channels', 'DELETE FROM alert_channels WHERE account_id = $1'); // with their deliveries

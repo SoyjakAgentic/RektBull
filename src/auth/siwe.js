@@ -231,10 +231,11 @@ async function linkWallet({ accountId, challengeId, signature: sig, session = {}
   return out;
 }
 
+// Critical, so no channel's minimum severity holds it back (sign-in audit SI-4).
 async function linkedAlert(me, label, wallet) {
   const { rows } = await db.query(
     `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-     VALUES ($1, $2, 'wallet_linked', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
+     VALUES ($1, $2, 'wallet_linked', 'critical', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
     [me.id, me.wallet || me.solana_wallet, `A ${label} wallet was linked to your RektBull account`,
       JSON.stringify({ reasons: [{ text: `${wallet} can now sign in to your account and receive its referral withdrawals (after 48 hours). If this wasn't you, sign in and unlink it, and contact support.`, source: 'RektBull account' }] }),
       `wallet_linked:${wallet}:${Date.now()}`],
