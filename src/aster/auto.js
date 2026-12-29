@@ -130,13 +130,20 @@ async function exitState(g, symbol, ref, purpose) {
  * The exits recorded on an open, each read from Aster once: one recorded under its client order id and, read back, again
  * under Aster's order id is the same order, counted once (#264 review). [{ ref, st }]; a read that fails throws.
  */
-async function readExits(g, symbol, results, purpose) {
+/** Recovery out of its pass's time (#268 review 3): nothing more is started, and the rest waits for the next pass. */
+class OutOfTime extends Error {
+  constructor() { super('out of time for this pass'); this.beforeSend = true; }
+}
+const beat = stopAt => { if (Date.now() > stopAt) throw new OutOfTime(); };
+
+async function readExits(g, symbol, results, purpose, { stopAt = Infinity } = {}) {
   const out = [];
   const byId = new Map();
   const byName = new Map(); // one id recorded twice (its attempt, then its error) is read once
   for (const x of (Array.isArray(results) ? results : []).filter(hasExitRef)) {
     const ref = exitRef(x);
     if (byName.has(exitName(ref))) { if (inFlight(x, byName.get(exitName(ref)).st)) byName.get(exitName(ref)).fresh = true; continue; }
+    beat(stopAt); // checked before each read, not only before the first (#268 review 3)
     const st = await exitState(g, symbol, ref, purpose);
     const id = st?.orderId !== undefined && st?.orderId !== null ? String(st.orderId) : null;
     // The same order read again: its later read kept, which shows at least as much of it filled (#264 review).
@@ -613,7 +620,7 @@ async function copiedQty(intent, pos, g, purpose) {
  * The account's trades in symbol since `since` (ms), read with RektBull's key (Aster's userTrades: at most 7 days and
  * 1000 trades a read), all of them: a read that can't be completed throws, so nothing is sized from part of them.
  */
-async function tradesSince(g, symbol, since, purpose) {
+async function tradesSince(g, symbol, since, purpose, { stopAt = Infinity } = {}) {
   const WEEK = 7 * 86400000;
   const all = [];
   const end = Date.now();
@@ -622,6 +629,7 @@ async function tradesSince(g, symbol, since, purpose) {
   for (let reads = 0; reads < 12; reads++) {
     if (from > end) return all;
     const to = Math.max(from + 1, Math.min(from + WEEK, end)); // Aster wants the end after the start
+    beat(stopAt); // checked before each read (#268 review 3)
     const got = await call(g, 'userTrades', { symbol, startTime: String(from), endTime: String(to), limit: '1000' }, purpose);
     if (!Array.isArray(got)) throw new Error('your trades couldn\'t be read');
     for (const t of got) { const k = String(t.id ?? `${t.orderId}:${t.time}:${t.qty}`); if (!seen.has(k)) { seen.add(k); all.push(t); } }
@@ -772,6 +780,7 @@ async function restoreExits() {
       // Protective, as closes are: what it reads and sends only protects a position (#264 review).
       await usage.protective(() => (r.side === 'close' ? retryCancels(r, { stopAt }) : restoreExitsOf(r, { stopAt })));
     } catch (err) {
+      if (err instanceof OutOfTime) break; // the rest next pass (#268 review 3)
       logger.warn('automatic Aster exits not restored yet', { intent: r.id, error: err.message });
     }
   }
@@ -819,6 +828,7 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
   const readExit = async (g, type) => {
     let other = null;
     for (const clientOrderId of tried(type)) {
+      beat(stopAt);
       const st = await exitState(g, r.symbol, { origClientOrderId: clientOrderId }, purpose);
       if (PLACED.includes(st.status)) return { ...st, clientOrderId };
       if (st.status !== 'NONE' && !other) other = { ...st, clientOrderId };
@@ -827,13 +837,15 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
   };
   const reader = await readerFor(r.grant_id);
   const handBack = async (say, kept = []) => { // kept: notes of exits placed this pass, said first (#264 review 6)
-    // Out of time: the user is told next pass, keeping what was placed this pass (#268 review 3).
-    if (late()) return recordExits(r, results, kept.length ? kept.join(' ') : null, false);
+    // Out of time, now or during its reads: the user is told next pass, keeping what was placed this pass (#268 review 3).
+    const later = () => recordExits(r, results, kept.length ? kept.join(' ') : null, false);
+    if (late()) return later();
     const live = []; const unread = [];
     // Those placed this pass are known placed: the caller's notes say so (kept), never "though the answer was lost".
     const placedHere = due.filter(t => results.some(y => y.exit === t && y.orderId && !y.read_back));
     for (const type of due.filter(t => !placedHere.includes(t))) {
-      const st = reader ? await readExit(reader, type).catch(() => null) : null;
+      let st = null;
+      try { st = reader ? await readExit(reader, type) : null; } catch (err) { if (err instanceof OutOfTime) return later(); }
       if (st?.status === 'NONE') continue;
       if (!st?.status) { unread.push(type); continue; }
       if (PLACED.includes(st.status)) {
@@ -868,12 +880,13 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
     if (c && c.status !== 'open' && !c.aster_close_intent && !closes.length) return handBack(none);
   }
   const buy = r.side === 'long';
+  beat(stopAt);
   const pos = await positionOf(g, r.symbol, purpose); // can't be read: next pass
   const amt = Number(pos?.positionAmt || 0);
   if (!amt || (amt > 0) !== buy) return handBack(x => `The position was closed before its ${exitNames(x)} was placed: none is needed now.`);
   // What its exits already took of it (one may have filled, or partly): never protected again, and nothing is placed
   // once they and the closes used it up, so a new exit never reduces what the user holds of their own (#264 review).
-  const exits = await readExits(g, r.symbol, past, purpose); // can't be read: next pass
+  const exits = await readExits(g, r.symbol, past, purpose, { stopAt }); // can't be read, or out of time: next pass
   const byExits = exits.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
   if (exits.some(({ st }) => st?.status === 'FILLED') || !(opened - closed - byExits > opened * 1e-9)) {
     return handBack(x => `The position's own stop-loss or take-profit closed it before its ${exitNames(x)} was placed: none is needed now.`);
@@ -883,7 +896,7 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
   const reducedElsewhere = async now => { // can't be read: throws (next pass)
     const ours = new Set([...past, ...closes.flatMap(c => (Array.isArray(c.result) ? c.result : []))].filter(x => x.orderId).map(x => String(x.orderId)));
     for (const { st } of now) if (st?.orderId !== undefined && st?.orderId !== null) ours.add(String(st.orderId));
-    const trades = await tradesSince(g, r.symbol, new Date(r.created_at).getTime(), purpose);
+    const trades = await tradesSince(g, r.symbol, new Date(r.created_at).getTime(), purpose, { stopAt });
     // From the open's own first fill, as copiedQty counts: what the user traded before it filled was their own (#264 review).
     const entry = String(fill?.orderId || '');
     const filledAt = Math.min(...trades.filter(t => entry && String(t.orderId) === entry).map(t => Number(t.time)).filter(n => n > 0));
@@ -910,6 +923,7 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
     } else if (PLACED.includes(st.status)) results.push({ exit: type, clientOrderId: st.clientOrderId, orderId: st.orderId, status: st.status, read_back: true });
     else results.push({ exit: type, clientOrderId: st.clientOrderId, orderId: st.orderId, status: st.status, read_back: true, not_placed: true, error: `Aster shows it ${st.status}` });
   }
+  beat(stopAt);
   const m = await market(r.symbol, { fresh: true });
   if (!m || !(m.mark > 0)) return null;
   const liq = Number(pos.liquidationPrice) || null;
@@ -948,7 +962,8 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
         // refused (#264 review 9).
         const reading = f => async () => { try { return await f(); } catch (err) { err.beforeSend = true; throw err; } };
         const same = reading(async () => {
-          const seen = await readExits(g, r.symbol, [...past, ...results], purpose); // their Aster ids: their own fills aren't the user's
+          const seen = await readExits(g, r.symbol, [...past, ...results], purpose, { stopAt }); // their Aster ids: their own fills aren't the user's
+          beat(stopAt);
           const p = await positionOf(g, r.symbol, purpose);
           held = Number(p?.positionAmt || 0);
           if (!held || (held > 0) !== buy) return { gone: true };
@@ -959,7 +974,7 @@ async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
         // Sized again before each exit, the ones placed this pass included: one that fills while the next is sent leaves
         // that one only what's still the copy's, or nothing (#264 review).
         const sized = reading(async () => {
-          const now = await readExits(g, r.symbol, [...past, ...results], purpose);
+          const now = await readExits(g, r.symbol, [...past, ...results], purpose, { stopAt });
           const took = now.reduce((a, { st }) => a + (Number(st?.executedQty) || 0), 0);
           const raw = Math.min(opened - closed - took, Math.abs(held));
           const q = A.toStep(raw, m.step);

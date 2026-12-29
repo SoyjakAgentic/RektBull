@@ -302,3 +302,31 @@ test('#268 review 3: restoring an open\'s exits starts nothing past the pass\'s 
   assert.equal(exitPosts(from).length, 2, 'both placed next pass');
   assert.match(r.error, /placed after a delay/);
 });
+
+test('#268 review 4: restoring an open\'s exits starts no read past the pass\'s recovery time, inside its read loops too', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true; // its stop-loss and take-profit not taken, no answer
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  await due(s, i.id);
+  // Each order read takes 35 seconds: the deadline (30 seconds) passes inside the reads of the open's exits, before its
+  // trades are read.
+  const realNow = Date.now;
+  let shift = 0; const starts = [];
+  Date.now = () => realNow() + shift;
+  t.after(() => { Date.now = realNow; });
+  s.onQuery = async () => { starts.push(shift); shift += 35000; };
+  const from = s.sent.length;
+  await auto.restoreExits();
+  const after = s.sent.slice(from);
+  assert.ok(starts.every(at => at <= 30000), `no order read started past the deadline (${starts})`);
+  assert.equal(after.filter(x => x.path.includes('userTrades')).length, 0, 'its trades not read past the deadline');
+  assert.equal(after.filter(x => x.path === '/fapi/v3/order' && x.method === 'POST').length, 0, 'no exit sent');
+  assert.ok((await row(s, i.id)).exits_missing_since, 'still to be restored');
+  Date.now = realNow; s.onQuery = null;
+  await auto.restoreExits();
+  const r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /placed after a delay/);
+});
