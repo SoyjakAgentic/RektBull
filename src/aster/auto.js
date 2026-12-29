@@ -1198,6 +1198,10 @@ async function exitsOf(row) {
       WHERE i.account_id = $1 AND i.symbol = $2 AND i.side = $3 AND i.status = 'done' AND i.finished_at < $4
         AND (last.at IS NULL OR i.finished_at >= last.at)
         AND og.wallet = (SELECT wallet FROM aster_auto_grants WHERE id = $5)
+        -- Only opens with an exit recorded (by Aster's id or its client id, as hasExitRef): one that filled nothing placed
+        -- none, and isn't let crowd an older one's out of the limit (#268 review 8).
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(i.result) = 'array' THEN i.result ELSE '[]'::jsonb END) x
+                     WHERE COALESCE(x->>'exit', 'false') NOT IN ('false', '') AND COALESCE(x->>'orderId', x->>'clientOrderId', '') <> '')
       ORDER BY i.finished_at DESC LIMIT $7`,
     [row.account_id, row.symbol, covers.side, covers.before, row.grant_id, row.id, DIRECT_SWEEP_OPENS]);
   return list(rows);

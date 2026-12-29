@@ -466,3 +466,20 @@ test('#268 review 7: a cancel that went through on a later pass keeps the rest o
   assert.match(r.error, /were cancelled after a delay/);
   assert.doesNotMatch(r.error, /couldn't be cancelled|keeps trying/);
 });
+
+test('#268 review 8: opens that filled nothing don\'t crowd an older open\'s exits out of a direct close\'s sweep', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  // 60 later automatic opens in ETHUSDT that filled nothing (immediate-or-cancel, the price moved): no exits placed.
+  await s.db.query(`INSERT INTO aster_auto_intents
+     SELECT (jsonb_populate_record(NULL::aster_auto_intents, to_jsonb(i) || jsonb_build_object('id', gen_random_uuid(), 'result', '[]'::jsonb,
+       'filled_usd', 0, 'finished_at', now() + make_interval(secs => n / 1000.0), 'created_at', now()))).*
+     FROM aster_auto_intents i, generate_series(1, 60) n WHERE i.id = $1`, [decided.id]);
+  await new Promise(r => setTimeout(r, 50));
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  await auto.restoreExits();
+  const r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED'], 'the filled opens\' exits are cancelled');
+});
