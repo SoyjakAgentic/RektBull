@@ -574,7 +574,7 @@ const units30 = d => { const [w, f = ''] = String(d).split('.'); return BigInt(w
  * it waits for that). This copy's own other close, on its way or done, leaves this one nothing: { twin } for a close,
  * a wait for a stop-loss (GX2-6).
  */
-async function leftOfCopy(row, g) {
+async function leftOfCopy(row, g, { atLeast = 0 } = {}) {
   const { rows: [open] } = await db.query('SELECT * FROM gmx_auto_intents WHERE id = $1', [row.close_of]);
   const { rows: [twin] } = await db.query(
     `SELECT status FROM gmx_auto_intents WHERE close_of = $1 AND kind = 'close' AND id <> $2 AND status IN ('sending', 'sent', 'done') LIMIT 1`, [open.id, row.id]);
@@ -585,6 +585,8 @@ async function leftOfCopy(row, g) {
   // A node behind the one that gave the open's receipt: its read doesn't have the copy in it (not even an empty
   // position means anything there), so it waits for one that does (#260 review).
   if (!(head >= Number(open.exec_block))) return { wait: 'the node read the position at a block before the copy executed', open };
+  // A placed stop-loss is read at its own block at least, or a close before it could be missed (#265 review 11).
+  if (!(head >= Number(atLeast))) return { wait: 'the node read the position at a block before the stop-loss was placed', open };
   const pos = (await chain.positions(g.wallet, { block: head })).find(p => p.market === row.market && p.is_long === row.is_long && p.collateral_token === C.ADDRESSES.usdc);
   // Nothing of the copy left, and nothing counted as its: the copy is closed all the same (#265 review 5).
   if (!pos || pos.size_usd <= 0n) return { none: 'the position is already closed', open, charged: [] };
@@ -594,12 +596,15 @@ async function leftOfCopy(row, g) {
   if (others.some(o => !o.order_key)) return { wait: 'another copy\'s order for this position is still being placed' };
   const red = await reducedSince(g.wallet, row.market, row.is_long, Number(open.exec_block), { exclude: others.map(o => o.order_key), head });
   if (red.wait) return { wait: red.wait };
-  // Another copy's stop-loss given up on unresolved may own a stop-loss GMX held (#265 review 7): one that executed is
-  // that copy's reduction, not this one's. An executed decrease whose order no row knows is looked up: created by one of
-  // the account's keys, it's matched to the stop-loss sent at that key's nonce (below).
+  // A stop-loss of this position whose order no row knows may own one GMX held (#265 review 7): being signed or sent,
+  // given up on unresolved, or mined with no order logged (failed so, though GMX may hold it). One that executed is that
+  // copy's reduction, not this one's. An executed decrease whose order no row knows is looked up, back to before the
+  // first of them was made (one older than all of them is none of theirs): created by one of the account's keys, it's
+  // matched to the stop-loss sent at that key's nonce (below) (#265 review 11).
   const { rows: [lost] } = await db.query(
-    `SELECT min(created_at) AS at FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'stop'
-       AND order_key IS NULL AND status = 'failed' AND stop_unresolved`, [row.account_id, row.market, row.is_long]);
+    `SELECT min(created_at) AS at FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'stop' AND order_key IS NULL
+       AND (status IN ('sending', 'sent') OR (status = 'queued' AND nonce IS NOT NULL) OR (status = 'failed' AND (mined_block IS NOT NULL OR stop_unresolved)))`,
+    [row.account_id, row.market, row.is_long]);
   // This copy's own unresolved stop-loss among them too: each decrease is still matched by the transaction that made it,
   // so another copy's is never counted as this one's (#265 review 9).
   if (lost?.at) {
@@ -618,7 +623,8 @@ async function leftOfCopy(row, g) {
       if (!c.key || known.some(x => x.k === c.key)) continue;
       let by;
       try { by = await chain.createdBy(g.wallet, c.key, { fromBlock: Math.max(0, head - back), toBlock: head }); } catch (err) { return { wait: `who created a decrease of this position couldn't be read (${String(err.message).slice(0, 100)})` }; }
-      if (!by || !subs.some(x => x.s === by.from)) continue; // not one of the account's keys: counted, as any other reduction
+      // Not created since the first of them by one of the account's keys: counted, as any other reduction.
+      if (!by || !subs.some(x => x.s === by.from)) continue;
       const sent = unkeyed.find(x => x.s === by.from && Number(x.nonce) === by.nonce);
       if (sent && !sent.own) theirs.add(c.id);
       else if (!sent) return { wait: 'a decrease of this position made by one of the account\'s keys can\'t be matched to a copy yet' };
@@ -1161,6 +1167,34 @@ async function afterDone(r, q = db) {
     if (open) await cancelStopOf(open, q);
   }
 }
+/**
+ * A placed stop-loss, read back against its copy once (#265 review 11): GMX cancels a stop-loss when its position closes,
+ * but not one mined after the user closed the position by hand and opened it again (the signing service's check of the
+ * position is at signing). Nothing of the copy left (or the copy closed): its cancel is queued. A read at the stop-loss's
+ * own block at least that can't tell leaves it for the next pass.
+ */
+async function checkPlaced(row) {
+  const done = () => db.query('UPDATE gmx_auto_intents SET position_checked_at = now() WHERE id = $1', [row.id]);
+  if (await copyClosed(row.close_of)) { await done(); return { id: row.id, status: 'checked' }; }
+  const { rows: [g] } = await db.query('SELECT * FROM gmx_auto_grants WHERE id = $1', [row.grant_id]);
+  let block = row.exec_block;
+  if (block === null || block === undefined) {
+    const receipt = row.order_tx && await rpc.evmRpc(C.CHAIN, 'eth_getTransactionReceipt', [row.order_tx]);
+    if (!receipt?.blockNumber) return { id: row.id, status: 'unchecked' };
+    block = Number(BigInt(receipt.blockNumber));
+  }
+  const c = await leftOfCopy(row, g, { atLeast: Number(block) });
+  if (c.wait) return { id: row.id, status: 'unchecked', why: c.wait };
+  if (c.none || c.twin === 'done') {
+    await db.tx(async q => {
+      await cancelStopOf({ id: row.close_of }, q);
+      await q.query('UPDATE gmx_auto_intents SET position_checked_at = now() WHERE id = $1', [row.id]);
+    });
+    return { id: row.id, status: 'cancelling', why: c.none };
+  }
+  await done();
+  return { id: row.id, status: 'checked' };
+}
 /** Whether a copy is closed: its close executed, or found nothing of the copy left to close. */
 async function copyClosed(openId, q = db) {
   const { rows: [r] } = await q.query(
@@ -1292,6 +1326,11 @@ async function tick() {
       const { rows: sent } = await db.query(
         `UPDATE gmx_auto_intents SET read_at = now() WHERE id IN (SELECT id FROM gmx_auto_intents WHERE status = 'sent' ORDER BY read_at NULLS FIRST, sent_at LIMIT 50) RETURNING *`);
       for (const r of sent) out.push(await readBack(r).catch(err => ({ id: r.id, error: err.message })));
+      // Placed stop-losses not yet read back against their copies (#265 review 11), the least recently tried first.
+      const { rows: placed } = await db.query(
+        `UPDATE gmx_auto_intents SET read_at = now() WHERE id IN (SELECT id FROM gmx_auto_intents WHERE kind = 'stop' AND status = 'done' AND order_key IS NOT NULL
+           AND position_checked_at IS NULL ORDER BY read_at NULLS FIRST, finished_at LIMIT 20) RETURNING *`);
+      for (const r of placed) out.push(await withAccount(r.account_id, () => checkPlaced(r)).catch(err => ({ id: r.id, error: err.message })));
       // A row left 'sending' (the service stopped between claiming it and recording what was signed): the signing service
       // is asked what it signed for it (signed and sent already, it's read back as sent); when it signed nothing, it's
       // failed, never signed afresh.

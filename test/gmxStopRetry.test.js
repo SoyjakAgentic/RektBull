@@ -738,7 +738,7 @@ test('#265 review 7: a decrease another copy\'s unresolved stop-loss made (creat
 
 /** A copy (A) with its stop-loss sent, and a second copy (B) of the same position whose stop-loss was given up on
  *  unresolved (at nonce 996); then a decrease of half of A's size by an order no row knows, created by the key at `nonce`. */
-async function unkeyedDecrease(nonce, { head = null, refuseOver = null, ownLost = false } = {}) {
+async function unkeyedDecrease(nonce, { head = null, refuseOver = null, ownLost = false, other = 'unresolved', age = null, logBack = null } = {}) {
   const { db, chainState, node, squid, position, e30, ethers } = T;
   const { acct, open: queued, stop } = await copyWithStop();
   // This copy's own stop-loss given up on unresolved too (#265 review 9).
@@ -748,14 +748,16 @@ async function unkeyedDecrease(nonce, { head = null, refuseOver = null, ownLost 
     `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status, exec_block, filled_usd, finished_at)
      SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'open', size_usd, source, follow_id, 'done', exec_block, filled_usd, now() FROM gmx_auto_intents WHERE id = $1 RETURNING *`, [open.id]);
   await db.query(
-    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, error, finished_at, stop_gave_up_at, stop_unresolved, created_at)
-     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, 5, source, follow_id, $2, 'failed', '0x' || repeat('d6', 32), 996, 'Not known: …', now(), now(), true, now() - $3::interval
-       FROM gmx_auto_intents WHERE id = $1`, [open.id, b.id, head ? '20 hours' : '0 seconds']);
+    `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, error, finished_at, stop_gave_up_at, stop_unresolved, mined_block, created_at)
+     SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, 5, source, follow_id, $2, 'failed', '0x' || repeat('d6', 32), 996, 'Not known: …', now(),
+       CASE WHEN $4 THEN now() END, $4, CASE WHEN $4 THEN NULL ELSE 900 END, now() - $3::interval
+       FROM gmx_auto_intents WHERE id = $1`, [open.id, b.id, age || (head ? '20 hours' : '0 seconds'), other === 'unresolved']);
   const K = '0x' + 'e8'.repeat(32); const TX = '0x' + '74'.repeat(32);
   node.head = head || node.head + 4; squid.height = node.head;
   const half = BigInt(Math.round(Number(open.filled_usd) / 2));
   squid.changes.push({ id: 'x-stop', orderKey: K, sizeDeltaUsd: String(half * e30), block: node.head - 1 });
   createdIn(K, TX);
+  if (logBack) node.logs[node.logs.length - 1].blockNumber = ethers.toQuantity(node.head - logBack);
   node.txs[TX] = { hash: TX, from: T.SUB, nonce: ethers.toQuantity(nonce === 'own' ? Number(stop.nonce) : nonce) };
   chainState.positions = [position({ sizeUsd: BigInt(Math.round(Number(open.filled_usd))) * e30 - half * e30 })];
   const reads = T.rpc.evmRpc;
@@ -848,4 +850,58 @@ test('#265 review 10: with the fee receivers made the same, a stop-loss GMX hold
     assert.deepEqual([r.status, r.order_key, r.order_tx], ['done', KEY, stop.tx_hash], 'adopted, as with the receivers apart');
     assert.equal(signer.signed.filter(x => x.kind === 'stop').length, 0, 'no second stop-loss');
   } finally { env.gmxUiFeeReceiver = was; reset5(); }
+});
+
+/* CodeRabbit's eleventh review of #265 (6539310314). */
+
+test('#265 review 11: a decrease made by another copy\'s stop-loss mined with no order logged isn\'t counted as this copy\'s', { skip }, async () => {
+  const { open, half, left } = await unkeyedDecrease(996, { other: 'mined' });
+  assert.equal(left.wait, undefined, JSON.stringify(left));
+  assert.deepEqual(left.charged, [], 'the other copy\'s');
+  assert.equal(left.size, Number(open.filled_usd) - half);
+});
+
+test('#265 review 11: another copy\'s decrease created long before this copy\'s unresolved stop-loss is still looked up, and not counted', { skip }, async () => {
+  // This copy's stop-loss unresolved now; the other's mined with no order logged 20 hours ago, its order created then.
+  const { left } = await unkeyedDecrease(996, { ownLost: true, other: 'mined', age: '20 hours', head: T.node.head + 400000, logBack: 280000 });
+  assert.equal(left.wait, undefined, JSON.stringify(left));
+  assert.deepEqual(left.charged, [], 'the other copy\'s');
+});
+
+test('#265 review 11: a stop-loss mined after the user closed and reopened the position by hand is cancelled on the next read', { skip }, async () => {
+  const { auto, db, chainState, node, squid, signer, position, e30 } = T;
+  const { open: queued, stop } = await copyWithStop();
+  const open = await T.intent(queued.id);
+  const SK = '0x' + 'f5'.repeat(32);
+  try {
+    // Closed by hand (an order no row knows), then opened again; the stop-loss signed before it lands after.
+    squid.changes.push({ id: 'by-hand', orderKey: '0x' + 'a9'.repeat(32), sizeDeltaUsd: String(BigInt(Math.round(Number(open.filled_usd))) * e30), block: node.head });
+    chainState.positions = [position({ sizeUsd: 300n * e30 })];
+    T.mine({ key: SK, executed: false });
+    chainState.orders = [heldStop(SK)];
+    signer.signed.length = 0;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key], ['done', SK], r.error);
+    assert.deepEqual(signer.signed.find(x => x.kind === 'cancel')?.cancel?.order_key, SK, 'its cancel is signed');
+    assert.ok(r.position_checked_at, 'read back against its copy');
+  } finally { squid.changes = squid.changes.filter(c => c.id !== 'by-hand'); reset5(); }
+});
+
+test('#265 review 11: a stop-loss placed with its copy still open is read back once and left in place', { skip }, async () => {
+  const { auto, chainState, signer } = T;
+  const { stop } = await copyWithStop();
+  const SK = '0x' + 'f6'.repeat(32);
+  try {
+    T.mine({ key: SK, executed: false });
+    chainState.orders = [heldStop(SK)];
+    signer.signed.length = 0;
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key], ['done', SK], r.error);
+    assert.ok(r.position_checked_at);
+    assert.equal(signer.signed.filter(x => x.kind === 'cancel').length, 0, 'not cancelled');
+    await auto.tick();
+    assert.equal(signer.signed.filter(x => x.kind === 'cancel').length, 0);
+  } finally { reset5(); }
 });

@@ -251,7 +251,9 @@ by the signing service, which builds every transaction itself from what the trad
   trade service then sizes it again on a new read. The check is the signing service's, at signing: GMX's order carries
   no condition on the position, so a stop-loss signed and then mined after the user closed and reopened that same
   position in the seconds between (by hand, or on another site) rests on the new one, at the copy's size, until the
-  trade service's next read finds the copy closed and cancels it (a fill before that is the one gap left);
+  trade service's next read finds the copy closed and cancels it (a fill before that is the one gap left): each placed
+  stop-loss is read back against its copy once, at its own block at least, on the pass it's recorded and each pass after
+  until a read can tell, and with nothing of the copy left its cancel is queued (#265 review 11);
 - a **cancel** of one of the account's open automatic stop-losses (never the user's own; the order is looked for page
   by page until found), and only one that a stop-loss this service signed for that account created (with any of its keys for it, so a grant that replaced another cancels its
   predecessor's): the cancel names that transaction (`order_tx`), which must be one of its own signatures and whose
@@ -380,7 +382,10 @@ loses none):
   while another copy's stop-loss is given up on unresolved, is that copy's, not counted against this one's close, only
   when the transaction that created it is that copy's stop-loss's own (the account's key at that stop-loss's nonce); at
   this copy's own nonce it's this copy's, and at a nonce no copy's stop-loss has, the close waits rather than guess
-  (#265 review 7, review 8). That holds when this copy's own stop-loss is unresolved too (#265 review 9). The creation log is read back in spans of 10,000 blocks, newest first, and a span the
+  (#265 review 7, review 8). That holds when this copy's own stop-loss is unresolved too (#265 review 9), and for a
+  stop-loss of the position being signed or sent, or mined with no order logged, as well as one given up on unresolved;
+  the creation log is looked for back to before the first of them was made, so a decrease not found there (older than all
+  of them) is none of theirs (#265 review 11). The creation log is read back in spans of 10,000 blocks, newest first, and a span the
   configured endpoint refuses is asked of the endpoints that answer log queries (#265 review 8);
 - a **close** of a copy at the first close signal after its open signal for that market, collateral and side (a trader
   holds one position there, so a later close is of a later position): never more than what the copy opened less

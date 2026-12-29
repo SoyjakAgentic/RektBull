@@ -13,3 +13,7 @@ ALTER TABLE gmx_auto_intents ADD COLUMN stop_unresolved BOOLEAN NOT NULL DEFAULT
 -- order_tx: the transaction that created a stop-loss's order on GMX (its own, or, found by its nonce, the key's one that
 -- used it), carried to its cancel: the signing service cancels only an order one of its own stop-losses created.
 ALTER TABLE gmx_auto_intents ADD COLUMN order_tx TEXT;
+-- position_checked_at: when a placed stop-loss's copy was read back with something of it left, or found closed and its
+-- cancel queued. A stop-loss mined after the user closed and reopened the position by hand rests on the new one, which GMX
+-- doesn't cancel: it's read once placed, and again each pass until a read can tell.
+ALTER TABLE gmx_auto_intents ADD COLUMN position_checked_at TIMESTAMPTZ;
