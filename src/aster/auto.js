@@ -68,6 +68,8 @@ const closedLead = r => (r.close_of ? 'The copy was closed, but its stop-loss or
 const couldClose = r => (r.close_of ? `part of your own ${r.symbol} position` : `part of a ${r.symbol} position you open later`);
 const cantCancel = r => `${closedLead(r)} couldn't be cancelled: cancel it on the Aster page, or it could close ${couldClose(r)}.`;
 const cancelLeftWarning = r => `${cantCancel(r)} RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+const exitsGone = r => (r.close_of ? 'The copy was closed, and its stop-loss and take-profit are no longer resting.'
+  : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it are no longer resting.`);
 const cancelledLate = r => (r.close_of ? 'The copy was closed, and its stop-loss and take-profit were cancelled after a delay.'
   : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay.`);
 const DIRECT_SWEEP_OPENS = 50; // a direct full close reads back the exits of at most this many automatic opens it closed
@@ -789,11 +791,16 @@ async function restoreExits() {
 }
 
 /** Records a recovery pass: what it did, a new note for the user (null keeps the last), and whether it's finished. */
-async function recordExits(r, results, message, done) {
+async function recordExits(r, results, message, done, swap = null) {
+  // With `swap` (a warning given before): the message takes that warning's place, or is added when it isn't there, and
+  // the rest of what the user was told is kept (#268 review 7). Without it, the message is what the user is told.
   await db.query(
-    `UPDATE aster_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb, error = COALESCE($3, error),
+    `UPDATE aster_auto_intents SET result = COALESCE(result, '[]'::jsonb) || $2::jsonb,
+       error = CASE WHEN $3::text IS NULL THEN error WHEN $5::text IS NULL THEN $3::text
+                    WHEN strpos(COALESCE(error, ''), $5::text) > 0 THEN replace(error, $5::text, $3::text)
+                    ELSE concat_ws(' ', error, $3::text) END,
        exits_missing_since = CASE WHEN $4 THEN NULL ELSE exits_missing_since END WHERE id = $1 AND exits_missing_since IS NOT NULL`,
-    [r.id, JSON.stringify(results), message, done]);
+    [r.id, JSON.stringify(results), message, done, swap]);
 }
 
 const PLACED = ['NEW', 'PARTIALLY_FILLED', 'FILLED'];
@@ -1044,7 +1051,9 @@ const refOfName = n => (/^\d+$/.test(String(n)) ? { orderId: String(n) } : { ori
 async function retryCancels(r, { stopAt = Date.now() + SWEEP_MS } = {}) {
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
-  const finish = message => recordExits(r, results, message, true);
+  // What the user is told now takes the place of the warning given before, keeping the rest (a read-back's note, a
+  // close of the rest) (#268 review 7).
+  const finish = message => recordExits(r, results, message, true, cancelLeftWarning(r));
   // A full close read back whose copy's exits weren't looked for yet (the service stopped first): done now, as when it
   // closed (#264 review); with no key to read them with for EXITS_GIVE_UP_MS, the user is told.
   if (past.some(x => x.sweep) && !past.some(x => x.swept)) {
@@ -1237,7 +1246,12 @@ async function afterClosed(row, g, { until = Infinity, stopAt = Date.now() + SWE
       return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = COALESCE(exits_missing_since, now()) WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
     }
     results.push({ exit: true, swept: true });
-    return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = NULL WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
+    // None left resting after an earlier go warned some couldn't be cancelled (the user cancelled them on Aster, say):
+    // that warning gives way to saying so, and the rest is kept (#268 review 7).
+    const warned = past.some(x => x.not_cancelled?.length);
+    return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = NULL,
+       error = CASE WHEN $3::text IS NULL THEN error ELSE replace(error, $3::text, $4::text) END WHERE id = $1 RETURNING *`,
+    [row.id, JSON.stringify(results), warned ? cancelLeftWarning(row) : null, warned ? exitsGone(row) : null])).rows[0];
   }
   const fresh = freshNames(recorded);
   let warning;

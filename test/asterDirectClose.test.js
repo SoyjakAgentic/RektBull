@@ -415,3 +415,54 @@ test('#268 review 6: a pause that lands during a sweep\'s cancels stops the rest
   assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
   assert.equal(r.exits_missing_since, null);
 });
+
+test('#268 review 7: a sweep that warned, whose exits the user then cancelled on Aster, doesn\'t leave the warning standing', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  t.after(() => { Date.now = realNow; });
+  s.onCancel = async () => { s.cancelDown = true; shift += 60000; }; // no answer, and out of time for the rest
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.match(r.error || '', /couldn't be cancelled/);
+  s.cancelDown = false;
+  Date.now = realNow;
+  for (const o of [...await exitsOf(s, mine.id), ...await exitsOf(s, decided.id)]) o.status = 'CANCELED'; // the user, on the Aster page
+  const n = cancels(s).length;
+  await due(s, c.id);
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.equal(cancels(s).length, n, 'nothing left to cancel');
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.doesNotMatch(r.error || '', /couldn't be cancelled|keeps trying/);
+  assert.match(r.error || '', /no longer resting/);
+});
+
+test('#268 review 7: a cancel that went through on a later pass keeps the rest of what the user was told', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  s.answer = 'lost';
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  s.answer = 'result';
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  await auto.reconcile();
+  let r = await row(s, c.id);
+  assert.match(r.error, /Its answer was lost; Aster shows it FILLED\./);
+  s.cancelDown = true; // every cancel of the sweep gets no answer
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.match(r.error, /couldn't be cancelled/);
+  s.cancelDown = false;
+  await due(s, c.id);
+  await auto.restoreExits(); // the cancels sent again (retryCancels) go through
+  r = await row(s, c.id);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /Its answer was lost; Aster shows it FILLED\./, 'the read-back\'s note is kept');
+  assert.match(r.error, /were cancelled after a delay/);
+  assert.doesNotMatch(r.error, /couldn't be cancelled|keeps trying/);
+});
