@@ -166,6 +166,11 @@ const SIGNATURE = '5'.repeat(88);
     assert.deepEqual(buys.map(c => c[1].acknowledge_risks || false), [false, false, ['mint']], 'the ids of the risks shown, not a blanket yes');
     assert.equal(buys[0][1].spend_sol, 0.7);
     assert.deepEqual(Object.keys(buys[1][1]).sort(), ['days', 'dip_pct', 'kind', 'slippage_pct', 'spend_sol', 'token']);
+    // A new kind is a new order: the limit buy that was checked can't be signed for it.
+    assert.equal(await page.isVisible('#so-sign'), true);
+    await page.selectOption('#so-kind', 'take_profit');
+    assert.equal(await page.isVisible('#so-sign'), false, 'the old kind\'s transaction isn\'t signable');
+    assert.equal(await page.isVisible('#so-plan'), false);
     assert.deepEqual(errors, []);
     console.log('ok: the Solana orders card: off with its reason; the worst case before signing; placed from the wallet; cancelled; a limit buy with its risks read first');
   } finally {

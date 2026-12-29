@@ -24,7 +24,7 @@
     $('so-prepare').addEventListener('click', prepare);
     $('so-setup-btn').addEventListener('click', setupNow);
     $('so-sign').addEventListener('click', place);
-    for (const id of ['so-token', 'so-share', 'so-spend', 'so-dip', 'so-stop', 'so-take', 'so-floor', 'so-slip', 'so-days', 'so-trail', 'so-steps', 'so-s1-take', 'so-s1-part', 'so-s2-take', 'so-s2-part', 'so-s3-take', 'so-s3-part']) $(id).addEventListener('input', () => { prepared = null; $('so-plan').hidden = true; $('so-sign').hidden = true; });
+    for (const id of ['so-kind', 'so-token', 'so-share', 'so-spend', 'so-dip', 'so-stop', 'so-take', 'so-floor', 'so-slip', 'so-days', 'so-trail', 'so-steps', 'so-s1-take', 'so-s1-part', 'so-s2-take', 'so-s2-part', 'so-s3-take', 'so-s3-part']) $(id).addEventListener('input', () => { prepared = null; $('so-plan').hidden = true; $('so-sign').hidden = true; });
     const chain = $('chain');
     if (chain) chain.addEventListener('change', () => { if (chain.value === 'solana' && $('token').value && !$('so-token').value) $('so-token').value = $('token').value; });
     showKind();
