@@ -370,3 +370,48 @@ test('#268 review 5: a sweep whose reads would take all its time still cancels s
   assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
   assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
 });
+
+test('#268 review 6: a sweep that warned and then finishes on a later pass says the exits were cancelled', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  // The first cancel gets no answer, and it takes the rest of the pass's time: the others are left to the next pass.
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  t.after(() => { Date.now = realNow; });
+  s.onCancel = async () => { s.cancelDown = true; shift += 60000; };
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.match(r.error || '', /couldn't be cancelled/);
+  assert.ok(r.result.some(x => x.partial) && !r.result.some(x => x.swept));
+  s.cancelDown = false;
+  Date.now = realNow;
+  await due(s, c.id);
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+  assert.doesNotMatch(r.error || '', /couldn't be cancelled|keeps trying/, 'the warning isn\'t left standing');
+  assert.match(r.error || '', /were cancelled after a delay/);
+});
+
+test('#268 review 6: a pause that lands during a sweep\'s cancels stops the rest until it ends', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const adminStops = require('../src/admin/stops');
+  t.after(() => adminStops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' }).catch(() => {}));
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  s.onCancel = () => adminStops.set('auto_trading', true, { wallet: '0xadmin', reason: 'test' }); // as the first cancel reaches Aster
+  await auto.tick();
+  assert.equal(cancels(s).length, 1, 'no cancel sent once paused');
+  await due(s, c.id);
+  await auto.restoreExits();
+  assert.equal(cancels(s).length, 1, 'none while paused');
+  await adminStops.set('auto_trading', false, { wallet: '0xadmin', reason: 'test' });
+  await due(s, c.id);
+  await auto.restoreExits();
+  const r = await row(s, c.id);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+  assert.equal(r.exits_missing_since, null);
+});

@@ -272,7 +272,9 @@ orders for them, within the terms their wallet signed. The key is free.
   cancelled or placed, within the same 30 minutes (a request under way runs to its own timeout). So a close queued behind recovery never goes stale (#268 review).
   The cancels go as a copy's do: read first
   (one Aster can't give is taken as still resting), only with the grant held, never once the user has stopped
-  automatic trading, tried again each pass for 30 minutes while one gets no answer, and the user is told what's left.
+  automatic trading (and none while RektBull has paused it, a pause that lands while they go out included), tried again
+  each pass for 30 minutes while one gets no answer, and the user is told what's left; once a later pass cancels them,
+  that warning is replaced by saying so.
   A direct close that takes only part of the position leaves them: they protect what's left. Opens' exits in other
   markets, or on the other side, are never touched.
 - **Queued closes come first in each pass**: a trade-service pass sends the queued closes (a copy's, or one asked for

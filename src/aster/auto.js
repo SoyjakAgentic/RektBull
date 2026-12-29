@@ -68,6 +68,8 @@ const closedLead = r => (r.close_of ? 'The copy was closed, but its stop-loss or
 const couldClose = r => (r.close_of ? `part of your own ${r.symbol} position` : `part of a ${r.symbol} position you open later`);
 const cantCancel = r => `${closedLead(r)} couldn't be cancelled: cancel it on the Aster page, or it could close ${couldClose(r)}.`;
 const cancelLeftWarning = r => `${cantCancel(r)} RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+const cancelledLate = r => (r.close_of ? 'The copy was closed, and its stop-loss and take-profit were cancelled after a delay.'
+  : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay.`);
 const DIRECT_SWEEP_OPENS = 50; // a direct full close reads back the exits of at most this many automatic opens it closed
 // A sweep (its reads of the exits it may cancel, and its cancels) starts no request after this long in one go, and a
 // pass's recovery (restoreExits) takes on no row after RECOVERY_MS, with its sweeps held to that too: what's left waits
@@ -1074,8 +1076,7 @@ async function retryCancels(r, { stopAt = Date.now() + SWEEP_MS } = {}) {
   if (h.ended) return giveUp();
   // Still resting, or not tried for want of time this pass (#268 review): the next pass tries again.
   if (h.out || results.some(x => x.deferred?.length)) return recordExits(r, results, null, false);
-  return finish(r.close_of ? 'The copy was closed, and its stop-loss and take-profit were cancelled after a delay.'
-    : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay.`);
+  return finish(cancelledLate(r));
 }
 
 /**
@@ -1160,6 +1161,8 @@ async function failSweeping(intent, g, message) {
  */
 const inTime = (until, alive) => async () => {
   if (Date.now() > until) throw new Error(`RektBull's ${EXITS_GIVE_UP_MS / 60000} minutes to cancel it ran out`);
+  // A pause that lands while the cancels are going out stops the rest: they wait for it to end (#268 review 6).
+  if (await stops.isStopped('auto_trading')) throw new Error(PAUSED);
   await alive();
 };
 
@@ -1263,9 +1266,13 @@ async function afterClosed(row, g, { until = Infinity, stopAt = Date.now() + SWE
   // Not finished for want of time: kept to sweep again next pass (its 30 minutes still count), with what's done recorded.
   const more = retry && !finished();
   results.push(more ? { exit: true, partial: true } : { exit: true, swept: true });
-  const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2, error = CASE WHEN $3::text IS NULL THEN error ELSE concat_ws(' ', error, $3::text) END,
+  // Finished on a later go after an earlier one warned that some couldn't be cancelled: that warning is replaced by what
+  // happened, and nothing else the user was told is (#268 review 6).
+  const late = !warning && !more && past.some(x => x.not_cancelled?.length) ? [cancelLeftWarning(row), cancelledLate(row)] : [null, null];
+  const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2,
+     error = CASE WHEN $3::text IS NOT NULL THEN concat_ws(' ', error, $3::text) WHEN $5::text IS NOT NULL THEN replace(error, $5::text, $6::text) ELSE error END,
      exits_missing_since = CASE WHEN $4 THEN COALESCE(exits_missing_since, now()) END WHERE id = $1 RETURNING *`,
-    [row.id, JSON.stringify(results), warning, (!!warning && retry) || more]);
+    [row.id, JSON.stringify(results), warning, (!!warning && retry) || more, ...late]);
   return u;
 }
 
