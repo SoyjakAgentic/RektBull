@@ -92,6 +92,9 @@ test('a direct close whose answer was lost says the exits may rest, and cancels 
   await auto.reconcile();
   r = await row(s, c.id);
   assert.equal(r.status, 'done');
+  assert.ok(r.exits_missing_since && r.result.some(x => x.sweep), 'marked in the write that records it');
+  await auto.restoreExits(); // the pass's recovery, after its queued closes (#268 review)
+  r = await row(s, c.id);
   assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
   assert.equal(r.exits_missing_since, null);
 });
@@ -116,6 +119,7 @@ test('what a direct close covers is recorded before it\'s sent: a stop while sen
   assert.match(r.error, /trade service stopped while sending this.*If it closed the whole position, a stop-loss or take-profit RektBull placed on it may still be resting/);
   await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
   await auto.reconcile(); // read back from Aster
+  await auto.restoreExits(); // then the pass's recovery sweeps it
   r = await row(s, c.id);
   assert.equal(r.status, 'done');
   assert.deepEqual(await statuses(s, mine.id), ['CANCELED', 'CANCELED']);
@@ -156,4 +160,66 @@ test('a later direct close reads back only the opens since the last one that swe
   const reads = s.sent.slice(from).filter(x => x.path === '/fapi/v3/order' && x.method === 'GET');
   assert.ok(reads.length >= 1);
   assert.ok(!reads.some(x => x.p.orderId === String(firstStop.orderId)), 'the first open\'s stop-loss isn\'t read again');
+});
+
+test('#268 review: a sweep by another wallet\'s direct close doesn\'t hide this wallet\'s older opens', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const mine = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  // Since then, an earlier grant of this account for another wallet swept a direct close of the same market and side.
+  const { rows: [key] } = await s.db.query(
+    `INSERT INTO aster_agent_keys (id, account_id, key_id, status) VALUES (gen_random_uuid(), $1, 'aster-agent-' || repeat('ab', 16), 'ended') RETURNING id`, [s.acct.id]);
+  const { rows: [other] } = await s.db.query(
+    `INSERT INTO aster_auto_grants SELECT (jsonb_populate_record(NULL::aster_auto_grants, to_jsonb(g)
+       || jsonb_build_object('id', gen_random_uuid(), 'wallet', $2::text, 'status', 'expired', 'agent_key_id', $3::uuid))).*
+     FROM aster_auto_grants g WHERE id = $1 RETURNING id`, [s.grant.id, '0x' + 'bb'.repeat(20), key.id]);
+  await s.db.query(
+    `INSERT INTO aster_auto_intents (id, account_id, grant_id, symbol, side, source, status, result, finished_at)
+     VALUES (gen_random_uuid(), $1, $2, 'ETHUSDT', 'close', 'user', 'done', $3, now())`,
+    [s.acct.id, other.id, JSON.stringify([{ exit: true, covers: { side: 'long', before: new Date().toISOString() } }, { exit: true, sweep: true }, { exit: true, swept: true }])]);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  assert.equal((await row(s, c.id)).status, 'done');
+  assert.deepEqual(await statuses(s, mine.id), ['CANCELED'], 'this wallet\'s open is still covered');
+});
+
+test('#268 review: a direct close\'s sweep runs after the pass\'s queued closes, never ahead of them', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const eth = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const btc = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const from = s.sent.length;
+  await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'close' });
+  await auto.tick();
+  const after = s.sent.slice(from);
+  const lastClose = after.findLastIndex(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.reduceOnly === 'true' && x.p.type === 'LIMIT');
+  const firstRead = after.findIndex(x => x.path === '/fapi/v3/order' && x.method === 'GET');
+  assert.ok(lastClose >= 0 && firstRead > lastClose, 'both closes went out before any exit was read back');
+  assert.deepEqual(await statuses(s, eth.id, btc.id), ['CANCELED', 'CANCELED', 'CANCELED'], 'and swept in the same pass');
+});
+
+test('#268 review: a sweep out of time for its reads leaves the rest to the next pass', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  // Each exit read takes 25 seconds (Aster slow to answer): after the first, this pass is out of time.
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  t.after(() => { Date.now = realNow; });
+  s.onQuery = async () => { shift += 25000; };
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.ok(r.exits_missing_since && !r.result.some(x => x.swept), 'not swept yet: left to the next pass');
+  const reads = s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'GET').length;
+  s.onQuery = null;
+  Date.now = realNow;
+  await auto.tick();
+  r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+  assert.ok(reads >= 1);
 });

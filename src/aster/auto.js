@@ -69,6 +69,9 @@ const couldClose = r => (r.close_of ? `part of your own ${r.symbol} position` : 
 const cantCancel = r => `${closedLead(r)} couldn't be cancelled: cancel it on the Aster page, or it could close ${couldClose(r)}.`;
 const cancelLeftWarning = r => `${cantCancel(r)} RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
 const DIRECT_SWEEP_OPENS = 50; // a direct full close reads back the exits of at most this many automatic opens it closed
+// A sweep's reads of the exits it may cancel stop after this long in one pass (the rest wait for the next pass), so the
+// sweep never holds the sender's lock long enough for a close queued behind it to go stale (#268 review).
+const SWEEP_READS_MS = 20 * 1000;
 // An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 const SENT = `('sending', 'done', 'unknown')`; // what's counted once an open is on its way
@@ -750,9 +753,12 @@ async function placeExits(g, intent, m, { types, qty, avg, liq, results, purpose
  * only adds protection: reduce-only orders); cancels wait for it to end, as a read-back's do.
  */
 async function restoreExits() {
+  // A direct close's sweep not run yet is due at once: it's left to this pass, after the queued closes (#268 review).
   const { rows } = await db.query(
     `SELECT * FROM aster_auto_intents WHERE status IN ('done', 'failed') AND exits_missing_since IS NOT NULL
-       AND exits_missing_since < now() - make_interval(secs => $1) ORDER BY random() LIMIT 10`, [EXITS_RETRY_AFTER_MS / 1000]);
+       AND (exits_missing_since < now() - make_interval(secs => $1)
+         OR (side = 'close' AND close_of IS NULL AND jsonb_typeof(result) = 'array' AND result @> '[{"sweep": true}]' AND NOT result @> '[{"swept": true}]'))
+       ORDER BY random() LIMIT 10`, [EXITS_RETRY_AFTER_MS / 1000]);
   // In random order: ten that can't be done yet never hold up the rest.
   for (const r of rows) {
     try {
@@ -1074,8 +1080,9 @@ async function settle(r) {
     return (await c.query('UPDATE aster_auto_intents SET error = $2 WHERE id = $1 RETURNING *', [d.id, `${d.error} ${w}`])).rows[0];
   });
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
-  // execute() does when the answer comes back.
-  if (u && fullClose) return afterClosed(u, g);
+  // execute() does when the answer comes back. A direct close's are left to the pass's recovery, after the queued closes
+  // (restoreExits; marked in the write above), as execute() leaves them (#268 review).
+  if (u && fullClose && r.close_of) return afterClosed(u, g);
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -1123,8 +1130,8 @@ const inTime = (until, alive) => async () => {
 /**
  * What was recorded of the exits a close leaves to cancel: a copy's close, its copy's open's; a direct close that took the
  * whole position, those of the automatic opens of that account on that side of it that filled before it read the
- * position (coversOf), for the same wallet, since the last direct close that swept them (at most DIRECT_SWEEP_OPENS of
- * them, the latest). Each exit's entries, one list.
+ * position (coversOf), for the same wallet, since the last direct close for that wallet that swept them (#268 review; at
+ * most DIRECT_SWEEP_OPENS of them, the latest). Each exit's entries, one list.
  */
 async function exitsOf(row) {
   const list = rows => rows.flatMap(o => (Array.isArray(o.result) ? o.result : []));
@@ -1136,6 +1143,7 @@ async function exitsOf(row) {
        SELECT max((e->'covers'->>'before')::timestamptz) AS at FROM aster_auto_intents p,
             jsonb_array_elements(CASE WHEN jsonb_typeof(p.result) = 'array' THEN p.result ELSE '[]'::jsonb END) e
         WHERE p.account_id = $1 AND p.symbol = $2 AND p.side = 'close' AND p.close_of IS NULL AND p.id <> $6 AND p.status = 'done'
+          AND p.grant_id IN (SELECT id FROM aster_auto_grants WHERE wallet = (SELECT wallet FROM aster_auto_grants WHERE id = $5))
           AND p.result @> '[{"swept": true}]' AND e->'covers'->>'side' = $3
           AND (e->'covers'->>'before')::timestamptz < $4)
      SELECT i.result FROM aster_auto_intents i JOIN aster_auto_grants og ON og.id = i.grant_id, last
@@ -1156,7 +1164,13 @@ async function afterClosed(row, g, { until = Infinity } = {}) {
   const purpose = `reconcile:${row.id}`;
   const exits = [];
   const seen = new Set(); // one recorded twice (by client and Aster's order id) is cancelled once
+  const readsUntil = Date.now() + SWEEP_READS_MS;
   for (const x of recorded.filter(hasExitRef)) {
+    // Out of time for this pass: nothing is recorded, and the next pass sweeps again (its 30 minutes still count).
+    if (Date.now() > readsUntil) {
+      logger.warn('Aster close: its exits not all read back this pass', { intent: row.id });
+      return row;
+    }
     // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const ref = exitRef(x);
     const st = await exitState(g, row.symbol, ref, purpose).catch(() => null);
@@ -1439,7 +1453,9 @@ async function execute(row) {
         [intent.id, JSON.stringify(sweepAfter ? [...results, { exit: true, sweep: true }] : results), Math.round(filled * 100) / 100, warning, exitsMissing || sweepAfter]));
     });
     recorded = true;
-    if (sweepAfter && doneRow) await afterClosed(doneRow, g);
+    // A copy's exits are cancelled now; a direct close's (it may cover many opens) by this pass's recovery, after the
+    // queued closes, so they never hold up a close queued behind it (#268 review).
+    if (sweepAfter && doneRow && intent.close_of) await afterClosed(doneRow, g);
     logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
   } catch (err) {
     // Aster's own refusal (an error code, HTTP 4xx) or the relay's means nothing was placed; anything else may have been.

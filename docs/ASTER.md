@@ -261,9 +261,13 @@ orders for them, within the terms their wallet signed. The key is free.
   a copy's close cancels its copy's: the user's own automatic opens and the ones RektBull decided alike, left resting
   they could close part of a position the user opens later. Those are the account's automatic opens in that market, on
   that side, for the same wallet, recorded as filled before the close read the position (one filled after it may be on
-  a position of its own: its exits stay), since the last direct close that swept them (at most 50, the latest). What it
-  covers is recorded on the close before it's sent, so a close whose answer is lost, or that the service stopped while
-  sending, says so and does the same once it's read back as filled in full. The cancels go as a copy's do: read first
+  a position of its own: its exits stay), since the last direct close for that wallet that swept them (at most 50, the
+  latest). What it covers is recorded on the close before it's sent, so a close whose answer is lost, or that the
+  service stopped while sending, says so and does the same once it's read back as filled in full. The close is recorded
+  first, marked to sweep (`exits_missing_since`, with a `sweep` entry); the sweep itself runs in the pass's recovery,
+  after its queued closes, never ahead of them, and its reads stop after 20 seconds in one pass (`SWEEP_READS_MS`; the
+  rest wait for the next pass, within the same 30 minutes), so a close queued behind it never goes stale (#268 review).
+  The cancels go as a copy's do: read first
   (one Aster can't give is taken as still resting), only with the grant held, never once the user has stopped
   automatic trading, tried again each pass for 30 minutes while one gets no answer, and the user is told what's left.
   A direct close that takes only part of the position leaves them: they protect what's left. Opens' exits in other
