@@ -33,16 +33,28 @@ function install(extraEnv = {}) {
   chainState.accounts[L] = leaderHolds();
 
   /* Arbitrum's transaction methods. `pending` follows `nonce` unless set (a node whose pool lacks a transaction). */
-  const node = { nonce: 0, sent: [], receipts: {}, logs: [], head: 1000, estimate: 3000000n, estimateFails: null, pool: new Set(), nonceOf: new Map() };
+  const node = { nonce: 0, sent: [], receipts: {}, logs: [], txs: {}, head: 1000, estimate: 3000000n, estimateFails: null, pool: new Set(), nonceOf: new Map() };
   // As a real node's: the pending count goes past what's in its pool, on from the last mined; one it didn't take isn't counted.
   const pendingNonce = () => { let n = node.nonce; while (node.pool.has(n)) n += 1; return n; };
   const reads = rpc.evmRpc;
   rpc.evmRpc = async (chain, method, params) => {
-    if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] === 'latest' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
+    // The mined count ('latest' or at a block; node.blockBehind: an endpoint whose block read is from before the last one
+    // mined), or the pending one.
+    if (method === 'eth_getTransactionCount' && node.blockBehind && /^0x/.test(params[1])) return ethers.toQuantity(Math.max(0, (node.minedNonce ?? node.nonce) - 1));
+    if (method === 'eth_getTransactionCount') return ethers.toQuantity(params[1] !== 'pending' ? (node.minedNonce !== undefined ? node.minedNonce : node.nonce) : pendingNonce());
     if (method === 'eth_estimateGas') { if (node.estimateFails) throw new Error(node.estimateFails); return ethers.toQuantity(node.estimate); }
     if (method === 'eth_sendRawTransaction') { node.sent.push(params[0]); return ethers.keccak256(params[0]); }
+    if (method === 'eth_getTransactionReceipt' && node.receiptFails) throw new Error(node.receiptFails); // the endpoint failed
+    if (method === 'eth_getTransactionReceipt' && node.notYet === params[0]) { node.notYet = null; return null; } // read just before it was mined
+    if (method === 'eth_getTransactionReceipt' && node.lagging?.has(params[0])) return null; // an endpoint behind, that never shows it
     if (method === 'eth_getTransactionReceipt') return node.receipts[params[0]] || null;
     if (method === 'eth_blockNumber') return ethers.toQuantity(node.head);
+    // A transaction by its hash: one the signing service signed is the key's, at the nonce it was signed with;
+    // node.txs holds others (one the user's wallet sent).
+    if (method === 'eth_getTransactionByHash') {
+      if (node.txs[params[0]]) return node.txs[params[0]];
+      return node.nonceOf.has(params[0]) ? { hash: params[0], from: SUB, nonce: ethers.toQuantity(node.nonceOf.get(params[0])) } : null;
+    }
     if (method === 'eth_getLogs') {
       const [from, to] = [params[0].fromBlock, params[0].toBlock].map(b => (b === 'latest' ? Infinity : Number(BigInt(b))));
       return node.logs.filter(l => l.topics[2] === params[0].topics[2] && [].concat(params[0].topics[1]).includes(l.topics[1]) && Number(BigInt(l.blockNumber)) >= from && Number(BigInt(l.blockNumber)) <= to);
