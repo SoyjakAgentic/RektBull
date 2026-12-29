@@ -44,9 +44,11 @@ test('HL2-4: two requests naming one proposal at once: only one carries its fee'
   // Hyperliquid takes a moment to answer an order (as it does): long enough for a second request to arrive.
   const exchange = [];
   let arrived = null; const both = new Promise(r => { arrived = r; });
+  let refuse = false; // Hyperliquid refuses the whole action
   hl._reset();
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
+      if (refuse) { refuse = false; return { status: 'err', response: 'Order price cannot be more than 80% away from the reference price' }; }
       exchange.push(body);
       if (exchange.length === 2) arrived();
       await Promise.race([both, new Promise(r => setTimeout(r, 1500))]);
@@ -82,6 +84,13 @@ test('HL2-4: two requests naming one proposal at once: only one carries its fee'
   const stop = r.body.proposals.find(p => p.kind === 'no_stop');
   assert.ok(stop?.id, 'a stop-loss proposal');
   const at50 = H.orderAction(stop.action.orders, { builder: { b: BUILDER, f: 50 } });
+
+  // Refused by Hyperliquid before anything was placed: the proposal is given back, so it can be acted on again.
+  refuse = true;
+  const no = await call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }));
+  assert.equal(no.status, 422, JSON.stringify(no.body));
+  const { rows: [p] } = await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id]);
+  assert.equal(p.acted_at, null, 'a refused order leaves the proposal to use');
 
   // A double tap on "Add a stop-loss": two requests, each signed, both naming the proposal.
   const [a, b] = await Promise.all([call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id })), call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }))]);

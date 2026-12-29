@@ -1397,7 +1397,8 @@ async function execute(row) {
   } catch (err) {
     // Hyperliquid's own refusal (AutoRefused from send) means nothing was placed; a lost answer means it may have been.
     // (A rate limit, RektBull's own or Hyperliquid's 429, is the one error known to have sent nothing.)
-    if (inFlight && !(err instanceof AutoRefused) && !(err.isHyperliquid && err.status === 503)) return unknown(intent, `No answer from Hyperliquid (${err.message}).`);
+    // What a direct close covers is kept with it (unknown keeps only its results' exit entries), for the read-back (HL2-1).
+    if (inFlight && !(err instanceof AutoRefused) && !(err.isHyperliquid && err.status === 503)) return unknown(intent, `No answer from Hyperliquid (${err.message}).`, results);
     // Recorded already: what failed came after (it's logged, and the order stands as recorded).
     if (recorded) return logger.error('automatic perps order recorded, then failed', { intent: intent.id, error: err.message });
     // Sent and answered, but not recorded: read back from Hyperliquid like a lost answer, never taken as not sent.
