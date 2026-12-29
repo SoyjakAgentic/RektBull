@@ -185,17 +185,29 @@ function virtualsBuyRisks(chainName, v, pad, checks) {
  */
 const unacknowledged = (ack, high) => high.filter(f => !(Array.isArray(ack) && ack.includes(f.id)));
 /**
+ * The most risk ids one request confirms. A token's checks give one high risk a holder of each power (25 holders a
+ * role at most), so it's far above what a real token gives; a token with more is refused outright (tooManyRisks),
+ * not asked for a confirmation that can't be sent (#267 review).
+ */
+const MAX_RISK_IDS = 500;
+/** The refusal for a buy whose high risks are too many to confirm in one request, or null. */
+const tooManyRisks = high => (high.length > MAX_RISK_IDS
+  ? `RektBull's checks found ${high.length} high risks on this token, more than can be confirmed (${MAX_RISK_IDS}). Not buying.`
+  : null);
+/**
  * What a request's `acknowledge_risks` confirms: the list of risk ids (a refusal's risks[].id), or nothing. Anything
  * else, `true` among it, is refused (400): a yes to "whatever the checks find" would cover risks never shown.
  */
 function riskIdsOf(v) {
   if (v === undefined || v === null || v === false) return [];
-  if (Array.isArray(v) && v.length <= 50 && v.every(id => typeof id === 'string' && id.length > 0 && id.length <= 100)) return [...new Set(v)];
+  if (Array.isArray(v) && v.length <= MAX_RISK_IDS && v.every(id => typeof id === 'string' && id.length > 0 && id.length <= 100)) return [...new Set(v)];
   throw Object.assign(new Error('acknowledge_risks is the list of risk ids you confirm (the ids in the refusal\'s risks)'), { status: 400 });
 }
 /** Refuses with needsAcknowledgement while any high risk isn't acknowledged; returns the ids now acknowledged. */
 const listRisks = left => `RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`;
 function acknowledge(ack, high, message = listRisks) {
+  const many = tooManyRisks(high);
+  if (many) throw new TradeBlocked(many);
   const left = unacknowledged(ack, high);
   if (left.length) {
     const err = new TradeBlocked(message(left));
@@ -292,7 +304,7 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
     }
     const high = [
       ...risk.flags.filter(f => f.severity === 'high'),
-      ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+      ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
       ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
       // A Virtuals token that graduated: Virtuals' controls over it don't end at graduation.
       ...virtualsBuyRisks(chainName, virtualsP && take(virtualsR), pad, checks),
@@ -425,7 +437,7 @@ async function curveBundleCheck({ chainName, token, checks, acknowledgeRisks }) 
   const launch = await require('../services/launches').forTrade({ chain: chainName, token });
   if (launch.risk === 'block') throw new TradeBlocked(`RektBull's bundle check found a critical risk: ${launch.flags.find(f => f.severity === 'critical').title}. Not buying.`);
   const high = [
-    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'RektBull couldn\'t check this new token for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
   const acked = acknowledge(acknowledgeRisks, high);
@@ -566,4 +578,4 @@ function plan({ chainName, chain, side, token, base, baseKey, price, quote: q, v
   };
 }
 
-module.exports = { prepare, acknowledge, acknowledgedIn, riskIdsOf, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };
+module.exports = { prepare, acknowledge, acknowledgedIn, riskIdsOf, tooManyRisks, MAX_RISK_IDS, settingsFor, saveSettings, DEFAULT_SETTINGS, tokenBalance, TradeBlocked };

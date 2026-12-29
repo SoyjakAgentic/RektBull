@@ -454,12 +454,14 @@ function holderFlags(holders, add) {
   if (holders.pending_owner) add('medium', 'pending_owner', `Ownership is being handed to ${holders.pending_owner.label}`, `pendingOwner() is ${holders.pending_owner.address}: it takes over when it accepts.`, 'RPC');
   const sev = { admin: 'high', mint: 'high', blacklist: 'high', upgrade: 'high', pause: 'medium', fees: 'medium' };
   const does = { admin: 'can grant and revoke every role', mint: 'can mint', blacklist: 'can blacklist or freeze holders', upgrade: 'can replace the code', pause: 'can pause transfers', fees: 'can change fees' };
+  // One flag a holder, its id naming the holder: a buy confirms risks by id, so confirming one holder of a power
+  // never covers another found since (#267 review).
   for (const r of holders.roles?.list || []) {
     for (const h of r.holders) {
       const what = r.power ? `: it ${does[r.power]}` : '';
-      if (h.one_key) add(r.power ? sev[r.power] : 'info', `role_${r.power || 'other'}`, `One key holds ${r.role}${what}`, `${h.address} is ${h.label}.`, 'explorer logs / RPC');
-      else if (h.is === 'contract' || h.is === 'unknown') add(r.power ? 'medium' : 'info', `role_${r.power || 'other'}`, `${r.role} is held by a contract whose rules aren't read${what}`, `${h.address}.`, 'explorer logs / RPC');
-      else add('info', `role_${r.power || 'other'}`, `${r.role} is held by ${h.label}`, `${h.address}.`, 'explorer logs / RPC');
+      if (h.one_key) add(r.power ? sev[r.power] : 'info', `role_${r.power || 'other'}:${String(h.address).toLowerCase()}`, `One key holds ${r.role}${what}`, `${h.address} is ${h.label}.`, 'explorer logs / RPC');
+      else if (h.is === 'contract' || h.is === 'unknown') add(r.power ? 'medium' : 'info', `role_${r.power || 'other'}:${String(h.address).toLowerCase()}`, `${r.role} is held by a contract whose rules aren't read${what}`, `${h.address}.`, 'explorer logs / RPC');
+      else add('info', `role_${r.power || 'other'}:${String(h.address).toLowerCase()}`, `${r.role} is held by ${h.label}`, `${h.address}.`, 'explorer logs / RPC');
     }
   }
 }

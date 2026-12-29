@@ -330,19 +330,21 @@ async function analyse(d) {
   }
 
   const flags = [];
-  const add = (severity, title, evidence) => flags.push({ severity, title, evidence, source: d.chain === 'solana' ? 'Solana RPC' : 'Block explorer and RPC' });
+  // Each flag has its own id, stable from one check to the next (a group by its funder): a buy confirms risks by id,
+  // so a bundle confirmed once never covers another found later (#267 review).
+  const add = (severity, title, evidence, id) => flags.push({ id, severity, title, evidence, source: d.chain === 'solana' ? 'Solana RPC' : 'Block explorer and RPC' });
   for (const g of groups.filter(x => x.funder_kind !== 'busy')) {
     const big = g.wallets.length >= GROUP_MIN;
     const who = `${g.wallets.length} early buyers funded from ${short(g.funder)}${g.funder_kind === 'contract' ? ' (a contract, such as a multi-send)' : ''}${g.funded_within_hours !== null ? `, within ${g.funded_within_hours} hours of each other` : ''}`;
     const evidence = `${who}, bought ${g.bought_pct}% of the supply in the first hour${g.holds_pct !== null ? ` and hold ${g.holds_pct}% now` : ''}.`;
-    if (big && g.bought_pct >= 10 && g.sold_pct !== null && g.sold_pct >= 50) add('critical', `A bundle bought ${g.bought_pct}% at launch and has sold ${g.sold_pct}% of it`, evidence);
-    else if (big && g.bought_pct >= 10) add('high', `A bundle bought ${g.bought_pct}% of the supply at launch`, evidence);
-    else if ((big && g.bought_pct >= 3) || (!big && g.bought_pct >= 5)) add('medium', `Wallets with a shared funder bought ${g.bought_pct}% at launch`, evidence);
-    if (g.linked_to_deployer) add(g.bought_pct >= 2 ? 'high' : 'medium', `That group traces back to the deployer in ${g.linked_to_deployer.hops} step${g.linked_to_deployer.hops === 1 ? '' : 's'}`, `Funding path: ${g.linked_to_deployer.path.map(short).join(' ← ')}.`);
+    if (big && g.bought_pct >= 10 && g.sold_pct !== null && g.sold_pct >= 50) add('critical', `A bundle bought ${g.bought_pct}% at launch and has sold ${g.sold_pct}% of it`, evidence, `bundle:${g.funder}`);
+    else if (big && g.bought_pct >= 10) add('high', `A bundle bought ${g.bought_pct}% of the supply at launch`, evidence, `bundle:${g.funder}`);
+    else if ((big && g.bought_pct >= 3) || (!big && g.bought_pct >= 5)) add('medium', `Wallets with a shared funder bought ${g.bought_pct}% at launch`, evidence, `bundle:${g.funder}`);
+    if (g.linked_to_deployer) add(g.bought_pct >= 2 ? 'high' : 'medium', `That group traces back to the deployer in ${g.linked_to_deployer.hops} step${g.linked_to_deployer.hops === 1 ? '' : 's'}`, `Funding path: ${g.linked_to_deployer.path.map(short).join(' ← ')}.`, `bundle_deployer:${g.funder}`);
   }
   const linkedPct = linked.reduce((t, l) => t + (l.bought_pct || 0), 0);
-  if (linked.length) add(linkedPct >= 5 ? 'high' : 'medium', `${linked.length} early buyer${linked.length === 1 ? ' is' : 's are'} linked to the deployer`, `They bought ${Math.round(linkedPct * 100) / 100}% of the supply in the first hour: ${linked.slice(0, 4).map(l => `${short(l.wallet)} (${l.how})`).join('; ')}.`);
-  for (const g of groups.filter(x => x.funder_kind === 'busy')) add('info', `${g.wallets.length} early buyers were funded from a busy wallet, not counted`, `${short(g.funder)} has sent over ${BUSY_TXS.toLocaleString('en-US')} transactions: likely an exchange or a service paying out withdrawals, which funds many unrelated wallets.`);
+  if (linked.length) add(linkedPct >= 5 ? 'high' : 'medium', `${linked.length} early buyer${linked.length === 1 ? ' is' : 's are'} linked to the deployer`, `They bought ${Math.round(linkedPct * 100) / 100}% of the supply in the first hour: ${linked.slice(0, 4).map(l => `${short(l.wallet)} (${l.how})`).join('; ')}.`, 'deployer_linked');
+  for (const g of groups.filter(x => x.funder_kind === 'busy')) add('info', `${g.wallets.length} early buyers were funded from a busy wallet, not counted`, `${short(g.funder)} has sent over ${BUSY_TXS.toLocaleString('en-US')} transactions: likely an exchange or a service paying out withdrawals, which funds many unrelated wallets.`, `busy_funder:${g.funder}`);
 
   const worst = ['critical', 'high', 'medium'].find(s => flags.some(f => f.severity === s));
   // Too little read to say "no bundle": refused, so the run isn't charged (a bundle found is still reported).
