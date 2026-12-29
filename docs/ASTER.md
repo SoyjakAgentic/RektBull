@@ -265,8 +265,10 @@ orders for them, within the terms their wallet signed. The key is free.
   latest). What it covers is recorded on the close before it's sent, so a close whose answer is lost, or that the
   service stopped while sending, says so and does the same once it's read back as filled in full. The close is recorded
   first, marked to sweep (`exits_missing_since`, with a `sweep` entry); the sweep itself runs in the pass's recovery,
-  after its queued closes, never ahead of them, and its reads stop after 20 seconds in one pass (`SWEEP_READS_MS`; the
-  rest wait for the next pass, within the same 30 minutes), so a close queued behind it never goes stale (#268 review).
+  after its queued closes, never ahead of them. A pass's recovery takes on no row after 30 seconds (`RECOVERY_MS`), and
+  a sweep starts no read or cancel after that (20 seconds when it runs on its own, `SWEEP_MS`): what's left waits for
+  the next pass, which skips the exits already found gone or cancelled, within the same 30 minutes (a request under way
+  runs to its own timeout). So a close queued behind recovery never goes stale (#268 review).
   The cancels go as a copy's do: read first
   (one Aster can't give is taken as still resting), only with the grant held, never once the user has stopped
   automatic trading, tried again each pass for 30 minutes while one gets no answer, and the user is told what's left.

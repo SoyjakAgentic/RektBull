@@ -223,3 +223,57 @@ test('#268 review: a sweep out of time for its reads leaves the rest to the next
   assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
   assert.ok(reads >= 1);
 });
+
+/** Each exit read takes `ms` (Aster slow to answer), as the trade service's clock sees it. */
+function slowReads(t, s, ms) {
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  s.onQuery = async () => { shift += ms; };
+  const restore = () => { Date.now = realNow; s.onQuery = null; };
+  t.after(restore);
+  return restore;
+}
+const reads = (s, from = 0) => s.sent.slice(from).filter(x => x.path === '/fapi/v3/order' && x.method === 'GET');
+
+test('#268 review 2: a sweep out of time keeps what it found, and sends no cancel past its time', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const [gone] = await exitsOf(s, decided.id);
+  gone.status = 'CANCELED'; // the user cancelled it on the Aster page
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  const restore = slowReads(t, s, 25000);
+  await auto.tick(); // two reads (the cancelled one, then one still resting), then out of time
+  let r = await row(s, c.id);
+  assert.equal(cancels(s).length, 0, 'no cancel started past the pass\'s time');
+  assert.ok(r.result.some(x => x.partial) && !r.result.some(x => x.swept) && r.exits_missing_since);
+  assert.ok(r.result.some(x => x.checked?.includes(String(gone.orderId))), 'what it found gone is kept');
+  assert.equal(r.error, null, 'nothing for the user yet');
+  restore();
+  const from = s.sent.length;
+  await auto.tick();
+  r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id), ['CANCELED', 'CANCELED']);
+  assert.ok(!reads(s, from).some(x => x.p.orderId === String(gone.orderId)), 'the one found gone isn\'t read again');
+});
+
+test('#268 review 2: a pass\'s recovery takes on no more rows once it\'s out of time', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const eth = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const btc = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const c1 = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  const c2 = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'close' });
+  const from = s.sent.length;
+  const restore = slowReads(t, s, 35000);
+  await auto.tick(); // both closes, then one read uses all of recovery's time
+  assert.equal(reads(s, from).length, 1, 'one read, then no other row taken on');
+  const rows = [await row(s, c1.id), await row(s, c2.id)];
+  assert.ok(rows.every(x => x.status === 'done' && !x.result.some(y => y.swept)), 'neither swept yet');
+  restore();
+  await auto.tick();
+  assert.ok((await row(s, c1.id)).result.some(x => x.swept) && (await row(s, c2.id)).result.some(x => x.swept));
+  assert.deepEqual(await statuses(s, eth.id, btc.id), ['CANCELED', 'CANCELED']);
+});

@@ -69,9 +69,12 @@ const couldClose = r => (r.close_of ? `part of your own ${r.symbol} position` : 
 const cantCancel = r => `${closedLead(r)} couldn't be cancelled: cancel it on the Aster page, or it could close ${couldClose(r)}.`;
 const cancelLeftWarning = r => `${cantCancel(r)} RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
 const DIRECT_SWEEP_OPENS = 50; // a direct full close reads back the exits of at most this many automatic opens it closed
-// A sweep's reads of the exits it may cancel stop after this long in one pass (the rest wait for the next pass), so the
-// sweep never holds the sender's lock long enough for a close queued behind it to go stale (#268 review).
-const SWEEP_READS_MS = 20 * 1000;
+// A sweep (its reads of the exits it may cancel, and its cancels) starts no request after this long in one go, and a
+// pass's recovery (restoreExits) takes on no row after RECOVERY_MS, with its sweeps held to that too: what's left waits
+// for the next pass, which skips what's done (checked or cancelled). So recovery never holds the sender's lock long
+// enough for a close queued behind it to go stale (#268 review); a request under way runs to its own timeout.
+const SWEEP_MS = 20 * 1000;
+const RECOVERY_MS = 30 * 1000;
 // An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 const SENT = `('sending', 'done', 'unknown')`; // what's counted once an open is on its way
@@ -659,9 +662,11 @@ async function closeRest(intent, what, q = db) { // q: the transaction that reco
  * could later close a position the user holds themselves in the same symbol. After the close, not before, so a close
  * that doesn't go through leaves the copy still protected. A warning for the user when one couldn't be cancelled.
  */
-async function cancelExits(refs, intent, g, purpose, results, { fresh = new Set(), before } = {}) {
+async function cancelExits(refs, intent, g, purpose, results, { fresh = new Set(), before, stopAt = Infinity } = {}) {
   const left = [];
+  const deferred = []; // out of time for this go: not sent, left to the next pass (not a failure the user is told of)
   for (const ref of refs) {
+    if (Date.now() > stopAt) { deferred.push(exitName(ref)); continue; }
     try {
       // The grant still held (#264 review), checked just before the hand-off (#264 review 7): the signing service holds
       // only opens to send later.
@@ -675,7 +680,7 @@ async function cancelExits(refs, intent, g, purpose, results, { fresh = new Set(
       if (!gone || fresh.has(exitName(ref))) left.push(exitName(ref));
     }
   }
-  results.push({ exit: true, cancelled: refs.map(exitName).filter(o => !left.includes(o)), ...(left.length ? { not_cancelled: left } : {}) });
+  results.push({ exit: true, cancelled: refs.map(exitName).filter(o => !left.includes(o) && !deferred.includes(o)), ...(left.length ? { not_cancelled: left } : {}), ...(deferred.length ? { deferred } : {}) });
   if (!left.length) return null;
   logger.error('Aster copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, left });
   return cancelLeftWarning(intent); // cancelled again by the next passes (restoreExits, AS2-2)
@@ -759,11 +764,13 @@ async function restoreExits() {
        AND (exits_missing_since < now() - make_interval(secs => $1)
          OR (side = 'close' AND close_of IS NULL AND jsonb_typeof(result) = 'array' AND result @> '[{"sweep": true}]' AND NOT result @> '[{"swept": true}]'))
        ORDER BY random() LIMIT 10`, [EXITS_RETRY_AFTER_MS / 1000]);
-  // In random order: ten that can't be done yet never hold up the rest.
+  // In random order: ten that can't be done yet never hold up the rest. Within RECOVERY_MS in all (#268 review).
+  const stopAt = Date.now() + RECOVERY_MS;
   for (const r of rows) {
+    if (Date.now() > stopAt) break; // the rest next pass
     try {
       // Protective, as closes are: what it reads and sends only protects a position (#264 review).
-      await usage.protective(() => (r.side === 'close' ? retryCancels(r) : restoreExitsOf(r)));
+      await usage.protective(() => (r.side === 'close' ? retryCancels(r, { stopAt }) : restoreExitsOf(r)));
     } catch (err) {
       logger.warn('automatic Aster exits not restored yet', { intent: r.id, error: err.message });
     }
@@ -1007,7 +1014,7 @@ const refOfName = n => (/^\d+$/.test(String(n)) ? { orderId: String(n) } : { ori
  * harmless), nothing signed once the grant has ended, waiting while RektBull has paused automatic trading, for up to
  * EXITS_GIVE_UP_MS (AS2-2); the user was told already.
  */
-async function retryCancels(r) {
+async function retryCancels(r, { stopAt = Date.now() + SWEEP_MS } = {}) {
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
   const finish = message => recordExits(r, results, message, true);
@@ -1017,9 +1024,12 @@ async function retryCancels(r) {
     // Within the same 30 minutes as any cancel of a copy's exits: after them, nothing is sent, and the user is told
     // (#264 review 6).
     if (Date.now() - new Date(r.exits_missing_since).getTime() <= EXITS_GIVE_UP_MS) {
+      // One left unfinished for want of time (partial) waits while RektBull has paused automatic trading, as the cancels
+      // below do: the user was told already (#268 review).
+      if (past.some(x => x.partial) && await mayNotSign(r.grant_id) === PAUSED) return null;
       const reader = await readerFor(r.grant_id);
       // The 30 minutes checked again just before each cancel is handed over, not only here (#264 review 8).
-      return reader ? afterClosed(r, reader, { until: new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS }) : null;
+      return reader ? afterClosed(r, reader, { until: new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS, stopAt }) : null;
     }
     const which = r.close_of ? 'The copy was closed, but whether its stop-loss or take-profit' : `Your ${r.symbol} position was closed, but whether a stop-loss or take-profit RektBull placed on it`;
     return finish(`${which} is still resting couldn't be checked within ${EXITS_GIVE_UP_MS / 60000} minutes: cancel it on the Aster page if it is, or it could close ${couldClose(r)}.`);
@@ -1035,9 +1045,10 @@ async function retryCancels(r) {
   const { rows: [g] } = await db.query('SELECT * FROM aster_auto_grants WHERE id = $1', [r.grant_id]);
   const fresh = freshNames(await exitsOf(r)); // a retry's exit that may still arrive is cancelled again until it can't
   const until = new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS;
-  const h = await whileGrantOn(r.grant_id, alive => cancelExits(left.map(refOfName), r, g, `exits:${r.id}`.slice(0, 80), results, { fresh, before: inTime(until, alive) }));
+  const h = await whileGrantOn(r.grant_id, alive => cancelExits(left.map(refOfName), r, g, `exits:${r.id}`.slice(0, 80), results, { fresh, before: inTime(until, alive), stopAt }));
   if (h.ended) return giveUp();
-  if (h.out) return recordExits(r, results, null, false); // still resting: the next pass tries again
+  // Still resting, or not tried for want of time this pass (#268 review): the next pass tries again.
+  if (h.out || results.some(x => x.deferred?.length)) return recordExits(r, results, null, false);
   return finish(r.close_of ? 'The copy was closed, and its stop-loss and take-profit were cancelled after a delay.'
     : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay.`);
 }
@@ -1159,29 +1170,39 @@ async function exitsOf(row) {
  * A close read back as closing all it was for (a copy's, or a direct close's of the whole position): cancels the resting
  * exits it leaves (exitsOf), and records a warning when one can't be.
  */
-async function afterClosed(row, g, { until = Infinity } = {}) {
+async function afterClosed(row, g, { until = Infinity, stopAt = Date.now() + SWEEP_MS } = {}) {
   const recorded = await exitsOf(row);
   const purpose = `reconcile:${row.id}`;
+  const past = Array.isArray(row.result) ? row.result : [];
+  // What an earlier go of this sweep already found gone, or cancelled, isn't read again (#268 review).
+  const done = new Set(past.flatMap(x => [...(x.checked || []), ...(x.cancelled || [])]).map(String));
   const exits = [];
+  const checked = []; // read as no longer resting (and not still on its way): done
   const seen = new Set(); // one recorded twice (by client and Aster's order id) is cancelled once
-  const readsUntil = Date.now() + SWEEP_READS_MS;
+  let unread = false; // out of time before every exit was read: the rest next pass
   for (const x of recorded.filter(hasExitRef)) {
-    // Out of time for this pass: nothing is recorded, and the next pass sweeps again (its 30 minutes still count).
-    if (Date.now() > readsUntil) {
-      logger.warn('Aster close: its exits not all read back this pass', { intent: row.id });
-      return row;
-    }
-    // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const ref = exitRef(x);
+    if (done.has(exitName(ref))) continue;
+    if (Date.now() > stopAt) { unread = true; break; }
+    // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const st = await exitState(g, row.symbol, ref, purpose).catch(() => null);
     if (st?.orderId !== undefined && st?.orderId !== null) {
-      if (seen.has(String(st.orderId))) continue;
+      if (seen.has(String(st.orderId)) || done.has(String(st.orderId))) { checked.push(exitName(ref)); continue; }
       seen.add(String(st.orderId));
     }
     if (!st?.status || ['NEW', 'PARTIALLY_FILLED'].includes(st.status) || inFlight(x, st)) exits.push(ref); // one still being sent too
+    else checked.push(exitName(ref), ...(st.orderId !== undefined && st.orderId !== null ? [String(st.orderId)] : []));
   }
-  const results = [...(Array.isArray(row.result) ? row.result : []), { exit: true, swept: true }];
+  const results = [...past, ...(checked.length ? [{ exit: true, checked }] : [])];
+  // Swept once every exit was read, and each still resting was tried (not left for want of time).
+  const finished = () => !unread && !results.slice(past.length).some(x => x.deferred?.length);
   if (!exits.length) {
+    if (!finished()) {
+      logger.warn('Aster close: its exits not all read back this pass', { intent: row.id });
+      results.push({ exit: true, partial: true });
+      return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = COALESCE(exits_missing_since, now()) WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
+    }
+    results.push({ exit: true, swept: true });
     return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = NULL WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
   }
   const fresh = freshNames(recorded);
@@ -1197,7 +1218,7 @@ async function afterClosed(row, g, { until = Infinity } = {}) {
     // Sent only while the grant is still on, held until the cancels are: a revoke meanwhile waits (#264 review).
     let h;
     try {
-      h = await whileGrantOn(row.grant_id, alive => cancelExits(exits, row, g, purpose, results, { fresh, before: inTime(until, alive) }));
+      h = await whileGrantOn(row.grant_id, alive => cancelExits(exits, row, g, purpose, results, { fresh, before: inTime(until, alive), stopAt }));
     } catch (err) {
       results.push({ exit: true, not_cancelled: exits.map(exitName), error: err.message });
       warning = cancelLeftWarning(row);
@@ -1208,9 +1229,12 @@ async function afterClosed(row, g, { until = Infinity } = {}) {
       warning = cantCancel(row);
     } else if (h) warning = h.out;
   }
+  // Not finished for want of time: kept to sweep again next pass (its 30 minutes still count), with what's done recorded.
+  const more = retry && !finished();
+  results.push(more ? { exit: true, partial: true } : { exit: true, swept: true });
   const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2, error = CASE WHEN $3::text IS NULL THEN error ELSE concat_ws(' ', error, $3::text) END,
      exits_missing_since = CASE WHEN $4 THEN COALESCE(exits_missing_since, now()) END WHERE id = $1 RETURNING *`,
-    [row.id, JSON.stringify(results), warning, !!warning && retry]);
+    [row.id, JSON.stringify(results), warning, (!!warning && retry) || more]);
   return u;
 }
 
