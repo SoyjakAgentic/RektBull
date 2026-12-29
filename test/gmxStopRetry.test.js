@@ -905,3 +905,53 @@ test('#265 review 11: a stop-loss placed with its copy still open is read back o
     assert.equal(signer.signed.filter(x => x.kind === 'cancel').length, 0);
   } finally { reset5(); }
 });
+
+/* CodeRabbit's twelfth review of #265 (6540173245). */
+
+test('#265 review 12: two copies cut by hand once: only one placed stop-loss is cancelled, the other copy keeps its own', { skip }, async () => {
+  const { auto, db, chainState, node, squid, position, e30 } = T;
+  const { open: queued, stop } = await copyWithStop();
+  const open = await T.intent(queued.id);
+  const usd = BigInt(Math.round(Number(open.filled_usd)));
+  const KA = '0x' + 'f7'.repeat(32); const KB = '0x' + 'f8'.repeat(32);
+  try {
+    // A second copy (B) of the same size on the same position, its stop-loss placed.
+    const { rows: [b] } = await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, follow_id, status, exec_block, filled_usd, finished_at)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'open', size_usd, source, follow_id, 'done', exec_block, filled_usd, now() FROM gmx_auto_intents WHERE id = $1 RETURNING *`, [open.id]);
+    await db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, stop_loss_pct, source, follow_id, close_of, status, tx_hash, nonce, order_key, order_tx, exec_block, finished_at)
+       SELECT gen_random_uuid(), account_id, grant_id, market, is_long, 'stop', size_usd, 5, source, follow_id, $2, 'done', '0x' || repeat('d7', 32), 995, $3, '0x' || repeat('d7', 32), $4, now()
+         FROM gmx_auto_intents WHERE id = $1`, [open.id, b.id, KB, node.head]);
+    // Both copies' size held; then one copy's worth cut by hand (an order no row knows).
+    squid.changes.push({ id: 'by-hand-2', orderKey: '0x' + 'aa'.repeat(32), sizeDeltaUsd: String(usd * e30), block: node.head });
+    chainState.positions = [position({ sizeUsd: usd * e30 })];
+    T.mine({ key: KA, executed: false });
+    chainState.orders = [heldStop(KA), heldStop(KB)];
+    await auto.tick();
+    const cancels = await T.intents('cancel');
+    assert.equal(cancels.length, 1, 'the cut is one copy\'s: one stop-loss cancelled');
+    const stops = (await T.intents('stop')).filter(s => s.status === 'done');
+    assert.equal(stops.length, 2);
+    assert.ok(stops.every(s => s.position_checked_at), 'both read back');
+    const kept = stops.find(s => s.id !== cancels[0].close_of);
+    assert.equal(kept.charged, null, 'the other copy counted none of that cut');
+    assert.ok([stop.id, kept.id].includes(cancels[0].close_of));
+  } finally { squid.changes = squid.changes.filter(c => c.id !== 'by-hand-2'); reset5(); }
+});
+
+test('#265 review 12: a stop-loss adopted by its creation log, its receipt never served, is read back from that log\'s block', { skip }, async () => {
+  const { auto, db, chainState, node } = T;
+  const stop = await takenStop();
+  const KEY = '0x' + 'f9'.repeat(32);
+  try {
+    chainState.orders = [heldStop(KEY, stop)];
+    const at = node.head - 1; // the block createdIn put its log in
+    await db.query(`UPDATE gmx_auto_intents SET sent_at = now() - interval '20 minutes' WHERE id = $1`, [stop.id]);
+    await auto.tick();
+    const r = await T.intent(stop.id);
+    assert.deepEqual([r.status, r.order_key], ['done', KEY], r.error);
+    assert.equal(Number(r.exec_block), at, 'its creation log\'s block');
+    assert.ok(r.position_checked_at, 'read back against its copy without a receipt');
+  } finally { reset5(); }
+});

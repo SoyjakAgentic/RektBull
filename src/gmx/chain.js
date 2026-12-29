@@ -138,7 +138,7 @@ async function createdBy(account, key, { fromBlock, toBlock }) {
   if (!log) return null;
   const tx = await rpc.evmRpc(C.CHAIN, 'eth_getTransactionByHash', [log.transactionHash]);
   if (!tx) throw new Error('the transaction that created the order couldn\'t be read');
-  return { tx_hash: String(log.transactionHash).toLowerCase(), from: String(tx.from).toLowerCase(), nonce: Number(BigInt(tx.nonce)) };
+  return { tx_hash: String(log.transactionHash).toLowerCase(), from: String(tx.from).toLowerCase(), nonce: Number(BigInt(tx.nonce)), block: Number(BigInt(log.blockNumber)) };
 }
 
 /**

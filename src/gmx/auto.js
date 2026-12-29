@@ -632,13 +632,21 @@ async function leftOfCopy(row, g, { atLeast = 0 } = {}) {
     red.changes = red.changes.filter(c => !theirs.has(c.id));
   }
   // A reduction that isn't another copy's own order (by hand, a liquidation) is counted as copies' at most once in all:
-  // what other copies' closes already counted as theirs is left out here, or two copies would each take the same cut
-  // and close too little between them (and cancel their stop-losses with copied exposure still open).
+  // what other copies' closes, and the read-backs that cancelled their placed stop-losses (#265 review 12), already
+  // counted as theirs is left out here, or two copies would each take the same cut and close too little between them
+  // (and cancel their stop-losses with copied exposure still open). A copy's close and its stop-loss's read-back count
+  // the same cut as that copy's once: the larger of the two.
   const { rows: closes } = await db.query(
-    `SELECT charged FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind = 'close' AND close_of <> $4 AND charged IS NOT NULL`,
+    `SELECT close_of, charged FROM gmx_auto_intents WHERE account_id = $1 AND market = $2 AND is_long = $3 AND kind IN ('close', 'stop') AND close_of <> $4 AND charged IS NOT NULL`,
     [row.account_id, row.market, row.is_long, open.id]);
+  const byCopy = new Map();
+  for (const r of closes) {
+    const m = byCopy.get(r.close_of) || new Map();
+    for (const c of r.charged || []) m.set(c.key, Math.max(m.get(c.key) || 0, Number(c.usd)));
+    byCopy.set(r.close_of, m);
+  }
   const taken = new Map();
-  for (const r of closes) for (const c of r.charged || []) taken.set(c.key, (taken.get(c.key) || 0) + Number(c.usd));
+  for (const m of byCopy.values()) for (const [k, usd] of m) taken.set(k, (taken.get(k) || 0) + usd);
   let left = Number(open.filled_usd);
   const charged = [];
   for (const c of red.changes) {
@@ -1105,7 +1113,8 @@ async function takenNonce(row, g) {
       for (const o of lost) {
         let by;
         try { by = await chain.createdBy(g.wallet, o.key, { fromBlock: Math.max(0, at - back), toBlock: at }); } catch { return unsure(); }
-        if (by && by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, o.key, null, by.tx_hash);
+        // With the block its creation log is in: read back against its copy from there, with no receipt needed (#265 review 12).
+        if (by && by.from === lower(g.subaccount) && by.nonce === Number(row.nonce)) return placedStop(row, o.key, by.block, by.tx_hash);
         found.push(by);
       }
       // Another copy's that could own one (can't tell which), or one whose creation log isn't found (no proof it isn't
@@ -1186,9 +1195,11 @@ async function checkPlaced(row) {
   const c = await leftOfCopy(row, g, { atLeast: Number(block) });
   if (c.wait) return { id: row.id, status: 'unchecked', why: c.wait };
   if (c.none || c.twin === 'done') {
+    // What it counted as the copy's kept with the cancel, in one write, so no other copy counts that cut too and cancels
+    // its own stop-loss with copied exposure still open (#265 review 12).
     await db.tx(async q => {
       await cancelStopOf({ id: row.close_of }, q);
-      await q.query('UPDATE gmx_auto_intents SET position_checked_at = now() WHERE id = $1', [row.id]);
+      await q.query('UPDATE gmx_auto_intents SET position_checked_at = now(), charged = $2 WHERE id = $1', [row.id, JSON.stringify(c.charged || [])]);
     });
     return { id: row.id, status: 'cancelling', why: c.none };
   }

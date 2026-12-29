@@ -253,7 +253,9 @@ by the signing service, which builds every transaction itself from what the trad
   position in the seconds between (by hand, or on another site) rests on the new one, at the copy's size, until the
   trade service's next read finds the copy closed and cancels it (a fill before that is the one gap left): each placed
   stop-loss is read back against its copy once, at its own block at least, on the pass it's recorded and each pass after
-  until a read can tell, and with nothing of the copy left its cancel is queued (#265 review 11);
+  until a read can tell, and with nothing of the copy left its cancel is queued, with what that read counted as the
+  copy's kept as a close keeps it, so no other copy counts the same cut and cancels its own (#265 review 11, review 12);
+  one adopted by its creation log is read from that log's block, with no receipt needed (#265 review 12);
 - a **cancel** of one of the account's open automatic stop-losses (never the user's own; the order is looked for page
   by page until found), and only one that a stop-loss this service signed for that account created (with any of its keys for it, so a grant that replaced another cancels its
   predecessor's): the cancel names that transaction (`order_tx`), which must be one of its own signatures and whose
@@ -398,7 +400,8 @@ loses none):
   position read at a block before the copy executed, a node behind the one that gave its receipt, waits too), but not the account's other automatic copies'
   closes and stop-losses, told apart by their GMX order keys (while one is still being placed, it waits), and never more
   than the position. A reduction that isn't a copy's own order counts against copies at most once in all: each close
-  records how much of each decrease (by its order key) it counted as its copy's, and no other copy counts that again
+  (and each read-back that cancelled a placed stop-loss) records how much of each decrease (by its order key) it counted
+  as its copy's, and no other copy counts that again
   (so two copies cut by hand once never each take the whole cut and leave copied exposure open). Then the copy's
   stop-loss is **cancelled** if GMX still holds it, and a stop-loss still being placed when its copy closed is cancelled
   as soon as it's recorded. A copy has one close: another close of it already on its way (or done) leaves a second
