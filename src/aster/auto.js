@@ -770,7 +770,7 @@ async function restoreExits() {
     if (Date.now() > stopAt) break; // the rest next pass
     try {
       // Protective, as closes are: what it reads and sends only protects a position (#264 review).
-      await usage.protective(() => (r.side === 'close' ? retryCancels(r, { stopAt }) : restoreExitsOf(r)));
+      await usage.protective(() => (r.side === 'close' ? retryCancels(r, { stopAt }) : restoreExitsOf(r, { stopAt })));
     } catch (err) {
       logger.warn('automatic Aster exits not restored yet', { intent: r.id, error: err.message });
     }
@@ -798,12 +798,16 @@ const whileGrantOn = (grantId, fn) => db.holdTx(async (c, alive) => {
   return { out: await fn(alive) }; // fn calls alive again just before each request it sends
 });
 
-async function restoreExitsOf(r) {
+async function restoreExitsOf(r, { stopAt = Infinity } = {}) {
   const past = Array.isArray(r.result) ? r.result : [];
   const results = [];
   const finish = message => recordExits(r, results, message, true);
   const due = missingExits(r, past);
   if (!due.length) return finish(null);
+  // Within the pass's recovery time (#268 review 3): checked before each stage of reads or sends, and past it nothing
+  // more is started; what's done is kept, and the rest waits for the next pass (its 30 minutes still count).
+  const late = () => Date.now() > stopAt;
+  if (late()) return null;
   const purpose = `exits:${r.id}`.slice(0, 80);
   const left = (types, why) => `The position opened, but its ${exitNames(types)} couldn't be placed: ${String(why).replace(/\.+$/, '')}. Set ${types.length > 1 ? 'them' : 'it'} on the Aster page.`;
   // Stopping here hands the exits back to the user: first, one sent before whose answer was lost is looked for by its
@@ -823,6 +827,8 @@ async function restoreExitsOf(r) {
   };
   const reader = await readerFor(r.grant_id);
   const handBack = async (say, kept = []) => { // kept: notes of exits placed this pass, said first (#264 review 6)
+    // Out of time: the user is told next pass, keeping what was placed this pass (#268 review 3).
+    if (late()) return recordExits(r, results, kept.length ? kept.join(' ') : null, false);
     const live = []; const unread = [];
     // Those placed this pass are known placed: the caller's notes say so (kept), never "though the answer was lost".
     const placedHere = due.filter(t => results.some(y => y.exit === t && y.orderId && !y.read_back));
@@ -890,6 +896,7 @@ async function restoreExitsOf(r) {
   // expired or rejected isn't sent again under the same id: the user is told.
   const missing = [];
   const cids = {};
+  if (late()) return null;
   for (const type of due) {
     const st = await readExit(g, type); // can't be read: next pass
     // A retry recorded under ATTEMPT_SETTLE_MS ago that Aster doesn't show may still be on its way (a service that
@@ -918,6 +925,7 @@ async function restoreExitsOf(r) {
   // never left with the note that it's being placed (#264 review 8).
   const dust = (x, how = '') => (x.length ? `What's left of the copy${how} is less than Aster's smallest ${r.symbol} order (${m.step}), so its ${exitNames(x)} couldn't be placed for it: close it on the Aster page if you don't want it held.` : null);
   if (placeNow.length && !(Number(qty) > 0)) notes.push(dust(placeNow, ` (${Math.min(opened - closed - byExits, Math.abs(amt))})`));
+  if (late()) return null;
   if (placeNow.length && Number(qty) > 0) {
     // Each new client order id is recorded before it's sent, so if the service stops before the answer is recorded, the
     // next pass reads it back (and a copy's close cancels it) rather than taking it for one never sent (#264 review).
@@ -959,6 +967,7 @@ async function restoreExitsOf(r) {
           return Number(q) > 0 ? q : { dust: true }; // some left, under the lot size (#264 review 8)
         });
         for (const type of placeNow) {
+          if (late()) return { late: true }; // the rest next pass (#268 review 3)
           const changed = await same();
           if (changed) return { ...changed, after: results.some(y => y.orderId && !y.read_back) };
           const q = await sized();
@@ -970,6 +979,7 @@ async function restoreExitsOf(r) {
         return {};
       });
       if (h.ended) return handBack(x => left(x, 'automatic trading ended for this account first'));
+      if (h.out.late) return recordExits(r, results, placedNotes.length ? placedNotes.join(' ') : null, false);
       // Changed after one exit was placed this pass: that one stays (reduce-only), and the user is told to check it.
       const changedNote = h.out.after ? [...placedNotes, `Its ${exitNames(placeNow.filter(t => results.some(y => y.exit === t && y.orderId && !y.read_back)))} was placed, but the position changed while the rest was being placed: check on the Aster page that it still matches what you hold, and cancel it if not.`] : [];
       if (h.out.gone) return handBack(x => `The position was closed before its ${exitNames(x)} was placed: none is needed now.`, changedNote);

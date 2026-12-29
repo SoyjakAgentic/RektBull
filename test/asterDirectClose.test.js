@@ -277,3 +277,28 @@ test('#268 review 2: a pass\'s recovery takes on no more rows once it\'s out of 
   assert.ok((await row(s, c1.id)).result.some(x => x.swept) && (await row(s, c2.id)).result.some(x => x.swept));
   assert.deepEqual(await statuses(s, eth.id, btc.id), ['CANCELED', 'CANCELED']);
 });
+
+test('#268 review 3: restoring an open\'s exits starts nothing past the pass\'s recovery time, and finishes next pass', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  s.exitDown = true; // its stop-loss and take-profit not taken, no answer
+  const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  s.exitDown = false;
+  assert.ok((await row(s, i.id)).exits_missing_since, 'marked for the next passes');
+  await due(s, i.id);
+  const exitPosts = (from = 0) => s.sent.slice(from).filter(x => x.path === '/fapi/v3/order' && x.method === 'POST' && x.p.type !== 'LIMIT');
+  let from = s.sent.length;
+  const restore = slowReads(t, s, 35000);
+  await auto.restoreExits(); // the first read uses all of recovery's time
+  assert.equal(exitPosts(from).length, 0, 'no exit sent past the pass\'s time');
+  let r = await row(s, i.id);
+  assert.ok(r.exits_missing_since, 'still to be restored');
+  assert.doesNotMatch(r.error || '', /couldn't be placed|placed after a delay/, 'nothing told yet');
+  restore();
+  from = s.sent.length;
+  await auto.restoreExits();
+  r = await row(s, i.id);
+  assert.equal(r.exits_missing_since, null);
+  assert.equal(exitPosts(from).length, 2, 'both placed next pass');
+  assert.match(r.error, /placed after a delay/);
+});
