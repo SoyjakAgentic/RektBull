@@ -439,7 +439,13 @@ async function copyClose(f, p, lease = UNFENCED) {
       { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent,
         inTx: fenced(lease, (c, row) => closedBy(c, t, 'close_intent', row.id, 'Closed when the trader closed.')) });
   } catch (err) {
-    if (!(err instanceof auto.AutoRefused)) throw err;
+    if (!(err instanceof auto.AutoRefused)) {
+      // Not a refusal (a read or the database, for now): the trader's close is seen again next read and copied then
+      // (watch keeps it out of the snapshot, HL2-3); the user sees why it's still open meanwhile.
+      await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1 AND status = 'open'`, [t.id, `The trader closed, but the close couldn't be queued yet (${String(err.message).replace(/\.+$/, '')}): RektBull tries again on its next read of the trader.`])
+        .catch(e => logger.warn('copy: why its close waits not recorded', { copy: t.id, error: e.message }));
+      throw err;
+    }
     // The copy stays open with its stop-loss; the user is told to close it.
     await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1`, [t.id, `The trader closed, but the close couldn't be queued: ${err.message} Close it on the Perps page.`]);
   }
@@ -466,6 +472,10 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
   const covered = new Set(l?.read_dexes || []);
   const readNow = new Set(now.dexes);
   const kept = prev.filter(p => dexOf(p.coin) && !readNow.has(dexOf(p.coin)));
+  // A trader's close whose copy couldn't be queued for some follower (an error, not a refusal): that position is kept in
+  // the snapshot as it was, so the next read sees the close again and copies it then (HL2-3). Copying a close twice
+  // closes nothing twice: a copy already closed isn't found open again.
+  const unsure = new Set();
   if (l?.read_at) {
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
@@ -489,7 +499,7 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
         const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen, copyClose };
         // A lapsed lease ends the read (readLease): nothing more is copied or saved.
         const failed = what => err => { if (err instanceof readLease.LeaseLost) throw err; logger.error(`copy ${what} failed`, { follow: f.id, error: err.message }); };
-        for (const p of closed) await into.copyClose(f, p, lease).catch(failed(`close in ${p.coin}`));
+        for (const p of closed) await into.copyClose(f, p, lease).catch(err => { failed(`close in ${p.coin}`)(err); unsure.add(p.coin); });
         // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
         // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
         const held = new Set(f.baseline || []);
@@ -517,7 +527,7 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
   await db.tx(async c => {
     await lease.fence(c); // a read whose lease lapsed never overwrites the snapshot another read may have saved
-    await saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]);
+    await saveSnapshot(c, leader, [...now.filter(p => !unsure.has(p.coin)), ...kept, ...prev.filter(p => unsure.has(p.coin))], [...new Set([...now.dexes, ...covered])]);
     // A follow's starting positions are in the snapshot now, held or not, where this read, started after the follow,
     // covered them: they're dropped from its baseline, so a later reopen there is copied. Those on a dex this read couldn't
     // cover stay until one does; a read started before the follow (saved after it) drops nothing.

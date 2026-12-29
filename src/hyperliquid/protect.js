@@ -222,13 +222,18 @@ async function save(account, r) {
   return r;
 }
 
-/** A live proposal of this account's, for the relay; null when there's none (unknown, someone else's, used or expired). */
-async function live(accountId, id) {
+/**
+ * Claims a live proposal of this account's for one request, in one write (HL2-4): two requests naming it at once (a
+ * double tap, two tabs) can't both pass, so its fee is carried once. null when there's none to claim (unknown, someone
+ * else's, used, claimed or expired). release() gives it back when the request is refused before anything was placed.
+ */
+async function claim(accountId, id) {
   if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) return null;
-  const { rows } = await db.query('SELECT id, asset, coin, kind, orders, fee_tenths_bps FROM hl_proposals WHERE id = $1 AND account_id = $2 AND expires_at > now() AND acted_at IS NULL', [id, accountId]);
+  const { rows } = await db.query(`UPDATE hl_proposals SET acted_at = now() WHERE id = $1 AND account_id = $2 AND expires_at > now() AND acted_at IS NULL
+     RETURNING id, asset, coin, kind, orders, fee_tenths_bps`, [id, accountId]);
   return rows[0] || null;
 }
-const acted = id => db.query('UPDATE hl_proposals SET acted_at = now() WHERE id = $1', [id]);
+const release = id => db.query('UPDATE hl_proposals SET acted_at = NULL WHERE id = $1', [id]);
 
 /* ── market alerts ── */
 
@@ -286,4 +291,4 @@ async function marketAlerts({ ms = 3000 } = {}) {
   return { as_of: new Date().toISOString(), network: hl.network(), rules: MARKET_RULES, markets: list.length, oi_history: rows.length > 0, alerts };
 }
 
-module.exports = { RULES, MARKET_RULES, proposalBuilder, moves, stopsFor, liqDistance, forPosition, review, save, live, acted, snapshot, marketAlerts };
+module.exports = { RULES, MARKET_RULES, proposalBuilder, moves, stopsFor, liqDistance, forPosition, review, save, claim, release, snapshot, marketAlerts };

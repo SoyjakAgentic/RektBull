@@ -131,7 +131,7 @@ const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); retur
  * refuses. signer: the grant's key (agentKeys.signerFor), { key_id } or { key_version }; this service never signs with
  * it. A key the signing service finds shredded or disabled ends the grant, as agentKeys.signerFor's refusal does.
  */
-async function signed(action, intent, g, signer) {
+async function signed(action, intent, g, signer, { held = false } = {}) {
   // The grant's terms as they are now, not as they were read before the checks: new terms are written to the grant
   // before they're sent to the signing service, so an open or leverage change checked against older ones is never sent.
   const { rows: [now] } = await db.query(`SELECT (terms->>'issuedAt')::bigint AS issued_at FROM hl_auto_grants WHERE id = $1`, [g.id]);
@@ -148,8 +148,11 @@ async function signed(action, intent, g, signer) {
     });
     return payload;
   } catch (err) {
-    if (err instanceof signerClient.SignerRefused && err.code === 'agent_key_disabled') await endGrant(g, err.message.replace(/\.$/, ''));
-    if (err instanceof signerClient.SignerRefused) throw new AutoRefused(`RektBull's signing service refused it: ${err.message}`, err.status === 409 ? 409 : 422, err.code);
+    // Under the grant's hold (withGrantHeld), the grant is ended once the hold is let go: ended here, its update would
+    // wait for the hold this waits inside (HL2-2).
+    const endWhy = err instanceof signerClient.SignerRefused && err.code === 'agent_key_disabled' ? err.message.replace(/\.$/, '') : null;
+    if (endWhy && !held) await endGrant(g, endWhy);
+    if (err instanceof signerClient.SignerRefused) throw Object.assign(new AutoRefused(`RektBull's signing service refused it: ${err.message}`, err.status === 409 ? 409 : 422, err.code), held && endWhy ? { endGrantWhy: endWhy } : {});
     throw err;
   }
 }
@@ -378,9 +381,11 @@ async function queue(account, input, { source = 'user', reason = null, followId 
   const side = input?.side;
   if (!['long', 'short', 'close'].includes(side)) no('side must be long, short or close.', 400, 'bad_request');
   if (side !== 'close' && g.markets && !g.markets.includes(coin)) no(`Your grant only covers ${g.markets.join(', ')}.`, 422, 'market_not_allowed');
-  const m = await markets.market(coin);
   let size = null; let lev = null; let sl = null; let tp = null;
   if (side !== 'close') {
+    // Read only for an open: a close needs nothing of the market here, so a market read that fails never keeps one from
+    // being queued (HL2-3).
+    const m = await markets.market(coin);
     if (!g.terms) no('Sign your automatic-trading terms on the Perps page first (once): RektBull\'s signing service checks every order against them.', 409, 'no_terms');
     const q = rules.quick(m);
     if (q.closed) no(`Automatic trading doesn't open positions in ${coin}: ${q.closed}.`, 422, 'market_not_deep');
@@ -635,7 +640,7 @@ async function settle(r, { neverPlacedAfterMs }) {
   const note = due ? ` It filled; ${EXITS_PENDING.charAt(0).toLowerCase()}${EXITS_PENDING.slice(1)}` : '';
   // A copy's close that filled in full: its copy's exits are to be cancelled (afterCopyClosed, below). That's recorded
   // with the close itself, so the next passes (retryCancels) look for them and cancel them if the service stops first.
-  const closed = !!r.close_of && filledSz > 0 && Number(o.sz) === 0;
+  const closed = (!!r.close_of || !!coversOf(r.result)) && filledSz > 0 && Number(o.sz) === 0; // a direct close's too (HL2-1)
   const recorded = [{ reconciled: true, status: st.order.status, filled: filledSz > 0, size: filledSz, avg_px: avgPx, oid: o.oid }];
   if (closed) recorded.push({ exit: true, not_cancelled: [], recheck: true, close_cleanup: true });
   // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
@@ -684,7 +689,7 @@ async function failClosed(intent, message, wallet) {
 
 /** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
 async function afterCopyClosed(row, wallet) {
-  const { rows: [open] } = await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [row.close_of]);
+  const { rows: [open] } = row.close_of ? await db.query('SELECT * FROM hl_auto_intents WHERE id = $1', [row.close_of]) : { rows: [] };
   const exits = [];
   for (const x of (Array.isArray(open?.result) ? open.result : []).filter(e => e.exit && e.oid)) {
     // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
@@ -697,10 +702,11 @@ async function afterCopyClosed(row, wallet) {
   const pending = recheckDue(row.result);
   try {
     if (open) for (const { oid, st } of await unrecordedExits(open, wallet)) if (st.order.status === 'open') exits.push(oid);
+    if (!row.close_of) exits.push(...await directExits(row, wallet)); // a direct close's (HL2-1)
     if (pending) results.push({ exit: true, rechecked: true });
   } catch (err) { // looked for again by the next passes (retryCancels), and cancelled if it rests
     results.push({ exit: true, not_cancelled: [], recheck: true, error: err.message });
-    warning = cancelLeftWarning(row.coin);
+    warning = cancelLeftWarning(row.coin, !row.close_of);
   }
   if (!exits.length && !results.length) return row;
   if (exits.length) {
@@ -720,7 +726,7 @@ async function afterCopyClosed(row, wallet) {
       warning = (await cancelExits(exits, m.asset, row, g, signer, results)) || warning;
     } catch (err) {
       results.push({ exit: true, not_cancelled: exits, error: err.message });
-      warning = cancelLeftWarning(row.coin);
+      warning = cancelLeftWarning(row.coin, !row.close_of);
     }
   }
   // A read-back's note that the cancel is under way (settle) gives way to how it went.
@@ -877,6 +883,37 @@ async function unrecordedExits(open, wallet) {
   }
   return out;
 }
+/** What a direct close covers (HL2-1): { side, size, before } recorded on it before it's sent, or null. */
+const coversOf = result => (Array.isArray(result) ? result : []).find(x => x.exit && x.covers)?.covers || null;
+
+/**
+ * A direct close's leftovers (HL2-1): the stop-losses and take-profits still resting of the automatic opens it closed,
+ * the user's own and the ones RektBull decided (copies' too), on that coin and side, filled before the position it
+ * closed was read, for the same wallet. Placed at those opens' sizes and prices and reduce-only, left resting they
+ * could close part of a position the user opens later. Read from Hyperliquid's open orders, once: those recorded by
+ * order id, and any placed with its answer lost by its client id. [oid]. Throws when they can't be read: never taken
+ * as "none there".
+ */
+async function directExits(close, wallet) {
+  const covers = coversOf(close.result);
+  if (!covers) return [];
+  const { rows: opens } = await db.query(
+    `SELECT i.* FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
+     WHERE i.account_id = $1 AND i.coin = $2 AND i.side = $3 AND i.status = 'done' AND g.wallet = $4
+       AND i.finished_at < $5::timestamptz AND i.finished_at > $5::timestamptz - interval '60 days'
+     ORDER BY i.finished_at DESC LIMIT 200`, [close.account_id, close.coin, covers.side, wallet, covers.before]);
+  const oids = new Set(); const cloids = new Set();
+  for (const o of opens) {
+    for (const x of (Array.isArray(o.result) ? o.result : []).filter(e => e.exit && e.oid)) oids.add(Number(x.oid));
+    for (const k of EXIT_KINDS(o)) cloids.add(exitCloid(o, k).toLowerCase());
+  }
+  if (!oids.size && !cloids.size) return [];
+  const dex = rules.parts(close.coin).dex;
+  const open = await hl.info({ type: 'frontendOpenOrders', user: wallet, ...(dex ? { dex } : {}) }, { ttl: 0 });
+  if (!Array.isArray(open)) throw new Error('your open orders couldn\'t be read from Hyperliquid');
+  return [...new Set(open.filter(o => oids.has(Number(o.oid)) || (o.cloid && cloids.has(String(o.cloid).toLowerCase()))).map(o => Number(o.oid)))];
+}
+
 const EXITS_PENDING = 'Its stop-loss or take-profit isn\'t placed yet: RektBull is placing it, and says so here if it can\'t.';
 const EXIT_NAME = { sl: 'stop-loss', tp: 'take-profit' };
 const names = kinds => kinds.map(k => EXIT_NAME[k]).join(' and ');
@@ -1066,7 +1103,7 @@ async function retryCancels(r) {
   const record = (done, message) => recordExits(r, results, message, done);
   const finish = message => record(true, message);
   // Stopping without having cancelled them: a read-back's note that the cancel was under way becomes the warning.
-  const giveUp = () => finish(swapPending(r, cancelLeftWarning(r.coin)));
+  const giveUp = () => finish(swapPending(r, cancelLeftWarning(r.coin, !r.close_of)));
   const done = new Set(past.flatMap(x => x.cancelled || []).map(Number));
   const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(Number))].filter(o => !done.has(o));
   const recheck = recheckDue(past);
@@ -1099,6 +1136,7 @@ async function retryCancels(r) {
       if ((!st?.order || st.order.status === 'open') && !done.has(Number(x.oid)) && !left.includes(Number(x.oid))) left.push(Number(x.oid));
     }
     if (open) for (const { oid, st } of await unrecordedExits(open, g.wallet)) if (st.order.status === 'open' && !done.has(oid) && !left.includes(oid)) left.push(oid);
+    if (!r.close_of) for (const oid of await directExits(r, g.wallet)) if (!done.has(oid) && !left.includes(oid)) left.push(oid); // HL2-1
     results.push({ exit: true, rechecked: true });
   }
   if (left.length) {
@@ -1106,11 +1144,32 @@ async function retryCancels(r) {
     const w = await cancelExits(left, m.asset, r, g, signer, results);
     if (w) return record(false, swapPending(r, w)); // still resting: the next pass tries again, the user told
   }
-  const warned = cancelLeftWarning(r.coin);
+  const warned = cancelLeftWarning(r.coin, !r.close_of);
   return finish(String(r.error || '').includes(warned)
-    ? r.error.replace(warned, 'The copy was closed; its stop-loss and take-profit were cancelled after a delay.')
+    ? r.error.replace(warned, r.close_of ? 'The copy was closed; its stop-loss and take-profit were cancelled after a delay.'
+      : `Your ${r.coin} position was closed; the stop-losses and take-profits RektBull placed on it were cancelled after a delay.`)
     : swapPending(r, 'Its stop-loss and take-profit were cancelled.'));
 }
+
+/**
+ * Runs fn(alive) once the grant (and the copy's follow), read again now and held FOR SHARE until fn returns, still let
+ * this opening go ahead (HL2-2, as Aster's withGrantHeld): a revoke, a follow stopped or a wallet change that lands
+ * meanwhile waits for that one opening, and nothing is signed once it has. fn writes nothing to the grant or the follow
+ * (it would wait for its own hold). { refused } or { out }.
+ */
+const withGrantHeld = (g, intent, fn) => db.holdTx(async (c, alive) => { // from the hold pool: see db.holdTx
+  // The grant first, then the follow: the order a wallet change ends them in (auth/walletChange.js), so the two never
+  // wait for each other.
+  const { rows: [now] } = await c.query('SELECT status, valid_until FROM hl_auto_grants WHERE id = $1 FOR SHARE', [g.id]);
+  if (intent.follow_id) {
+    const { rows: [f] } = await c.query('SELECT status FROM hl_copy_follows WHERE id = $1 FOR SHARE', [intent.follow_id]);
+    if (f?.status !== 'active') return { refused: 'Not opened: you stopped copying this trader. Nothing was sent.' };
+  }
+  if (!now || now.status !== 'active' || new Date(now.valid_until).getTime() < Date.now() + 30000) {
+    return { refused: 'Not opened: automatic trading was stopped or ended before this was sent. Nothing was sent.' };
+  }
+  return { out: await fn(alive) };
+});
 
 /** Signs and sends one queued order. Every check is made again against the market as it is now. */
 async function execute(row) {
@@ -1144,6 +1203,7 @@ async function execute(row) {
     const mark = m.mark_px;
     if (!(mark > 0) || !(m.oracle_px > 0)) return fail(intent, `Hyperliquid shows no mark or oracle price for ${intent.coin} right now. Nothing was sent.`);
     if (Math.abs(mark - m.oracle_px) / m.oracle_px > band()) return fail(intent, `${intent.coin}'s mark price (${mark}) and oracle price (${m.oracle_px}) are more than ${band() * 100}% apart, so the market may be off. Nothing was sent.`);
+    const readAt = new Date(); // a direct close covers the automatic opens recorded as filled before this read (HL2-1)
     const acct = await markets.account(g.wallet, { ms: 0 });
     if (acct.positions_error) return fail(intent, `${acct.positions_error}. Nothing was sent.`);
     // A HIP-3 market's positions are on its own dex: that dex must have been read, or a position there would look absent.
@@ -1183,6 +1243,15 @@ async function execute(row) {
         exits = c.exits;
       }
       const sz = H.formatSize(size, m.sz_decimals);
+      if (!intent.close_of && Number(sz) > 0) {
+        // A direct close, of the whole position (HL2-1): once it closes all of it, the stop-losses and take-profits of the
+        // automatic opens it closed are cancelled, as a copy's close cancels its copy's. What it covers is recorded before
+        // it's sent, so a lost answer, or a stop while sending, still leaves it to the read-back (settle). A close is
+        // never held up by that write: one that fails is logged, and the close goes on.
+        results.push({ exit: true, covers: { side: pos.side, size: Number(sz), before: readAt.toISOString() } });
+        await db.query(`UPDATE hl_auto_intents SET result = $2 WHERE id = $1 AND status = 'sending'`, [intent.id, JSON.stringify(results)])
+          .catch(err => logger.warn('direct perps close: what it covers not recorded before sending', { intent: intent.id, error: err.message }));
+      }
       if (!(Number(sz) > 0)) return fail(intent, `What copying opened in ${intent.coin} is smaller than Hyperliquid's smallest order. Nothing was sent.`);
       const isBuy = pos.side === 'short';
       const order = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: true, tif: 'Ioc', cloid: cloidOf(intent) });
@@ -1202,6 +1271,17 @@ async function execute(row) {
         rest = `Hyperliquid closed ${closed} of the copy's ${sz} ${intent.coin}`;
       } else if (exits.length) {
         warning = await cancelExits(exits, m.asset, intent, g, signer, results);
+      } else if (!intent.close_of && closed >= Number(sz) * (1 - 1e-9)) {
+        // The whole position closed directly: what it left resting is cancelled now; what can't be read or cancelled is
+        // left to the next passes (retryCancels), the user told. Only part closed: they stay, protecting what's left.
+        let left;
+        try {
+          left = await directExits({ ...intent, result: results }, g.wallet);
+        } catch (err) {
+          results.push({ exit: true, not_cancelled: [], recheck: true, error: err.message });
+          warning = cancelLeftWarning(intent.coin, true);
+        }
+        if (left?.length) warning = await cancelExits(left, m.asset, intent, g, signer, results);
       }
     } else {
       // Only under the terms the signing service has: the user's latest, delivered (it refuses anything else too).
@@ -1236,10 +1316,6 @@ async function execute(row) {
             : `RektBull's ${H.feeRate(b.f)} fee isn't approved on this account${ap.builder_fee?.error ? ` (${ap.builder_fee.error})` : ''}. Approve it on the Perps page. Nothing was sent.`);
         }
       }
-      if (!pos) {
-        const lev = H.updateLeverageAction({ asset: m.asset, isCross: false, leverage: intent.leverage });
-        await send(await signed(lev, intent, g, signer));
-      }
       // At most the book's share (HL_AUTO_BOOK_SHARE_PCT of what it would close into, within the band): sized down, with why.
       let sizeUsd = Number(intent.size_usd);
       if (sizeUsd > a.cap_usd) {
@@ -1250,13 +1326,34 @@ async function execute(row) {
       const sz = H.formatSize(sizeUsd / mark, m.sz_decimals);
       if (!(Number(sz) > 0)) return fail(intent, `$${sizeUsd} is less than the smallest ${intent.coin} order. Nothing was sent.`);
       const entry = H.orderWire({ asset: m.asset, isBuy, px: H.slippagePrice(mark, isBuy, band(), m.sz_decimals), sz, reduceOnly: false, tif: 'Ioc', cloid: cloidOf(intent) });
-      const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g, signer);
-      inFlight = true;
-      const filled = await send(entryAction);
-      inFlight = false;
-      sent = true;
-      results.push(...filled);
-      const f = filled.find(x => x.filled);
+      // The last read of the grant and the copy's follow, held (FOR SHARE) until the leverage change and the open are
+      // answered (HL2-2, as on Aster): a stop of automatic trading, a follow stopped or a wallet change that lands
+      // meanwhile waits for this one opening, and nothing is signed once it has. Each signature is asked for only while
+      // the hold is still alive (a hold lost may mean a stop went through). The open's exits, which only protect it, are
+      // placed after, whatever happens meanwhile.
+      let h;
+      try {
+        h = await withGrantHeld(g, intent, async alive => {
+          if (!pos) {
+            await alive();
+            const lev = H.updateLeverageAction({ asset: m.asset, isCross: false, leverage: intent.leverage });
+            await send(await signed(lev, intent, g, signer, { held: true }));
+          }
+          await alive();
+          const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g, signer, { held: true });
+          inFlight = true;
+          const filled = await send(entryAction);
+          inFlight = false;
+          sent = true;
+          results.push(...filled);
+          return filled.find(x => x.filled);
+        });
+      } catch (err) {
+        if (err.endGrantWhy) await endGrant(g, err.endGrantWhy); // the hold let go: see signed()
+        throw err;
+      }
+      if (h.refused) return fail(intent, h.refused);
+      const f = h.out;
       if (f && EXIT_KINDS(intent).length) {
         // The stop and the take-profit: reduce-only, so they can only close what was opened. What isn't placed now is
         // placed by the next passes (restoreExits), which read back by client id what was.
@@ -1331,9 +1428,11 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
     results.push({ exit: true, not_cancelled: oids, error: err.message });
     logger.error('copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, error: err.message });
   }
-  return cancelLeftWarning(intent.coin);
+  return cancelLeftWarning(intent.coin, !intent.close_of);
 }
-const cancelLeftWarning = coin => `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+const cancelLeftWarning = (coin, direct = false) => (direct
+  ? `Your ${coin} position was closed, but a stop-loss or take-profit RektBull placed on it couldn't be cancelled: cancel it on the Perps page, or it could close part of a ${coin} position you open later. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`
+  : `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`);
 // Recorded with a copy's close read back as filled, until its exits' cancel has gone through (or not): see settle().
 const cancelPending = coin => `Its stop-loss and take-profit are being cancelled: if this note stays, cancel them on the Perps page, or they could close part of your own ${coin} position.`;
 /** The row's error with that note replaced by `to`; null when it has none. */

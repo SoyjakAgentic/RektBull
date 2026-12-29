@@ -115,7 +115,8 @@ router.get('/v1/hyperliquid/approvals', requireEvmWallet, refusal(async (req, re
 router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, res) => {
   let proposal = null;
   if (req.body?.proposal_id !== undefined) {
-    proposal = await protect.live(req.account.id, req.body.proposal_id);
+    // Claimed for this request alone (HL2-4): a second request naming it meanwhile finds it used.
+    proposal = await protect.claim(req.account.id, req.body.proposal_id);
     if (!proposal) throw new relay.RelayRefused('This proposal has expired or was already used. Proposals are good for 10 minutes: refresh for one made from the prices now.', 409, 'proposal_expired');
   }
   // The HIP-3 dexes orders may name (read only when the request names one: most don't).
@@ -136,8 +137,12 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
         return require('../admin/services').refuseIfPaused('perps'); // paused: nothing new opens; closing still works
       }
     },
+  }).catch(async err => {
+    // Refused before anything was placed (the relay's rules, or Hyperliquid refusing the whole action): the proposal is
+    // given back, so the user can act on it again. Any other error (no answer) may have placed it, so it stays used.
+    if (proposal && err instanceof relay.RelayRefused) await protect.release(proposal.id).catch(() => {});
+    throw err;
   });
-  if (proposal) await protect.acted(proposal.id);
   // RektBull Points: a rebate of the builder fee on what filled (Hyperliquid's own answer, not the page's), only when the
   // order was signed for this account's own Hyperliquid account (its wallet, or an agent it approved).
   const b = req.body?.action?.builder;
