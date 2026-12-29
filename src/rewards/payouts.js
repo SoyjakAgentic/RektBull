@@ -47,7 +47,7 @@ const setSigners = s => { signers = { ...signers, ...s }; };
 
 /** Whether an asset can be paid now: its KMS key and expected address are set. */
 function configured(asset) {
-  const a = ASSETS[asset];
+  const a = Object.hasOwn(ASSETS, asset) ? ASSETS[asset] : null; // never a name from Object's prototype (PO-2)
   if (!a) return false;
   return a.kind === 'solana'
     ? !!(signers.solana || (env.kmsSolanaPayoutKeyVersion && env.payoutWalletSolana))
@@ -177,6 +177,9 @@ async function withinEarned(w) {
 }
 
 /** Sends one queued withdrawal, or leaves it queued saying why. */
+/** The owner's pause, read again just before each payout is signed: one made while a pass runs stops the rest (PO-4). */
+const pausedNow = () => require('../admin/services').isPaused('referral_payouts');
+
 async function send(w) {
   const a = ASSETS[w.asset];
   if (!configured(w.asset)) return note(w.id, `waiting: ${a.label} payouts aren't set up yet`, RETRY_MINUTES);
@@ -194,7 +197,8 @@ async function send(w) {
   const settings = require('../admin/settings');
   let blocked = false;
   for (const x of [w.to_address, acct?.wallet, acct?.solana_wallet].filter(Boolean)) {
-    if (await settings.read(`blocked:${String(x).toLowerCase()}`).catch(() => null)) blocked = true;
+    // An error here stops the send (tick() tries it again in 2 minutes): a block that can't be read isn't taken as none (PO-5).
+    if (await settings.read(`blocked:${String(x).toLowerCase()}`)) blocked = true;
   }
   if (!current || (a.kind === 'solana' ? current !== w.to_address : current.toLowerCase() !== String(w.to_address).toLowerCase()) || blocked) {
     await db.query(`UPDATE referral_withdrawals SET status = 'review', status_detail = $2 WHERE id = $1 AND status = 'queued'`,
@@ -214,7 +218,9 @@ async function send(w) {
   // Every payout on its way counts, whatever its age (a stuck one can still land), and those paid in the last 24 hours,
   // by when each was first signed (third review, RR3-B3).
   const { rows: [day] } = await db.query(`SELECT COALESCE(SUM(amount_usd), 0) AS sent FROM referral_withdrawals WHERE status = 'sending' OR (status = 'sent' AND sent_at > now() - interval '24 hours')`);
-  const cap = require('./referrals').limits().payout_daily_usd;
+  // The owner's limit as saved now, never this process's copy of the settings, which is empty for the first minute after
+  // a start and up to a minute old after (second payouts audit, PO-1).
+  const cap = require('./referrals').limits(await require('../admin/settings').read('referrals')).payout_daily_usd;
   if (Number(day.sent) + Number(w.amount_usd) > cap) {
     await alertOwners('payout_cap', `Referral payouts reached today's limit of $${cap.toLocaleString('en-US')}`,
       'Withdrawals are waiting in the queue and go out as the 24-hour total frees up. If payouts are normal, raise the limit in the admin panel (Referrals); if not, pause referral payouts and look.').catch(err => logger.warn('referral payouts: the owner alert failed', { error: err.message }));
@@ -247,6 +253,7 @@ async function send(w) {
     const r = await rpc.solanaRpc('getLatestBlockhash', [{ commitment: 'confirmed' }], { urls: own });
     if (!(Number(r?.context?.slot) > 0) || !(Number(r?.value?.lastValidBlockHeight) > 0)) return note(w.id, 'waiting: the RPC node\'s blockhash answer was incomplete', 1);
     const message = solTransferMessage(signer.address, w.to_address, lamports, r.value.blockhash);
+    if (await pausedNow()) return;
     await logSignature(signer.address, `0x${crypto.createHash('sha256').update(message).digest('hex')}`, `referral_payout:${w.id}`);
     const sig = Buffer.from(await signer.sign(message));
     const raw = Buffer.concat([Buffer.from([1]), sig, message]).toString('base64');
@@ -287,6 +294,7 @@ async function send(w) {
   // Never a fee over the chain's ceiling, whatever a node reports (third review, RR3-B4): it waits for fees to fall.
   if (BigInt(tx.maxFeePerGas || tx.gasPrice || 0) > maxFeeFor(a.chain)) return note(w.id, `waiting: the network fee is above the ceiling for ${a.label}`, RETRY_MINUTES);
   const unsigned = ethers.Transaction.from({ ...tx, from: undefined });
+  if (await pausedNow()) return;
   await logSignature(from, unsigned.unsignedHash, `referral_payout:${w.id}`);
   const raw = await signer.signTransaction(tx);
   const hash = ethers.keccak256(raw);
@@ -303,27 +311,41 @@ async function send(w) {
 async function confirm(w) {
   const a = ASSETS[w.asset];
   const paid = () => db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id]);
+  // Paid or failed only on an endpoint of our own, never the public fallback: a wrong "failed" would pay it twice, a wrong
+  // "paid" would leave it unpaid (second payouts audit, PO-3). With none, it's only broadcast again (any endpoint), and
+  // after a while the owner is told it's stuck.
+  const own = require('../providers/chains').ownRpcUrls(a.kind === 'solana' ? 'solana' : a.chain);
+  const at = own.length ? { urls: [own[0]] } : null;
   if (a.kind === 'solana') {
-    const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }]))?.value?.[0];
+    if (!at) return; // a SOL payout is signed only with an endpoint of our own (its blockhash), so there is one
+    const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }], at))?.value?.[0];
     // An error counts only once finalized: on a fork that's dropped, the same transaction can still land (F4).
     if (st && st.err && st.confirmationStatus === 'finalized') return fail(w.id, `failed onchain (${JSON.stringify(st.err)})`);
     if (st && !st.err && ['confirmed', 'finalized'].includes(st.confirmationStatus)) return paid();
     if (st) return; // processed, or an error not yet final: on its way
-    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }]));
+    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }], at));
     // Past its last valid height it can't land any more, so it isn't broadcast again; but not being found isn't proof
     // it never landed (a node without that history): it waits for the owner (RR-B5).
     if (height <= Number(w.last_valid_block_height) + EXPIRY_MARGIN) await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
     return stuck(w);
   }
   // Every transaction signed for it (a speed-up re-signs it at the same nonce: whichever is mined is the payout).
-  for (const hash of evmHashes(w)) {
-    const receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash]);
+  for (const hash of at ? evmHashes(w) : []) {
+    const receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash], at);
     if (!receipt) continue;
     // Only a clear answer settles it: 1 paid, 0 reverted; anything else (a node's odd answer) waits (RR-B8).
     let status = null;
     try { status = receipt.status === undefined || receipt.status === null ? null : BigInt(receipt.status); } catch { status = null; }
     if (status === 1n) return db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', tx_hash = $2, finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id, hash]);
-    if (status === 0n) return fail(w.id, 'the transfer reverted onchain: nothing was sent');
+    if (status === 0n) {
+      // A revert counts only 12 blocks deep, as "never landed" is read (RR3-B1): a reorg can drop it, and the same
+      // transaction land (PO-3).
+      const head = BigInt(await rpc.evmRpc(a.chain, 'eth_blockNumber', [], at));
+      let mined = null;
+      try { mined = BigInt(receipt.blockNumber); } catch { mined = null; }
+      if (mined === null || head < mined + 12n) return;
+      return fail(w.id, 'the transfer reverted onchain: nothing was sent');
+    }
     return;
   }
   if (w.speed_up_requested_at) {

@@ -14,6 +14,7 @@ Object.assign(process.env, {
   JWT_SECRET: 'test-secret', DATABASE_URL: DB || '', ADMIN_WALLETS: '0x00000000000000000000000000000000000ad417',
   REFERRAL_USER_DAILY_USD: '60', REFERRAL_REVIEW_USD: '45', REFERRAL_PAYOUT_DAILY_USD: '100', REFERRAL_FLAG_DAILY_USD: '1000',
   RPC_URLS_SOLANA: 'http://rpc.test', // a SOL payout's blockhash is read only from an endpoint of our own
+  RPC_URLS_BASE: 'http://rpc.test', RPC_URLS_BSC: 'http://rpc.test', // and a payout is paid or failed only on one (PO-3)
 });
 const { ethers } = require('ethers');
 const k = require('@solana/kit');
