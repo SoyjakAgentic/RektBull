@@ -412,6 +412,8 @@ async function prepareBuy(account, body, { cfg, owner, token, days, settings }) 
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
   // Confirmed by id, as on the Trade desk: a risk the user wasn't shown (one that turned up since) is asked again.
+  const many = require('./rules').tooManyRisks(high);
+  if (many) throw refuse(many);
   const confirmed = riskIds(body.acknowledge_risks);
   const left = high.filter(f => !confirmed.includes(f.id));
   if (left.length) {

@@ -89,7 +89,7 @@ test('TD-5: a high risk that is new at approval is not approved on an earlier ac
   // That confirmation is kept: retrying with only the id the latest refusal showed approves it, all three recorded.
   const { rows: [kept] } = await db.query('SELECT status, plan FROM trade_proposals WHERE id = $1', [p.id]);
   assert.deepEqual([kept.status, kept.plan.acknowledged_risks], ['proposed', ['mint_authority', NEW.id]], 'the named id is kept; the third, never confirmed, is not');
-  await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: Array(51).fill(THIRD.id) }), e => e.status === 400);
+  await assert.rejects(proposals.approve(account, p.id, { acknowledge_risks: Array(require('../src/trade/rules').MAX_RISK_IDS + 1).fill(THIRD.id) }), e => e.status === 400);
   const approved = await proposals.approve(account, p.id, { acknowledge_risks: [THIRD.id] });
   assert.equal(approved.status, 'approved');
   assert.deepEqual(approved.plan.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority', NEW.id, THIRD.id]);
@@ -147,4 +147,25 @@ test('TD-5: a high risk that is new at approval is not approved on an earlier ac
   assert.equal(lost.status, 'rejected');
   const { rows: [raced] } = await db.query('SELECT status, error FROM trade_proposals WHERE id = $1', [race.id]);
   assert.deepEqual([raced.status, raced.error], ['approved', null], 'the losing approval left the won proposal as it was');
+});
+
+test('every high risk a token check gives can be confirmed in one request; more than the cap is refused outright', () => {
+  const rules = require('../src/trade/rules');
+  const { evmFlags } = require('../src/services/tokenRisk');
+  // 26 one-key minters and 25 one-key admins: 51 high risks, each its holder's own id (#267 review).
+  const holder = (i, p) => ({ address: `0x${p}${String(i).padStart(39, '0')}`, one_key: true, label: 'a wallet' });
+  const roles = { list: [
+    { role: 'MINTER_ROLE', power: 'mint', holders: Array.from({ length: 26 }, (_, i) => holder(i, 'a')) },
+    { role: 'DEFAULT_ADMIN_ROLE', power: 'admin', holders: Array.from({ length: 25 }, (_, i) => holder(i, 'b')) },
+  ] };
+  const base = { source: { verified: true, powers: { mint: [], pause: [], blacklist: [], fees: [], limits: [], trading: [] } }, ownership: { renounced: false }, trading: {}, gp: {} };
+  const high = evmFlags({ ...base, holders: { roles } }).filter(f => f.severity === 'high');
+  assert.equal(high.length, 51);
+  const ids = rules.riskIdsOf(high.map(f => f.id));
+  assert.equal(ids.length, 51, 'all their ids are taken');
+  assert.deepEqual(rules.acknowledge(ids, high), high.map(f => f.id), 'and confirming them all goes ahead');
+  // Over the cap: not a 400 for the confirmation, but a plain refusal of the buy, with nothing to confirm.
+  const many = Array.from({ length: rules.MAX_RISK_IDS + 1 }, (_, i) => ({ id: `r${i}`, severity: 'high', title: `risk ${i}` }));
+  assert.throws(() => rules.riskIdsOf(many.map(f => f.id)), /list of risk ids/);
+  assert.throws(() => rules.acknowledge([], many), err => /more than can be confirmed \(500\)\. Not buying/.test(err.message) && !err.needsAcknowledgement);
 });
