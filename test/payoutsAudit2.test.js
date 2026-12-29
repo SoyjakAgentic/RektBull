@@ -39,6 +39,7 @@ test('second payouts audit: PO-1 to PO-5', { skip: !DB && 'set TEST_DATABASE_URL
     if (method === 'eth_getBalance') return ethers.toBeHex(10n ** 18n);
     if (method === 'eth_getTransactionCount') return ethers.toBeHex(chain.count);
     if (method === 'eth_blockNumber') return ethers.toBeHex(chain.head);
+    if (chain.down && opts?.urls && ['eth_getTransactionReceipt', 'eth_blockNumber'].includes(method)) throw new Error('our endpoint is down');
     if (method === 'eth_getTransactionReceipt') return chain.receipts.get(params[0]) || null;
     if (method === 'eth_sendRawTransaction') { chain.pool.set(ethers.Transaction.from(params[0]).nonce, params[0]); return ethers.keccak256(params[0]); }
     throw new Error(`unexpected RPC ${method}`);
@@ -121,6 +122,55 @@ test('second payouts audit: PO-1 to PO-5', { skip: !DB && 'set TEST_DATABASE_URL
     } finally { process.env.RPC_URLS_BASE = own; }
     await payouts.confirm(w2);
     assert.strictEqual((await db.query('SELECT status FROM referral_withdrawals WHERE id = $1', [w2.id])).rows[0].status, 'sent');
+    await fresh();
+  });
+
+  await t.test("CodeRabbit on #270: a payout whose status can't be read on our own endpoint is still broadcast again and marked stuck", async () => {
+    // EVM: our endpoint fails on every read. Nothing is settled and no speed-up is signed, but the signed transfer goes
+    // out again and, after 30 minutes, the owner is told.
+    await queuedWithdrawal();
+    await payouts.tick();
+    let { rows: [w] } = await db.query(`UPDATE referral_withdrawals SET sent_at = now() - interval '31 minutes', speed_up_requested_at = now() WHERE status = 'sending' RETURNING *`);
+    let signed = 0;
+    onSign = async () => { signed++; };
+    chain.down = true;
+    chain.calls.length = 0;
+    try { await payouts.confirm(w); } finally { chain.down = false; onSign = null; }
+    assert.ok(chain.calls.some(c => c.method === 'eth_sendRawTransaction'), 'broadcast again');
+    assert.strictEqual(signed, 0, 'no speed-up signed while its receipts can\'t be read');
+    ({ rows: [w] } = await db.query('SELECT * FROM referral_withdrawals WHERE id = $1', [w.id]));
+    assert.strictEqual(w.status, 'sending', 'neither paid nor failed');
+    assert.ok(w.stuck_at, 'marked stuck');
+    assert.deepStrictEqual(w.prior_hashes, []);
+    await fresh();
+
+    // Solana: the status read fails, or no endpoint of our own is set any more (a restart without RPC_URLS_SOLANA).
+    const R = await ins(ethers.Wallet.createRandom().address.toLowerCase());
+    const sol = [];
+    const before = rpc.solanaRpc;
+    rpc.solanaRpc = async (method, _params, opts) => {
+      sol.push({ method, urls: opts?.urls || null });
+      if (method === 'getSignatureStatuses') throw new Error('our endpoint is down');
+      if (method === 'getBlockHeight') return 100;
+      if (method === 'sendTransaction') return 'sig';
+      throw new Error(`unexpected Solana RPC ${method}`);
+    };
+    const own = process.env.RPC_URLS_SOLANA;
+    try {
+      for (const unset of [false, true]) {
+        if (unset) delete process.env.RPC_URLS_SOLANA;
+        sol.length = 0;
+        const { rows: [s] } = await db.query(
+          `INSERT INTO referral_withdrawals (account_id, asset, to_address, amount_usd, message, status, tx_hash, raw_tx, last_valid_block_height, sent_at)
+           VALUES ($1, 'sol', 'So1ana1111111111111111111111111111111111111', 10, 'x', 'sending', $2, 'AAAA', 200, now() - interval '31 minutes') RETURNING *`, [R.id, `sig${unset}`]);
+        await payouts.confirm(s);
+        const { rows: [after] } = await db.query('SELECT * FROM referral_withdrawals WHERE id = $1', [s.id]);
+        assert.strictEqual(after.status, 'sending', `neither paid nor failed (no endpoint: ${unset})`);
+        assert.ok(after.stuck_at, `marked stuck (no endpoint: ${unset})`);
+        assert.ok(sol.some(c => c.method === 'sendTransaction'), `broadcast again (no endpoint: ${unset})`);
+        assert.strictEqual(sol.some(c => c.method === 'getSignatureStatuses'), !unset, 'its status read only on our own endpoint');
+      }
+    } finally { process.env.RPC_URLS_SOLANA = own; rpc.solanaRpc = before; }
     await fresh();
   });
 

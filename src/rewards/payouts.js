@@ -317,21 +317,34 @@ async function confirm(w) {
   const own = require('../providers/chains').ownRpcUrls(a.kind === 'solana' ? 'solana' : a.chain);
   const at = own.length ? { urls: [own[0]] } : null;
   if (a.kind === 'solana') {
-    if (!at) return; // a SOL payout is signed only with an endpoint of our own (its blockhash), so there is one
-    const st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }], at))?.value?.[0];
+    // Its status only from our own endpoint. A read that fails settles nothing either way, but the payout still goes out
+    // again and the owner is still told it's stuck: a down endpoint, or one taken out of the settings since it was
+    // signed, never leaves it waiting unseen (CodeRabbit on #270).
+    let st = null;
+    if (at) {
+      try { st = (await rpc.solanaRpc('getSignatureStatuses', [[w.tx_hash], { searchTransactionHistory: true }], at))?.value?.[0]; }
+      catch (err) { logger.warn('referral payout: its status could not be read', { withdrawal: w.id, error: err.message }); }
+    }
     // An error counts only once finalized: on a fork that's dropped, the same transaction can still land (F4).
     if (st && st.err && st.confirmationStatus === 'finalized') return fail(w.id, `failed onchain (${JSON.stringify(st.err)})`);
     if (st && !st.err && ['confirmed', 'finalized'].includes(st.confirmationStatus)) return paid();
     if (st) return; // processed, or an error not yet final: on its way
-    const height = Number(await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }], at));
     // Past its last valid height it can't land any more, so it isn't broadcast again; but not being found isn't proof
-    // it never landed (a node without that history): it waits for the owner (RR-B5).
-    if (height <= Number(w.last_valid_block_height) + EXPIRY_MARGIN) await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
+    // it never landed (a node without that history): it waits for the owner (RR-B5). The height only decides whether
+    // to broadcast the same signed transaction again, which can land at most once, so any endpoint may answer it; with
+    // no answer, it isn't broadcast.
+    const height = await rpc.solanaRpc('getBlockHeight', [{ commitment: 'finalized' }], at || undefined).then(Number).catch(() => NaN);
+    if (Number.isFinite(height) && height <= Number(w.last_valid_block_height) + EXPIRY_MARGIN) await rpc.solanaRpc('sendTransaction', [w.raw_tx, { encoding: 'base64', maxRetries: 5 }]).catch(() => {});
     return stuck(w);
   }
   // Every transaction signed for it (a speed-up re-signs it at the same nonce: whichever is mined is the payout).
+  // A read that fails settles nothing either way and signs no speed-up; the transactions already signed still go out
+  // again and the owner is still told it's stuck (CodeRabbit on #270).
+  let unread = null;
   for (const hash of at ? evmHashes(w) : []) {
-    const receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash], at);
+    let receipt;
+    try { receipt = await rpc.evmRpc(a.chain, 'eth_getTransactionReceipt', [hash], at); }
+    catch (err) { unread = err; break; }
     if (!receipt) continue;
     // Only a clear answer settles it: 1 paid, 0 reverted; anything else (a node's odd answer) waits (RR-B8).
     let status = null;
@@ -339,8 +352,9 @@ async function confirm(w) {
     if (status === 1n) return db.query(`UPDATE referral_withdrawals SET status = 'sent', status_detail = 'paid', tx_hash = $2, finished_at = now() WHERE id = $1 AND status = 'sending'`, [w.id, hash]);
     if (status === 0n) {
       // A revert counts only 12 blocks deep, as "never landed" is read (RR3-B1): a reorg can drop it, and the same
-      // transaction land (PO-3).
-      const head = BigInt(await rpc.evmRpc(a.chain, 'eth_blockNumber', [], at));
+      // transaction land (PO-3). Read on the same endpoint as the receipt.
+      let head;
+      try { head = BigInt(await rpc.evmRpc(a.chain, 'eth_blockNumber', [], at)); } catch (err) { unread = err; break; }
       let mined = null;
       try { mined = BigInt(receipt.blockNumber); } catch { mined = null; }
       if (mined === null || head < mined + 12n) return;
@@ -348,7 +362,8 @@ async function confirm(w) {
     }
     return;
   }
-  if (w.speed_up_requested_at) {
+  if (unread) logger.warn('referral payout: its receipts could not be read; it is broadcast again', { withdrawal: w.id, error: unread.message });
+  if (w.speed_up_requested_at && !unread) {
     // A speed-up that can't be signed now (gas, the fee ceiling, a signer error) leaves the current transaction going out:
     // it is still the payout (third review, RR3-B5).
     const done = await speedUp(w).catch(async err => {
