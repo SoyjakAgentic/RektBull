@@ -98,10 +98,21 @@ function gas(req) {
   return { nonce, maxFeePerGas: maxFee, maxPriorityFeePerGas: tip, gasLimit: BigInt(limit) };
 }
 
-/** The UI fee receiver for automatic orders and its onchain rate, refused when over GMX_AUTO_UI_FEE_TENTHS_BPS. */
-async function uiFee(market) {
+/**
+ * The UI fee receiver for automatic orders. It must not be the manual one: it's how an order is told to be automatic
+ * (a cancel is signed only for one naming it), so the user's own orders, wallet-signed with the manual receiver, are
+ * never the key's to cancel (#265 review).
+ */
+function autoReceiver() {
   const receiver = env.gmxAutoUiFeeReceiver;
   if (!receiver) no('No UI fee receiver is set for automatic GMX orders (GMX_AUTO_UI_FEE_RECEIVER), so nothing is signed.', 'not_enabled', 503);
+  if (receiver === env.gmxUiFeeReceiver) no('GMX_AUTO_UI_FEE_RECEIVER is the same as GMX_UI_FEE_RECEIVER, so automatic orders can\'t be told from the user\'s own: nothing is signed.', 'not_enabled', 503);
+  return receiver;
+}
+
+/** The UI fee receiver for automatic orders and its onchain rate, refused when over GMX_AUTO_UI_FEE_TENTHS_BPS. */
+async function uiFee(market) {
+  const receiver = autoReceiver();
   const s = await chain.settings({ market, uiFeeReceiver: receiver });
   const cap = BigInt(env.gmxAutoUiFeeTenthsBps) * 10n ** 25n;
   if (s.UI_FEE_FACTOR > cap) no(`RektBull's automatic-order fee is set higher onchain (${(usd30(s.UI_FEE_FACTOR) * 100).toFixed(4)}%) than this service allows (${(usd30(cap) * 100).toFixed(4)}%), so nothing was signed.`, 'fee_too_high', 503);
@@ -162,7 +173,7 @@ const orderCall = (account, params, fee) => S.ROUTER.encodeFunctionData('multica
  * Checks a request and signs its transaction with the grant's key. req: { kind: 'open'|'close'|'cancel'|'sweep',
  * account, subaccount, key_id, terms_issued_at, gas: { nonce, max_fee_per_gas, max_priority_fee_per_gas, gas_limit },
  * and for an open { market, is_long, size_usd, collateral_usdc (6 decimals, whole), acceptable_price, execution_fee },
- * a close { market, is_long, size_usd, acceptable_price, execution_fee }, a cancel { order_key }, a sweep { value } }.
+ * a close { market, is_long, size_usd, acceptable_price, execution_fee }, a cancel { order_key, order_tx }, a sweep { value } }.
  * Returns { tx_hash, sent, checks }: the transaction is sent from here (never handed back), and kept here to send again.
  */
 async function sign(req, { now = Date.now() } = {}) {
@@ -270,10 +281,24 @@ async function sign(req, { now = Date.now() } = {}) {
   } else if (kind === 'cancel') {
     const key = String(req.cancel?.order_key || '').toLowerCase();
     if (!KEY32.test(key)) no('cancel.order_key must be a GMX order key.', 'bad_request', 400);
-    const ords = await chain.orders(account).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
+    const created = String(req.cancel?.order_tx || '').toLowerCase();
+    if (!KEY32.test(created)) no('cancel.order_tx must be the transaction that created the order.', 'bad_request', 400);
+    // Only an order a stop-loss this service signed for this account created (with any of its keys for it: a grant
+    // replaced since cancels its predecessor's), as that transaction's receipt, or its block's logs, show (#265 review
+    // 5): GMX lets whoever places an order name its UI fee receiver, so the user could place one of their own naming the
+    // automatic one, and the receiver alone can't tell the two apart.
+    const { rows: [own] } = await ledger.query(
+      `SELECT 1 FROM signer.gmx_signatures WHERE account = $1 AND kind = 'stop' AND (tx_hash = $2 OR sent_hash = $2) LIMIT 1`, [account, created]);
+    if (!own) no('This service signed no stop-loss for this account in that transaction, so the order isn\'t one it may cancel.', 'no_order', 409);
+    const made = await chain.createdIn(account, key, created).catch(err => no(`The transaction that created the order couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
+    if (made === null) no('The transaction that created the order isn\'t seen mined yet: asked again later.', 'gmx_unreadable', 503);
+    if (!made) no('That transaction didn\'t create this order (GMX logged no such order in it).', 'no_order', 409);
+    const ords = await chain.orders(account, { key }).catch(err => no(`The account's GMX orders couldn't be read (${err.message}).`, 'gmx_unreadable', 503));
     const ord = ords.find(x => String(x.key).toLowerCase() === key);
-    // Only an automatic order: the user's own orders (their stop-losses above all) are never cancelled by the key.
-    if (!ord || ord.ui_fee_receiver !== env.gmxAutoUiFeeReceiver) no('The account has no open automatic order with that key.', 'no_order', 409);
+    // That stop-loss, still open: its creation above is what makes it automatic, not the receiver it names (one placed
+    // before a change of GMX_AUTO_UI_FEE_RECEIVER, or while receivers are being set right, is still cancelled) (#265
+    // review 7). The user's own orders are never one of this service's stop-losses, so never cancelled by the key.
+    if (!ord || ord.order_type !== C.ORDER_TYPE.StopLossDecrease) no('The account has no open automatic stop-loss with that key.', 'no_order', 409);
     to = S.SUBACCOUNT_ROUTER; data = S.ROUTER.encodeFunctionData('cancelOrder', [key]);
   } else {
     value = big(req.sweep?.value, 'sweep.value');

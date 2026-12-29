@@ -324,7 +324,7 @@ async function protect(wallet, body = {}) {
 async function cancel(wallet, body = {}) {
   const key = String(body.key || '');
   if (!/^0x[0-9a-fA-F]{64}$/.test(key)) refuse('bad_order', 'Say which order to cancel.');
-  const o = (await chain.orders(wallet)).find(x => lower(x.key) === lower(key));
+  const o = (await chain.orders(wallet, { key })).find(x => lower(x.key) === lower(key));
   if (!o) refuse('no_order', 'That order isn\'t open in this wallet (it may have executed or been cancelled already).', 404);
   return {
     chain_id: C.CHAIN_HEX, atomic: false,
