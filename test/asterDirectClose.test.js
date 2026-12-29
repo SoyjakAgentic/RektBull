@@ -1,0 +1,159 @@
+/**
+ * A close the user asks for directly through Aster automatic trading (POST /v1/aster/auto/orders, side close), against
+ * Postgres (TEST_DATABASE_URL) and the stand-in Aster of test/helpers/asterStandIn.js. Once it closes the whole position,
+ * the stop-losses and take-profits of the automatic opens it closed (the user's own and the ones RektBull decided, as a
+ * copy's) are cancelled, as a copy's close cancels its copy's: left resting, they could close part of a position the user
+ * opens later. One that takes only part of the position leaves them. Each test failed before the fix (#264 review 6's
+ * finding, left for its own PR).
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const DB = process.env.TEST_DATABASE_URL;
+const { WRAP_KEY } = require('./helpers/fakeKms');
+const { BUILDER, IPS, setup } = require('./helpers/asterStandIn');
+Object.assign(process.env, {
+  JWT_SECRET: 'test-secret', NEW_WALLET_CHECK_CHAINS: '', PUBLIC_URL: 'https://rektbull.test', DATABASE_URL: DB || '',
+  ASTER_ENABLED: 'true', ASTER_AUTO_ENABLED: 'true', ASTER_AGENT_IP_WHITELIST: IPS, KMS_AGENT_WRAP_KEY: WRAP_KEY,
+  ASTER_BUILDER_ADDRESS: BUILDER, ASTER_BUILDER_FEE_RATE: '0.0001', HL_COPY_ENABLED: 'true', HL_NETWORK: 'testnet',
+});
+const auto = require('../src/aster/auto');
+
+const skip = !DB && 'set TEST_DATABASE_URL to run';
+const LIMITS = { max_trade_usd: 200, max_day_usd: 1000, max_leverage: 5, markets: null };
+const row = async (s, id) => (await s.db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [id])).rows[0];
+const due = (s, id) => s.db.query(`UPDATE aster_auto_intents SET exits_missing_since = now() - interval '2 minutes' WHERE id = $1`, [id]);
+// An open's exits as the stand-in Aster holds them, by the order ids the open recorded (Aster sees the signing service's ids).
+const exitsOf = async (s, id) => {
+  const ids = new Set(((await row(s, id)).result || []).filter(x => x.exit && x.orderId).map(x => String(x.orderId)));
+  return Object.values(s.orders).filter(o => o.type !== 'LIMIT' && ids.has(String(o.orderId)));
+};
+const statuses = async (s, ...ids) => (await Promise.all(ids.map(id => exitsOf(s, id)))).flat().map(o => o.status);
+const cancels = s => s.sent.filter(x => x.path === '/fapi/v3/order' && x.method === 'DELETE');
+
+test.after(() => DB && require('../src/config/db').getPool().end());
+
+/** Two automatic longs in ETHUSDT with exits (the user's own, and one RektBull decided), and one in BTCUSDT. */
+async function opened(s) {
+  const mine = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
+  await auto.tick();
+  const decided = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 }, { source: 'agent' });
+  await auto.tick();
+  const other = await auto.queue(s.acct, { symbol: 'BTCUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  for (const i of [mine, decided, other]) assert.equal((await row(s, i.id)).status, 'done');
+  assert.equal((await exitsOf(s, mine.id)).length, 2); assert.equal((await exitsOf(s, decided.id)).length, 1);
+  return { mine, decided, other };
+}
+
+test('a direct close of the whole position cancels the exits of the automatic opens it closed, and no others', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided, other } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  const r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.equal(s.positions.ETHUSDT, undefined, 'the whole position closed');
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED'],
+    'none left to close part of a long the user opens later');
+  assert.deepEqual(await statuses(s, other.id), ['NEW'], 'another market\'s position keeps its stop-loss');
+  assert.ok(r.result.some(x => x.covers?.side === 'long') && r.result.some(x => x.swept));
+  assert.equal(r.exits_missing_since, null);
+  assert.equal(r.error, null, 'nothing for the user to do');
+});
+
+test('a direct close that takes only part of the position leaves the exits: they protect what\'s left', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  s.partial = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  const r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.ok(Number(s.positions.ETHUSDT.positionAmt) > 0, 'part of the long is left');
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['NEW', 'NEW', 'NEW']);
+  assert.equal(cancels(s).length, 0);
+  assert.ok(!r.result.some(x => x.sweep), 'nothing to sweep');
+  assert.equal(r.exits_missing_since, null);
+});
+
+test('a direct close whose answer was lost says the exits may rest, and cancels them once it\'s read back as filled', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  s.answer = 'lost';
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'unknown');
+  assert.match(r.error, /If it closed the whole position, a stop-loss or take-profit RektBull placed on it may still be resting on Aster: .*cancel it on the Aster page, or it could close part of a ETHUSDT position you open later\./);
+  assert.deepEqual(await statuses(s, mine.id), ['NEW', 'NEW'], 'not cancelled before the close is known');
+  s.answer = 'result';
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]); // read back once it's had time
+  await auto.reconcile();
+  r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+  assert.equal(r.exits_missing_since, null);
+});
+
+test('what a direct close covers is recorded before it\'s sent: a stop while sending still leaves its exits to the read-back', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  let atPost = null;
+  s.onPost = async () => { atPost = await row(s, c.id); };
+  s.answer = 'lost';
+  await auto.tick();
+  assert.equal(atPost?.status, 'sending');
+  assert.ok(atPost.result.some(x => x.exit && x.covers?.side === 'long' && x.covers.before), 'recorded before the hand-off');
+  // The service stopped while sending it: the row as it was when the close went out.
+  await s.db.query(`UPDATE aster_auto_intents SET status = 'sending', result = $2, error = NULL, created_at = now() - interval '11 minutes' WHERE id = $1`,
+    [c.id, JSON.stringify(atPost.result)]);
+  s.answer = 'result';
+  await auto.tick(); // left unknown
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'unknown');
+  assert.match(r.error, /trade service stopped while sending this.*If it closed the whole position, a stop-loss or take-profit RektBull placed on it may still be resting/);
+  await s.db.query(`UPDATE aster_auto_intents SET finished_at = now() - interval '5 minutes' WHERE id = $1`, [c.id]);
+  await auto.reconcile(); // read back from Aster
+  r = await row(s, c.id);
+  assert.equal(r.status, 'done');
+  assert.deepEqual(await statuses(s, mine.id), ['CANCELED', 'CANCELED']);
+});
+
+test('a direct close whose cancel gets no answer keeps trying, and tells the user once they\'re cancelled', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine } = await opened(s);
+  s.cancelDown = true;
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.equal(r.status, 'done'); assert.ok(r.exits_missing_since);
+  assert.match(r.error, /Your ETHUSDT position was closed, but a stop-loss or take-profit RektBull placed on it couldn't be cancelled: cancel it on the Aster page, or it could close part of a ETHUSDT position you open later\. RektBull keeps trying for 30 minutes\./);
+  s.cancelDown = false;
+  await due(s, c.id);
+  await auto.restoreExits();
+  r = await row(s, c.id);
+  assert.deepEqual(await statuses(s, mine.id), ['CANCELED', 'CANCELED']);
+  assert.equal(r.exits_missing_since, null);
+  assert.match(r.error, /Your ETHUSDT position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay\./);
+});
+
+test('a later direct close reads back only the opens since the last one that swept', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const first = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  assert.deepEqual(await statuses(s, first.id), ['CANCELED']);
+  const second = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5 });
+  await auto.tick();
+  const from = s.sent.length;
+  await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  await auto.tick();
+  assert.deepEqual(await statuses(s, second.id), ['CANCELED']);
+  const [firstStop] = await exitsOf(s, first.id);
+  const reads = s.sent.slice(from).filter(x => x.path === '/fapi/v3/order' && x.method === 'GET');
+  assert.ok(reads.length >= 1);
+  assert.ok(!reads.some(x => x.p.orderId === String(firstStop.orderId)), 'the first open\'s stop-loss isn\'t read again');
+});

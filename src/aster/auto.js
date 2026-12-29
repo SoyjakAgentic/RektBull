@@ -60,7 +60,15 @@ const exitNames = types => types.map(x => EXIT_NAME[x]).join(' and ');
 const exitTypes = intent => [...(intent.stop_loss_pct ? ['STOP_MARKET'] : []), ...(intent.take_profit_pct ? ['TAKE_PROFIT_MARKET'] : [])];
 // Those its results don't show placed (an answer from Aster with an order id, or one read back as placed).
 const missingExits = (intent, results) => exitTypes(intent).filter(type => !(Array.isArray(results) ? results : []).some(x => x.exit === type && x.orderId && !x.not_placed));
-const cancelLeftWarning = symbol => `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${symbol} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+/*
+ * What the user is told about a closed position's leftover exits: a copy's close, or a close the user asked for directly
+ * that closed the whole position (its automatic opens' exits; direct closes).
+ */
+const closedLead = r => (r.close_of ? 'The copy was closed, but its stop-loss or take-profit' : `Your ${r.symbol} position was closed, but a stop-loss or take-profit RektBull placed on it`);
+const couldClose = r => (r.close_of ? `part of your own ${r.symbol} position` : `part of a ${r.symbol} position you open later`);
+const cantCancel = r => `${closedLead(r)} couldn't be cancelled: cancel it on the Aster page, or it could close ${couldClose(r)}.`;
+const cancelLeftWarning = r => `${cantCancel(r)} RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`;
+const DIRECT_SWEEP_OPENS = 50; // a direct full close reads back the exits of at most this many automatic opens it closed
 // An order whose answer was lost counts at its full amount until Aster says what filled (audit B, finding 4).
 const COUNTED = `('queued', 'sending', 'done', 'unknown')`;
 const SENT = `('sending', 'done', 'unknown')`; // what's counted once an open is on its way
@@ -515,9 +523,13 @@ const filledOf = o => Number(o?.executedQty || 0) * Number(o?.avgPrice || 0);
 // only once the close is read back, which needs a key of that Aster account; the user is told which orders to look for
 // (#264 review 8).
 const closeExitsNote = symbol => ` If it closed the copy, the copy's stop-loss or take-profit may still be resting on Aster: RektBull cancels it once it can read the close back, but if automatic trading has ended for this account, cancel it on the Aster page, or it could close part of your own ${symbol} position.`;
+const directExitsNote = symbol => ` If it closed the whole position, a stop-loss or take-profit RektBull placed on it may still be resting on Aster: RektBull cancels it once it can read the close back, but if automatic trading has ended for this account, cancel it on the Aster page, or it could close part of a ${symbol} position you open later.`;
+/** A direct close's record of what it covers (its side, and opens filled before its read of the position): coversOf. */
+const coversOf = results => (Array.isArray(results) ? results : []).find(x => x?.exit && x.covers)?.covers || null;
 async function unknown(intent, message, results = []) {
+  const note = intent.close_of ? closeExitsNote(intent.symbol) : coversOf(results) ? directExitsNote(intent.symbol) : '';
   await db.query(`UPDATE aster_auto_intents SET status = 'unknown', result = $3, error = $2, finished_at = now() WHERE id = $1`,
-    [intent.id, `${message} It may have filled: RektBull is checking with Aster, and counts it at its full amount until then. Check your positions on the Aster page.${intent.close_of ? closeExitsNote(intent.symbol) : ''}`, JSON.stringify(results)]);
+    [intent.id, `${message} It may have filled: RektBull is checking with Aster, and counts it at its full amount until then. Check your positions on the Aster page.${note}`, JSON.stringify(results)]);
   logger.warn('automatic Aster order outcome unknown', { intent: intent.id, reason: message });
 }
 
@@ -663,7 +675,7 @@ async function cancelExits(refs, intent, g, purpose, results, { fresh = new Set(
   results.push({ exit: true, cancelled: refs.map(exitName).filter(o => !left.includes(o)), ...(left.length ? { not_cancelled: left } : {}) });
   if (!left.length) return null;
   logger.error('Aster copy closed, but its stop-loss or take-profit couldn\'t be cancelled', { intent: intent.id, left });
-  return cancelLeftWarning(intent.symbol); // cancelled again by the next passes (restoreExits, AS2-2)
+  return cancelLeftWarning(intent); // cancelled again by the next passes (restoreExits, AS2-2)
 }
 
 /**
@@ -1001,26 +1013,27 @@ async function retryCancels(r) {
     if (Date.now() - new Date(r.exits_missing_since).getTime() <= EXITS_GIVE_UP_MS) {
       const reader = await readerFor(r.grant_id);
       // The 30 minutes checked again just before each cancel is handed over, not only here (#264 review 8).
-      return reader ? afterCopyClosed(r, reader, { until: new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS }) : null;
+      return reader ? afterClosed(r, reader, { until: new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS }) : null;
     }
-    return finish(`The copy was closed, but whether its stop-loss or take-profit is still resting couldn't be checked within ${EXITS_GIVE_UP_MS / 60000} minutes: cancel it on the Aster page if it is, or it could close part of your own ${r.symbol} position.`);
+    const which = r.close_of ? 'The copy was closed, but whether its stop-loss or take-profit' : `Your ${r.symbol} position was closed, but whether a stop-loss or take-profit RektBull placed on it`;
+    return finish(`${which} is still resting couldn't be checked within ${EXITS_GIVE_UP_MS / 60000} minutes: cancel it on the Aster page if it is, or it could close ${couldClose(r)}.`);
   }
   const done = new Set(past.flatMap(x => x.cancelled || []).map(String));
   const left = [...new Set(past.flatMap(x => x.not_cancelled || []).map(String))].filter(n => !done.has(n));
   if (!left.length) return finish(null);
-  const giveUp = () => finish(`The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${r.symbol} position.`);
+  const giveUp = () => finish(cantCancel(r));
   if (Date.now() - new Date(r.exits_missing_since).getTime() > EXITS_GIVE_UP_MS) return giveUp();
   const why = await mayNotSign(r.grant_id);
   if (why === PAUSED) return null; // tried again once the pause ends
   if (why) return giveUp();
   const { rows: [g] } = await db.query('SELECT * FROM aster_auto_grants WHERE id = $1', [r.grant_id]);
-  const { rows: [open] } = await db.query('SELECT result FROM aster_auto_intents WHERE id = $1', [r.close_of]);
-  const fresh = freshNames(open?.result); // a retry's exit that may still arrive is cancelled again until it can't
+  const fresh = freshNames(await exitsOf(r)); // a retry's exit that may still arrive is cancelled again until it can't
   const until = new Date(r.exits_missing_since).getTime() + EXITS_GIVE_UP_MS;
   const h = await whileGrantOn(r.grant_id, alive => cancelExits(left.map(refOfName), r, g, `exits:${r.id}`.slice(0, 80), results, { fresh, before: inTime(until, alive) }));
   if (h.ended) return giveUp();
   if (h.out) return recordExits(r, results, null, false); // still resting: the next pass tries again
-  return finish('The copy was closed, and its stop-loss and take-profit were cancelled after a delay.');
+  return finish(r.close_of ? 'The copy was closed, and its stop-loss and take-profit were cancelled after a delay.'
+    : `Your ${r.symbol} position was closed, and the stop-loss and take-profit RektBull placed on it were cancelled after a delay.`);
 }
 
 /**
@@ -1044,7 +1057,8 @@ async function settle(r) {
   // by the next passes (restoreExits), which read back by client order id any that were (AS2-1).
   const exitsDue = Number(o.executedQty) > 0 && r.side !== 'close' && missingExits(r, r.result).length > 0;
   const note = exitsDue ? ` ${EXITS_PENDING}` : '';
-  const fullClose = !!r.close_of && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty);
+  // A direct close too, once it closed the whole position it read (coversOf): its automatic opens' exits are cancelled.
+  const fullClose = (!!r.close_of || !!coversOf(r.result)) && Number(o.executedQty) > 0 && Number(o.executedQty) >= Number(o.origQty);
   // Recorded together with the close of the rest, when only part of a copy closed (its exits kept): both or neither.
   const u = await db.tx(async c => {
     // Aster's order replaces what was kept of it, but its stop-loss and take-profit (placed before its answer was lost) stay.
@@ -1061,7 +1075,7 @@ async function settle(r) {
   });
   // A copy's close that filled in full, read back here: its copy's stop-loss and take-profit are cancelled now, as
   // execute() does when the answer comes back.
-  if (u && fullClose) return afterCopyClosed(u, g);
+  if (u && fullClose) return afterClosed(u, g);
   return u || (await db.query('SELECT * FROM aster_auto_intents WHERE id = $1', [r.id])).rows[0];
 }
 
@@ -1087,14 +1101,14 @@ async function sameAccount(intent, g) {
 /**
  * A copy's close that ends without closing anything (nothing left of the copy, or no position): failed, and marked
  * (exits_missing_since, a sweep entry) in the same write, then its copy's exits still resting are cancelled
- * (afterCopyClosed); if the service stops first, the next passes do it (retryCancels, #264 review).
+ * (afterClosed); if the service stops first, the next passes do it (retryCancels, #264 review).
  */
 async function failSweeping(intent, g, message) {
   const { rows: [u] } = await db.query(
     `UPDATE aster_auto_intents SET status = 'failed', error = $2, finished_at = now(), result = COALESCE(result, '[]'::jsonb) || $3::jsonb,
        exits_missing_since = now() WHERE id = $1 RETURNING *`, [intent.id, message, JSON.stringify([{ exit: true, sweep: true }])]);
   logger.info('automatic Aster order refused', { intent: intent.id, reason: message });
-  return u ? afterCopyClosed(u, g) : null;
+  return u ? afterClosed(u, g) : null;
 }
 
 /**
@@ -1106,13 +1120,43 @@ const inTime = (until, alive) => async () => {
   await alive();
 };
 
-/** A copy's close read back as filled: cancels the copy's resting exits, and records a warning when one can't be. */
-async function afterCopyClosed(row, g, { until = Infinity } = {}) {
-  const { rows: [open] } = await db.query('SELECT result FROM aster_auto_intents WHERE id = $1', [row.close_of]);
+/**
+ * What was recorded of the exits a close leaves to cancel: a copy's close, its copy's open's; a direct close that took the
+ * whole position, those of the automatic opens of that account on that side of it that filled before it read the
+ * position (coversOf), for the same wallet, since the last direct close that swept them (at most DIRECT_SWEEP_OPENS of
+ * them, the latest). Each exit's entries, one list.
+ */
+async function exitsOf(row) {
+  const list = rows => rows.flatMap(o => (Array.isArray(o.result) ? o.result : []));
+  if (row.close_of) return list((await db.query('SELECT result FROM aster_auto_intents WHERE id = $1', [row.close_of])).rows);
+  const covers = coversOf(row.result);
+  if (!covers) return [];
+  const { rows } = await db.query(
+    `WITH last AS (
+       SELECT max((e->'covers'->>'before')::timestamptz) AS at FROM aster_auto_intents p,
+            jsonb_array_elements(CASE WHEN jsonb_typeof(p.result) = 'array' THEN p.result ELSE '[]'::jsonb END) e
+        WHERE p.account_id = $1 AND p.symbol = $2 AND p.side = 'close' AND p.close_of IS NULL AND p.id <> $6 AND p.status = 'done'
+          AND p.result @> '[{"swept": true}]' AND e->'covers'->>'side' = $3
+          AND (e->'covers'->>'before')::timestamptz < $4)
+     SELECT i.result FROM aster_auto_intents i JOIN aster_auto_grants og ON og.id = i.grant_id, last
+      WHERE i.account_id = $1 AND i.symbol = $2 AND i.side = $3 AND i.status = 'done' AND i.finished_at < $4
+        AND (last.at IS NULL OR i.finished_at >= last.at)
+        AND og.wallet = (SELECT wallet FROM aster_auto_grants WHERE id = $5)
+      ORDER BY i.finished_at DESC LIMIT $7`,
+    [row.account_id, row.symbol, covers.side, covers.before, row.grant_id, row.id, DIRECT_SWEEP_OPENS]);
+  return list(rows);
+}
+
+/**
+ * A close read back as closing all it was for (a copy's, or a direct close's of the whole position): cancels the resting
+ * exits it leaves (exitsOf), and records a warning when one can't be.
+ */
+async function afterClosed(row, g, { until = Infinity } = {}) {
+  const recorded = await exitsOf(row);
   const purpose = `reconcile:${row.id}`;
   const exits = [];
   const seen = new Set(); // one recorded twice (by client and Aster's order id) is cancelled once
-  for (const x of (Array.isArray(open?.result) ? open.result : []).filter(hasExitRef)) {
+  for (const x of recorded.filter(hasExitRef)) {
     // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const ref = exitRef(x);
     const st = await exitState(g, row.symbol, ref, purpose).catch(() => null);
@@ -1126,7 +1170,7 @@ async function afterCopyClosed(row, g, { until = Infinity } = {}) {
   if (!exits.length) {
     return (await db.query(`UPDATE aster_auto_intents SET result = $2, exits_missing_since = NULL WHERE id = $1 RETURNING *`, [row.id, JSON.stringify(results)])).rows[0];
   }
-  const fresh = freshNames(open?.result);
+  const fresh = freshNames(recorded);
   let warning;
   let retry = true; // cancelled again by the next passes (restoreExits, AS2-2), but not once the grant has ended
   // Nothing is signed once the user has stopped automatic trading or while RektBull has paused it: the user is told.
@@ -1134,7 +1178,7 @@ async function afterCopyClosed(row, g, { until = Infinity } = {}) {
   if (why) {
     results.push({ exit: true, not_cancelled: exits.map(exitName), error: why });
     retry = why === PAUSED;
-    warning = retry ? cancelLeftWarning(row.symbol) : `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${row.symbol} position.`;
+    warning = retry ? cancelLeftWarning(row) : cantCancel(row);
   } else {
     // Sent only while the grant is still on, held until the cancels are: a revoke meanwhile waits (#264 review).
     let h;
@@ -1142,12 +1186,12 @@ async function afterCopyClosed(row, g, { until = Infinity } = {}) {
       h = await whileGrantOn(row.grant_id, alive => cancelExits(exits, row, g, purpose, results, { fresh, before: inTime(until, alive) }));
     } catch (err) {
       results.push({ exit: true, not_cancelled: exits.map(exitName), error: err.message });
-      warning = cancelLeftWarning(row.symbol);
+      warning = cancelLeftWarning(row);
     }
     if (h?.ended) {
       results.push({ exit: true, not_cancelled: exits.map(exitName), error: 'automatic trading has ended for this account' });
       retry = false;
-      warning = `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Aster page, or it could close part of your own ${row.symbol} position.`;
+      warning = cantCancel(row);
     } else if (h) warning = h.out;
   }
   const { rows: [u] } = await db.query(`UPDATE aster_auto_intents SET result = $2, error = CASE WHEN $3::text IS NULL THEN error ELSE concat_ws(' ', error, $3::text) END,
@@ -1241,12 +1285,13 @@ async function execute(row) {
     if (!(m.mark > 0) || !(m.index > 0)) return fail(intent, `Aster shows no mark or index price for ${intent.symbol} right now. Nothing was sent.`);
     if (Math.abs(m.mark - m.index) / m.index > band()) return fail(intent, `${intent.symbol}'s mark price (${m.mark}) and index price (${m.index}) are more than ${band() * 100}% apart, so the market may be off. Nothing was sent.`);
     const purpose = intent.id;
+    const readAt = new Date(); // a direct close covers the automatic opens recorded as filled before this read (coversOf)
     const pos = await positionOf(g, intent.symbol, purpose);
     let feeCharged = null;
     let warning = null; // something the user must see on an order that otherwise went through
     let exitsMissing = false; // an open's exits still to place, or a copy's close's still to cancel: the next passes (restoreExits)
     let rest = null; // a copy's close that took only part of it: what the user is told as the rest is queued
-    let sweepAfter = false; // a copy's close that took all of it: its exits cancelled after it's recorded (afterCopyClosed)
+    let sweepAfter = false; // a close that took all it was for: the exits it leaves cancelled after it's recorded (afterClosed)
 
     if (intent.side === 'close') {
       if (!pos) {
@@ -1275,6 +1320,15 @@ async function execute(row) {
         exits = c.exits;
         qty = A.toStep(c.qty, m.step);
         if (!(Number(qty) > 0)) return fail(intent, `What copying opened in ${intent.symbol} is smaller than Aster's smallest order. Nothing was sent.`);
+      } else {
+        // A direct close, of the whole position: once it closes all of it, the stop-losses and take-profits of the automatic
+        // opens it closed (copies' and the user's own) are cancelled, as a copy's close cancels its copy's: left resting,
+        // they could close part of a position the user opens later. What it covers is recorded before it's sent, so a
+        // lost answer, or a stop while sending, still leaves it to the read-back (settle). A close is never held up by
+        // that write: one that fails is logged, and the close goes on (its answer, or a lost one, still records it).
+        results.push({ exit: true, covers: { side: amt > 0 ? 'long' : 'short', before: readAt.toISOString() } });
+        await db.query('UPDATE aster_auto_intents SET result = $2 WHERE id = $1 AND status = \'sending\'', [intent.id, JSON.stringify(results)])
+          .catch(err => logger.warn('direct Aster close: what it covers not recorded before sending', { intent: intent.id, error: err.message }));
       }
       // A position can always be closed, whatever is approved (relay.js): the fee only where it's due and approved.
       const fee = feeFor(intent, { close: true, profit: Number(pos.unRealizedProfit) > 0, approved: await approvedRate(g, purpose) });
@@ -1283,16 +1337,17 @@ async function execute(row) {
       const sent = await call(g, 'order', { symbol: intent.symbol, side: buy ? 'BUY' : 'SELL', type: 'LIMIT', quantity: qty, price: limitPx(m.mark, buy, m.tick), timeInForce: 'IOC', reduceOnly: 'true', newClientOrderId: intent.id, newOrderRespType: 'RESULT', ...(fee || {}) }, purpose);
       const o = await settled(sent, intent, g, purpose);
       inFlight = false;
-      if (!o) return unknown(intent, `Aster accepted the close but didn't say what filled (${sent?.status || 'no status'}).`, [sent]);
+      if (!o) return unknown(intent, `Aster accepted the close but didn't say what filled (${sent?.status || 'no status'}).`, [...results, sent]);
       answered = true;
       results.push(o);
       if (intent.close_of && Number(o.executedQty) < Number(qty)) {
         // Only part of the copy closed: its stop-loss and take-profit stay (they protect the rest), and the rest is sent
         // again, queued in the same transaction that records this close (below).
         rest = `Aster closed ${Number(o.executedQty)} of the copy's ${qty} ${intent.symbol}`;
-      } else if (exits.length) {
-        // Closed in full: the copy's resting exits are cancelled once the close is recorded with its sweep marker, so a
-        // stop before the cancels leaves the next passes to do them (#264 review).
+      } else if (exits.length || (!intent.close_of && Number(o.executedQty) >= Number(qty))) {
+        // Closed in full (a copy, or the whole position): the resting exits it leaves are cancelled once the close is
+        // recorded with its sweep marker, so a stop before the cancels leaves the next passes to do them (#264 review).
+        // A direct close that took only part of the position leaves them: they protect what's left.
         sweepAfter = true;
       }
     } else {
@@ -1384,7 +1439,7 @@ async function execute(row) {
         [intent.id, JSON.stringify(sweepAfter ? [...results, { exit: true, sweep: true }] : results), Math.round(filled * 100) / 100, warning, exitsMissing || sweepAfter]));
     });
     recorded = true;
-    if (sweepAfter && doneRow) await afterCopyClosed(doneRow, g);
+    if (sweepAfter && doneRow) await afterClosed(doneRow, g);
     logger.info('automatic Aster order sent', { intent: intent.id, filled_usd: filled, fee: feeCharged?.feeRate || null });
   } catch (err) {
     // Aster's own refusal (an error code, HTTP 4xx) or the relay's means nothing was placed; anything else may have been.
@@ -1415,9 +1470,13 @@ async function tick() {
       await db.query(`UPDATE aster_auto_grants SET status = 'expired', ended_at = now() WHERE status = 'active' AND valid_until <= now()`);
       // Sent when a service stopped: unknown, never sent again, and counted at its full amount until Aster says.
       // A copy's close told, in the same write, which of its orders may still rest (#264 review 8).
+      // So is a direct close that had recorded what it covers (coversOf) before it was sent.
       const [pre, post] = closeExitsNote('\u0000').split('\u0000');
+      const [dPre, dPost] = directExitsNote('\u0000').split('\u0000');
       await db.query(`UPDATE aster_auto_intents SET status = 'unknown', error = 'The trade service stopped while sending this; RektBull is checking with Aster. Check your positions on the Aster page.'
-         || CASE WHEN close_of IS NULL THEN '' ELSE $1 || symbol || $2 END, finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`, [pre, post]);
+         || CASE WHEN close_of IS NOT NULL THEN $1 || symbol || $2
+                 WHEN jsonb_typeof(result) = 'array' AND result @> '[{"exit": true, "covers": {}}]' THEN $3 || symbol || $4 ELSE '' END,
+         finished_at = now() WHERE status = 'sending' AND created_at < now() - interval '10 minutes'`, [pre, post, dPre, dPost]);
       await reconcile();
       const stopped = await stops.isStopped('auto_trading');
       const sendQueued = async which => {
