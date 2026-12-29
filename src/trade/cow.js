@@ -222,7 +222,7 @@ async function quote(account, input = {}) {
   let zeroexBuy = null;
   if (side === 'buy') {
     // Every check the Trade card's swap runs (they quote through 0x): a token that fails them isn't bought here either.
-    const plan = await rules.prepare({ accountId: account.id, wallet, chain: chainName, side, token, base: baseKey, amountUsd: input.amount_usd, acknowledgeRisks: !!input.acknowledge_risks });
+    const plan = await rules.prepare({ accountId: account.id, wallet, chain: chainName, side, token, base: baseKey, amountUsd: input.amount_usd, acknowledgeRisks: rules.riskIdsOf(input.acknowledge_risks) });
     if (plan.route) throw refuse('This token is still on its launchpad\'s bonding curve, which CoW doesn\'t trade: use the Trade card\'s swap.');
     if (plan.quote.taxBps > 0) throw refuse(`This token charges a ${plan.quote.taxBps / 100}% tax on transfers, which CoW's settlement can't fill: use the Trade card's swap.`);
     checks = plan.checks.filter(c => c.check !== 'tax').concat({ check: 'tax', ok: true, detail: 'no transfer tax (CoW can\'t fill taxed tokens)', source: '0x quote' });

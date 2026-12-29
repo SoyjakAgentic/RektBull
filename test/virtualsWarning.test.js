@@ -56,6 +56,35 @@ test('the words for each of Virtuals\' controls; nothing when all is as usual', 
   assert.equal((await virtuals.controls(read2, COIN, { owner: 'me', hold: 'h' }, { fresh: true })).buy_tax_bps, 900, 'fresh: read now');
 });
 
+test('the Trade desk\'s reading for a wallet that holds the coin itself, and the risks it adds', async () => {
+  const asked = [];
+  let blocked = false;
+  const read = async (chain, to, iface, fn, args = []) => { asked.push([chain, to, fn, ...args]); return fn === 'blacklists' ? blocked : fn === 'isLiquidityPool' ? args[0] === 'smart-wallet' : fn === 'projectSellTaxBasisPoints' ? 2500 : 100; };
+  assert.deepEqual(await virtuals.forWallet(read, COIN, 'me'), { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 2500 });
+  assert.deepEqual(asked.map(a => a.slice(2).join(' ')).sort(), ['blacklists me', 'isLiquidityPool me', 'projectBuyTaxBasisPoints', 'projectSellTaxBasisPoints'], 'read from the coin for that wallet, nothing cached');
+  assert.ok(asked.every(([chain, to]) => chain === 'base' && to === COIN));
+  assert.equal((await virtuals.forWallet(read, COIN, 'smart-wallet')).wallet_is_pool, true);
+  blocked = true;
+  assert.deepEqual(await virtuals.forWallet(read, COIN, 'smart-wallet'), { wallet_blocked: true }, 'blocked: that alone refuses the buy');
+  await assert.rejects(virtuals.forWallet(async () => { throw new Error('timeout'); }, COIN, 'me'), /timeout/, 'a read that fails throws: the Trade desk asks the user to confirm without it');
+  // A wallet read as blocked stays blocked when another read fails: the refusal isn't lost to a failed tax read.
+  const taxDown = async (chain, to, iface, fn) => { if (fn.startsWith('project')) throw new Error('timeout'); return fn === 'blacklists'; };
+  assert.deepEqual(await virtuals.forWallet(taxDown, COIN, 'me'), { wallet_blocked: true });
+  const listDown = async (chain, to, iface, fn) => { if (fn === 'blacklists') throw new Error('timeout'); return fn === 'isLiquidityPool' ? false : 100; };
+  await assert.rejects(virtuals.forWallet(listDown, COIN, 'me'), /timeout/, 'the blacklist unread: a read that failed');
+
+  const usual = { wallet_blocked: false, wallet_is_pool: false, buy_tax_bps: 100, sell_tax_bps: 100 };
+  assert.deepEqual(virtuals.walletRisks(usual), []);
+  const all = virtuals.walletRisks({ ...usual, wallet_is_pool: true, buy_tax_bps: 300, sell_tax_bps: 2500 });
+  assert.deepEqual(all.map(r => r.id), ['virtuals_wallet_is_pool_300_2500', 'virtuals_buy_tax_300', 'virtuals_sell_tax_2500'], 'each names the value seen, so a change is asked again');
+  assert.ok(all.every(r => r.severity === 'high' && r.source === virtuals.SOURCE));
+  assert.match(all[0].title, /marked your wallet a "liquidity pool", so moving the coin out of it pays its tax \(3% now\)/);
+  // The risk asked on every Virtuals buy: what the code allows, its source, and not a claim that Virtuals has used it.
+  assert.equal(virtuals.TRADE_RISK.id, 'virtuals_controls');
+  assert.match(virtuals.TRADE_RISK.evidence, /addBlacklistAddress.*addLiquidityPool.*setProjectTaxRates/);
+  assert.match(virtuals.TRADE_RISK_MESSAGE, /not a claim that Virtuals has done it/);
+});
+
 test('the budget page says what the watch does, and that it is RektBull\'s service, not the contract', () => {
   const text = require('../src/trade/memeBudgets').disclosure({ chain: 'base', kind: 'copy', symbol: 'VIRTUAL', total: 100, day: 50, buy: 10, maxLossPct: 50 }).launchpads;
   assert.match(text, /if Virtuals blocks your wallet or your hold, makes your hold a "liquidity pool", or raises the tax above its usual 1%, budgets stop buying that coin and sell what your hold has of it, never below your floor/);
@@ -336,4 +365,30 @@ test('budgets on Base: Virtuals\' controls stop the buys and sell what a hold ha
   const { rows: [{ n: unqueued }] } = await db.query(
     `SELECT count(*)::int AS n FROM monitor_alerts a WHERE a.account_id = $1 AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)`, [acct]);
   assert.equal(unqueued, 0, 'no notice left without its delivery');
+});
+
+test('a coin known by its own code: AgentToken\'s controls, whoever made it', async () => {
+  const node = () => Object.assign(new Error('execution reverted'), { fromNode: true, code: 3 });
+  const agent = async (chain, to, iface, fn) => { assert.equal(chain, 'base'); return fn.startsWith('project') ? 100n : false; };
+  assert.equal(await virtuals.isAgentToken(agent, '0x' + 'a1'.repeat(20)), true);
+  const plain = async () => { throw node(); };
+  assert.equal(await virtuals.isAgentToken(plain, '0x' + 'a2'.repeat(20)), false, 'a call the coin refuses: not an AgentToken');
+  const fallback = async () => { throw Object.assign(new Error('could not decode result data'), { code: 'BAD_DATA' }); };
+  // A node answers "0x" for an address with no code: then the code is read. None there: a no.
+  assert.equal(await virtuals.isAgentToken(fallback, '0x' + 'a3'.repeat(20), async () => '0x'), false, 'no contract at the address: not an AgentToken');
+  // Code that gave an answer that doesn't decode: a failed read, not a no, and not kept.
+  const ODD = '0x' + 'a8'.repeat(20);
+  await assert.rejects(virtuals.isAgentToken(fallback, ODD, async () => '0x6080'), /doesn't decode/);
+  assert.equal(await virtuals.isAgentToken(agent, ODD), true, 'read again, not kept as "no"');
+  const partly = async (chain, to, iface, fn) => { if (fn === 'blacklists') throw node(); return fn.startsWith('project') ? 100n : false; };
+  assert.equal(await virtuals.isAgentToken(partly, '0x' + 'a4'.repeat(20)), false, 'all three, or not one');
+  const COIN5 = '0x' + 'a5'.repeat(20);
+  await assert.rejects(virtuals.isAgentToken(async () => { throw new Error('every endpoint failed'); }, COIN5), /every endpoint failed/);
+  assert.equal(await virtuals.isAgentToken(agent, COIN5), true, 'a read that failed isn\'t kept as "no"');
+  // A node's own error that isn't a revert (a rate limit) says nothing about the coin: a failed read, not a no.
+  const COIN6 = '0x' + 'a6'.repeat(20);
+  const limited = async () => { throw Object.assign(new Error('rate limit exceeded'), { fromNode: true, code: -32005 }); };
+  await assert.rejects(virtuals.isAgentToken(limited, COIN6), /rate limit/);
+  assert.equal(await virtuals.isAgentToken(agent, COIN6), true, 'a rate-limited read isn\'t kept as "no"');
+  assert.equal(await virtuals.isAgentToken(async () => { throw Object.assign(new Error('execution reverted'), { fromNode: true, code: -32000 }); }, '0x' + 'a7'.repeat(20)), false, 'a revert by message: a no');
 });

@@ -172,12 +172,21 @@ function marketParts(chain, token, m, pool, links, pad) {
 async function page(input) {
   const { chain, token } = parse(input.chain, input.token);
   if (chain === 'solana') return solanaPage(token);
-  const [m, gp, pad, flags] = await Promise.all([
+  const vc = require('../trade/virtualsControls');
+  const [m, gp, found, flags, agent] = await Promise.all([
     market(chain, token).catch(err => ({ not_checked: `DexScreener: ${err.message}` })),
     tokenSignals.goplusReport(chain, token).catch(err => ({ not_checked: err.message })),
     launchpads.identify(chain, token).catch(err => ({ launchpad: null, not_checked: `the launchpads couldn't be read: ${err.message}` })),
     tokenSignals.flags({ chain, token }),
+    // A Virtuals agent token at its own address (made at graduation) isn't in the curve's records: known by its code.
+    chain === 'base' ? vc.isAgentToken(vc.readOnBase, token).then(yes => ({ yes }), err => ({ error: err.message })) : null,
   ]);
+  // A launchpad's own record first; then the coin's own code, even when the launchpads couldn't be read (its controls
+  // are what the notice is about); then whichever read failed.
+  const pad = found.launchpad ? found
+    : agent?.yes ? { launchpad: 'virtuals', name: 'Virtuals\' AgentToken code', state: null, source: `${vc.SOURCE}: it answers AgentToken's blacklist, "pool" and tax calls`, agent_token: null }
+      : found.not_checked ? found
+        : agent?.error ? { launchpad: null, not_checked: `couldn't read whether this coin's own code is Virtuals' AgentToken: ${agent.error}` } : found;
   const pool = poolAddress(chain, m.main_pair?.address);
 
   // The creator: as GoPlus reports it, or the launchpad's own record; what they hold now, from the chain.

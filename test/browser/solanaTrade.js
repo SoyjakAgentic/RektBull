@@ -128,7 +128,7 @@ const SIGNATURE = '5'.repeat(88);
       if (body.quoted_at) body.quoted_at = new Date(Date.now() - 21000).toISOString();
       await route.fulfill({ response: res, json: body }).catch(() => {});
     });
-    const confirmed = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/trading/preview' && r.request().postDataJSON()?.acknowledge_risks === true);
+    const confirmed = page.waitForResponse(r => new URL(r.url()).pathname === '/v1/trading/preview' && r.request().postDataJSON()?.acknowledge_risks?.includes('unchecked'));
     await page.locator('#ack').check();
     assert.equal((await confirmed).status(), 200, 'the confirmed snipe is previewed');
     await page.locator('#plan', { hasText: 'Snipe now' }).waitFor();

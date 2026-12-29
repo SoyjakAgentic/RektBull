@@ -243,13 +243,13 @@ test('a buy is refused on the checks, before anything reaches the wallet', async
   await t.test('a high risk needs the user\'s say-so', async t2 => {
     stage(t2, { risk: { verdict: 'high', flags: [{ id: 'mint_authority', severity: 'high', title: 'New tokens can still be minted' }] } });
     await assert.rejects(buy(), err => err.needsAcknowledgement && err.risks[0].id === 'mint_authority');
-    const p = await buy({ acknowledgeRisks: true });
+    const p = await buy({ acknowledgeRisks: ['mint_authority'] });
     assert.deepEqual(p.checks.find(c => c.check === 'token_risk').acknowledged, ['mint_authority']);
   });
   await t.test('a bundle check that couldn\'t run: a risk to confirm, and not shown as passed', async t2 => {
     stage(t2, { launch: { young: true, risk: 'unknown', detail: 'the data provider didn\'t answer', flags: [] } });
     await assert.rejects(buy(), err => err.needsAcknowledgement && err.risks[0].id === 'bundle_unchecked');
-    const c = (await buy({ acknowledgeRisks: true })).checks.find(x => x.check === 'bundle');
+    const c = (await buy({ acknowledgeRisks: ['bundle_unchecked'] })).checks.find(x => x.check === 'bundle');
     assert.equal(c.ok, false);
     assert.match(c.detail, /couldn't run .*you confirmed going ahead without it/);
   });
@@ -272,7 +272,7 @@ test('Snipe now: before the risk checks once the user confirms, the transaction 
   await assert.rejects(buy({ snipe: true }), err => err.needsAcknowledgement && err.risks[0].id === 'unchecked' && /no token check, no bundle or insider check, no check that it can be sold back/.test(err.risks[0].title));
   assert.equal(after.length, 0, 'nothing runs before the user confirms');
   assert.deepEqual(st.jupiter, [], 'and no Jupiter quote or build is spent on it (#249 review)');
-  const p = await buy({ snipe: true, acknowledgeRisks: true });
+  const p = await buy({ snipe: true, acknowledgeRisks: ['unchecked'] });
   assert.deepEqual(p.checks.map(c => c.check), ['per_trade_amount', 'unchecked', 'route', 'simulation'], 'the transaction is still checked and simulated');
   const c = p.checks.find(x => x.check === 'unchecked');
   assert.equal(c.ok, false, 'never shown as passed');
@@ -281,8 +281,8 @@ test('Snipe now: before the risk checks once the user confirms, the transaction 
   // Without snipe, the same coin is still stopped.
   await refused(buy(), 'freeze');
   // And a snipe still keeps the per-trade amount and the simulation.
-  await t.test('over the per-trade amount', async t2 => { stage(t2, { settings: { max_trade_usd: 0.5 } }); await refused(buy({ snipe: true, acknowledgeRisks: true }), 'over your per-trade amount'); });
-  await t.test('the simulation delivers less than the minimum', async t2 => { stage(t2, { delivered: 1000 }); await refused(buy({ snipe: true, acknowledgeRisks: true }), 'less than its minimum'); });
+  await t.test('over the per-trade amount', async t2 => { stage(t2, { settings: { max_trade_usd: 0.5 } }); await refused(buy({ snipe: true, acknowledgeRisks: ['unchecked'] }), 'over your per-trade amount'); });
+  await t.test('the simulation delivers less than the minimum', async t2 => { stage(t2, { delivered: 1000 }); await refused(buy({ snipe: true, acknowledgeRisks: ['unchecked'] }), 'less than its minimum'); });
 });
 
 test('after a snipe, the checks it skipped run and their result is an alert', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {

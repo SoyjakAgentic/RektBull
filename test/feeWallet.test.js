@@ -25,6 +25,7 @@ rpc.evmRpc = async (chain, method, params) => {
     if (c instanceof Error) throw c;
     return c || '0x';
   }
+  if (method === 'eth_call' && require('./helpers/agentToken').plainReverts(params[0])) throw require('./helpers/agentToken').reverted(); // a plain token
   if (method === 'eth_call') return ethers.toBeHex(5n * 10n ** 18n, 32); // a token balance, for a sale
   throw new Error(`unexpected RPC ${method}`);
 };

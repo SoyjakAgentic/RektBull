@@ -66,8 +66,20 @@ test('Virtuals: a BondingV5 token, read from its contracts', async t => {
         ? lp.BONDING.encodeFunctionResult('tokenInfo', [T(1), OLD, PAIR, ethers.ZeroAddress, [OLD, 'o', 'o', 'OLD', e18(1_000_000_000), 0, 0, 0, 0, 0, 0, 0], '', '', '', '', '', '', true, false])
         : lp.BONDING.encodeFunctionResult('tokenInfo', [ethers.ZeroAddress, ethers.ZeroAddress, ethers.ZeroAddress, ethers.ZeroAddress, [ethers.ZeroAddress, '', '', '', 0, 0, 0, 0, 0, 0, 0, 0], '', '', '', '', '', '', false, false]);
     }
-    throw new Error(`call reverted: ${t2}`); // Clanker, Zora: not theirs
+    if (clankerDown && t2 === lp.ADDR.clanker) throw Object.assign(new Error('rate limit exceeded'), { fromNode: true, code: -32005 });
+    throw Object.assign(new Error(`call reverted: ${t2}`), { fromNode: true, code: 3 }); // Clanker, Zora: not theirs (the node's own answer)
   };
+  let clankerDown = false;
+
+  // Clanker's probe rate-limited: BondingV5's record still names the coin, so it's still Virtuals'.
+  clankerDown = true;
+  assert.equal((await lp.identify('base', V5)).launchpad, 'virtuals', 'one probe\'s failed read doesn\'t hide another\'s record');
+  // No launchpad claims this coin and one probe couldn't be read: unknown, so it throws and isn't kept.
+  const NOBODY = T(0xee);
+  await assert.rejects(lp.identify('base', NOBODY), /rate limit/);
+  clankerDown = false;
+  assert.deepEqual(await lp.identify('base', NOBODY), { launchpad: null }, 'read again once it answers');
+  cache._memory.clear();
 
   const v = await lp.identify('base', V5);
   assert.deepEqual([v.launchpad, v.version, v.state, v.bonding, v.frouter, v.project_60_days, v.ticker], ['virtuals', 5, 'curve', lp.ADDR.bondingV5, lp.ADDR.frouterV3, true, 'NEWV']);

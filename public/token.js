@@ -105,10 +105,14 @@
     const anti = pad.curve?.anti_sniper;
     if (anti && (anti.buy_pct || anti.sell_pct)) out.push(el('p', { class: 'risk' }, `Virtuals' anti-sniper tax is running: ${anti.buy_pct}% extra to buy, ${anti.sell_pct}% extra to sell now`, anti.ends_at ? `, falling to 0 by ${new Date(anti.ends_at).toLocaleTimeString()}` : '', '. ', el('span', { class: 'source' }, `(${anti.source})`)));
     if (pad.project_60_days) out.push(el('p', { class: 'bad' }, 'A "Project 60 days" launch: Virtuals\' operators can withdraw all the money and tokens from its curve, and if they do, holders can\'t sell. ', el('span', { class: 'source' }, '(BondingV5 and FRouterV3, verified source)')));
+    // What a Virtuals coin's own code allows, on the curve and after graduation (docs/LAUNCHES.md); a buy asks the user to confirm it.
+    if (pad.id === 'virtuals') out.push(el('p', { class: 'risk' }, 'A Virtuals coin: its code lets Virtuals block transfers of it to any address (its pool too, which stops sales) and raise its tax on sales, or on moving it out of a smart-contract wallet, to any rate. That\'s what the code allows, not a claim that Virtuals has done it. ', el('span', { class: 'source' }, '(Virtuals\' AgentToken, verified source)')));
     if (pad.legacy) out.push(el('p', { class: 'small muted' }, 'On Virtuals\' old bonding curve, which has had no launches or buys since Virtuals moved to a new contract. RektBull only sells on it, so holders can get out.'));
     if (pad.agent_token && pad.agent_token !== token) out.push(el('p', {}, `It now trades as `, el('a', { href: `/token?chain=${chain}&token=${pad.agent_token}` }, el('code', {}, short(pad.agent_token))), '.'));
     for (const f of pad.facts || []) out.push(el('p', { class: 'small' }, f));
-    out.push(el('p', {}, el('a', { href: pad.link, rel: 'noopener', target: '_blank' }, `Its page on ${pad.name}`), el('span', { class: 'source' }, ` (${pad.source})`)));
+    out.push(pad.link
+      ? el('p', {}, el('a', { href: pad.link, rel: 'noopener', target: '_blank' }, `Its page on ${pad.name}`), el('span', { class: 'source' }, ` (${pad.source})`))
+      : el('p', { class: 'source' }, `(${pad.source})`));
     if (pad.state === 'curve' && ['virtuals', 'fourmeme'].includes(pad.id)) out.push(gradWatch());
     $('tp-pad').replaceChildren(...out);
   }
