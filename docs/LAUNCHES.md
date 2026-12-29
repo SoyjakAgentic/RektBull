@@ -83,6 +83,36 @@ launch was 54 hours earlier. RektBull reads BondingV5 first:
   operators (BE_OPS role) take all the money and tokens from such a curve. A buy
   needs the user to confirm they've read that; the token page and the live
   feed's card say it too.
+- **Virtuals' controls over the coin itself** (AgentToken, docs/BUDGET_ORDERS.md,
+  "the launchpads' own controls"): on the curve and after graduation, its owner
+  and Virtuals' agent factory can refuse transfers to any address (the coin's
+  pool too, which stops sales; a blacklist checks only the recipient, so a
+  wallet blacklisted after buying can still sell), make any contract a "pool"
+  (a smart-contract wallet too, not a plain one) and tax transfers to and from
+  pools at any rate. Every Virtuals buy on the Trade desk, curve or graduated,
+  asks the user to confirm that (`virtuals_controls`, from
+  `src/trade/virtualsControls.js`), as what the code allows, not a claim that
+  Virtuals has used it; the token page says it too. On the curve, a "Project 60
+  days" curve's drain risk is asked in the same confirmation, so confirming covers
+  only risks the user was shown. Before the buy, RektBull also reads the coin's
+  contract for the user's wallet: a wallet blocked from receiving the coin is
+  refused (the buy couldn't deliver it), even if another of the reads failed; a
+  wallet marked a pool, or a tax above Virtuals' usual 1%, is one more risk to
+  confirm, named by the value read (every confirmation names the risks by id,
+  so a changed value is asked again); a read that fails is one too, saying why. A
+  Virtuals agent token that graduation made at its own address isn't in the
+  curve's records, so a coin on Base is also known by its own code: one that
+  answers AgentToken's blacklist, "pool" and tax calls gets the same checks and
+  notice, whoever made it. When it can't be told whether a coin is Virtuals' (the
+  launchpads, or the coin's code, couldn't be read), the buy is refused, saying
+  why, and asks the user to try again in a moment (the owner, 28 December 2026):
+  it's a failed read, which usually clears, and what it could hide can't be undone
+  after buying. A failed lookup isn't kept as "no launchpad". Only the
+  contract's own refusal (a revert) counts as "not there": a node's other errors,
+  such as a rate limit, and answers that don't decode are failed reads (a coin
+  that answers "0x" is checked for code: none there is "not an AgentToken"). One
+  launchpad's failed read doesn't hide another's record of the coin. Sales skip all of
+  it: a sale is how you get out.
 - **A token not open yet** (made with `preLaunch`, `launchExecuted` false) is
   refused: Virtuals' contract refuses its buys and sells until it launches.
 - **The old curve** is only sold on: a buy there is refused, saying why, and

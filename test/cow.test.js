@@ -115,7 +115,8 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   t.after(() => { rpc.evmRpc = realEvm; });
   const realPrepare = rules.prepare;
   let prepared = { checks: [{ check: 'token_risk', ok: true, detail: 'verdict low' }, { check: 'tax', ok: true, detail: '0%' }], quote: { sellAmount: 100000000n, buyAmount: ZX_BUY, taxBps: 0, fee: { pct: 1 } } };
-  rules.prepare = async args => { assert.strictEqual(args.wallet, U); if (prepared instanceof Error) throw prepared; return prepared; };
+  let askedAck = null;
+  rules.prepare = async args => { assert.strictEqual(args.wallet, U); askedAck = args.acknowledgeRisks; if (prepared instanceof Error) throw prepared; return prepared; };
   t.after(() => { rules.prepare = realPrepare; });
 
   // CoW's order book: the real quote, for whatever was asked; placing answers the uid it computes.
@@ -170,6 +171,10 @@ test('the whole flow: quote, approval, signature, placed, filled with its positi
   // TD-7: CoW's price is held to 0x's for the same buy. A quote more than 3% below it is refused, not signed as the limit.
   prepared = { ...prepared, quote: { ...prepared.quote, buyAmount: ZX_BUY * 110n / 100n } };
   await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100 }), /below 0x's price for the same trade/);
+  // Risks are confirmed by id, as the Trade desk confirms them: a blanket yes is refused (#266 review).
+  await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100, acknowledge_risks: ['upgradeable', 'upgradeable'] }), /below 0x's price/);
+  assert.deepStrictEqual(askedAck, ['upgradeable']);
+  await assert.rejects(cow.quote(acct, { chain: 'base', side: 'buy', token: TOKEN, base: 'USDC', amount_usd: 100, acknowledge_risks: true }), e => e.status === 400 && /list of risk ids/.test(e.message));
   // Where 0x refused RektBull's fee, its quote is held to CoW's terms by taking the 1% off it: 3.3% above CoW's without
   // the fee is about 2.3% with it, inside the 3% allowed (compared fee-free, it would have been refused).
   prepared = { ...prepared, quote: { ...prepared.quote, buyAmount: ZX_BUY * 1033n / 1000n, fee: null } };

@@ -36,9 +36,10 @@ test('exits with a buy on Base: valued at the buy\'s price, approved in its batc
   const launches = require('../src/services/launches');
   const dexscreener = require('../src/providers/dexscreener');
   const prices = require('../src/providers/prices');
-  const orig = { identify: lp.identify, quick: dd.quickCheck, forTrade: launches.forTrade, pairs: dexscreener.pairs, usd: prices.usdPrice };
+  const vcontrols = require('../src/trade/virtualsControls');
+  const orig = { agent: vcontrols.isAgentToken, identify: lp.identify, quick: dd.quickCheck, forTrade: launches.forTrade, pairs: dexscreener.pairs, usd: prices.usdPrice };
   t.after(async () => {
-    lp.identify = orig.identify; dd.quickCheck = orig.quick; launches.forTrade = orig.forTrade; dexscreener.pairs = orig.pairs; prices.usdPrice = orig.usd;
+    vcontrols.isAgentToken = orig.agent; lp.identify = orig.identify; dd.quickCheck = orig.quick; launches.forTrade = orig.forTrade; dexscreener.pairs = orig.pairs; prices.usdPrice = orig.usd;
     orders._setProvider(null); Object.assign(env, saved);
     await db.getPool().end();
   });
@@ -54,6 +55,7 @@ test('exits with a buy on Base: valued at the buy\'s price, approved in its batc
     return { liquidityAvailable: true, sellAmount: params.sellAmount, buyAmount: String(BigInt(params.sellAmount) * 97n / 10n ** 15n), minBuyAmount: '1', transaction: { to: AH, data: '0xfeed', value: '0' } };
   });
   lp.identify = async () => ({ launchpad: null });
+  vcontrols.isAgentToken = async () => false; // BULL isn't an AgentToken: no real Base node
   dd.quickCheck = async () => ({ verdict: 'low', flags: [], disagreements: [] });
   launches.forTrade = async () => ({ young: false, risk: 'ok', detail: 'its first pool opened 90 days ago (DexScreener)' });
   dexscreener.pairs = async (c, tokens) => Object.fromEntries(tokens.map(tk => [tk, { price_usd: 0.1, symbol: 'BULL' }]));

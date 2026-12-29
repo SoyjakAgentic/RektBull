@@ -66,7 +66,86 @@ function warnings(c) {
   return out;
 }
 
+/**
+ * The Trade desk's high risk on every Virtuals buy (the coin goes to the user's own wallet, not a hold): what the coin's
+ * code allows, not a claim that Virtuals has used it. A plain wallet can't be made a "pool", and a blacklist checks only
+ * the recipient, so a wallet blacklisted later can still sell; what can stop a sale is the coin's pool blacklisted, or
+ * its tax on transfers to pools raised.
+ */
+const TRADE_RISK = {
+  id: 'virtuals_controls', severity: 'high',
+  title: 'Virtuals can block transfers of this coin to any address and tax its transfers to and from contracts at any rate',
+  evidence: 'AgentToken (V3 and V4): the coin\'s owner and Virtuals\' agent factory can, before and after graduation, refuse transfers to any address (addBlacklistAddress; its pool too, which stops sales), make any contract a "liquidity pool" (addLiquidityPool; a smart-contract wallet too, not a plain one) and set the tax on transfers from and to pools at any rate, with no cap (setProjectTaxRates)',
+  source: 'Virtuals\' AgentToken contract (verified source on Base)',
+};
+const TRADE_RISK_MESSAGE = 'This is a Virtuals coin: its code lets Virtuals block transfers of it to any address (its pool too, which stops sales) and raise its tax on sales, or on moving it out of a smart-contract wallet, to any rate. That\'s what the code allows, not a claim that Virtuals has done it. Read it, then confirm to go ahead.';
+
+/**
+ * For the Trade desk, read now: { wallet_blocked, wallet_is_pool, buy_tax_bps, sell_tax_bps } for the wallet that would
+ * hold the coin. A read that fails throws, except that a wallet read as blocked is { wallet_blocked: true } whatever
+ * else failed: that alone refuses the buy.
+ */
+async function forWallet(read, token, wallet) {
+  const [blocked, pool, t] = await Promise.allSettled([
+    read('base', token, AGENT, 'blacklists', [wallet]), read('base', token, AGENT, 'isLiquidityPool', [wallet]), readTaxes(read, token),
+  ]);
+  if (blocked.status === 'fulfilled' && blocked.value) return { wallet_blocked: true };
+  const failed = [blocked, pool, t].find(r => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  return { wallet_blocked: false, wallet_is_pool: !!pool.value, ...t.value };
+}
+
+/**
+ * Does the coin's own code have AgentToken's controls (a blacklist, "pools" and their tax)? A Virtuals agent token that
+ * a graduation made, at its own address, isn't in the curve's records, so it's known by its code: every coin that
+ * answers these is warned of them, whoever made it. A call the coin refuses (a revert) is a no, kept a day. A node
+ * answers "0x" for an address with no code, so an answer that doesn't decode is checked against the address's code:
+ * none is a no (not kept: code may be put there); code that gave it, like any read that fails (no endpoint answered,
+ * a node's own error such as a rate limit), throws and isn't kept, and the buy is asked to confirm that it couldn't
+ * be told.
+ */
+async function isAgentToken(read, token, codeAt = t => require('../providers/rpc').evmRpc('base', 'eth_getCode', [t, 'latest'])) {
+  const cache = require('../lib/cache');
+  const key = `virtuals:agent_token:${token}`;
+  const hit = await cache.get(key);
+  if (hit !== null && hit !== undefined) return hit;
+  const answers = (fn, args) => read('base', token, AGENT, fn, args).then(() => true, err => {
+    if (require('../providers/rpc').isRevert(err) || err.code === 'CALL_EXCEPTION') return false;
+    if (err.code === 'BAD_DATA') return 'undecoded';
+    throw err;
+  });
+  const got = await Promise.all([
+    answers('projectBuyTaxBasisPoints'), answers('isLiquidityPool', [ZERO]), answers('blacklists', [ZERO]),
+  ]);
+  if (got.includes('undecoded')) {
+    const code = await codeAt(token);
+    if (!code || code === '0x') return false; // no contract there: nothing to have controls
+    throw Object.assign(new Error('the coin\'s contract gave an answer to AgentToken\'s calls that doesn\'t decode'), { code: 'BAD_DATA' });
+  }
+  const yes = got.every(Boolean);
+  await cache.set(key, yes, 86400);
+  return yes;
+}
+const ZERO = '0x0000000000000000000000000000000000000000';
+
+/** A view call on Base through RektBull's RPC (providers/rpc, counted like every call), for callers without their own. */
+async function readOnBase(chain, to, iface, fn, args = []) {
+  const raw = await require('../providers/rpc').evmRpc(chain, 'eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']);
+  const r = iface.decodeFunctionResult(fn, raw);
+  return r.length === 1 ? r[0] : r;
+}
+
+/** What's changed from Virtuals' usual for that wallet, as high risks to confirm (each id names the value seen); the block is the caller's refusal. */
+function walletRisks(c) {
+  const out = [];
+  const risk = (id, title) => out.push({ id: `virtuals_${id}`, severity: 'high', title, evidence: `read now from the coin's contract: ${title}`, source: SOURCE });
+  if (c.wallet_is_pool) risk(`wallet_is_pool_${c.buy_tax_bps}_${c.sell_tax_bps}`, `Virtuals' token admin has marked your wallet a "liquidity pool", so moving the coin out of it pays its tax (${pct(c.buy_tax_bps)} now)`);
+  if (c.buy_tax_bps > USUAL_TAX_BPS) risk(`buy_tax_${c.buy_tax_bps}`, `this coin's tax on buys is ${pct(c.buy_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}`);
+  if (c.sell_tax_bps > USUAL_TAX_BPS) risk(`sell_tax_${c.sell_tax_bps}`, `this coin's tax on sales is ${pct(c.sell_tax_bps)}, above Virtuals' usual ${pct(USUAL_TAX_BPS)}`);
+  return out;
+}
+
 /** The warnings as one sentence. */
 const describe = list => list.map(w => w.text).join('; ');
 
-module.exports = { controls, taxes, warnings, describe, AGENT, USUAL_TAX_BPS, SOURCE };
+module.exports = { controls, taxes, warnings, describe, forWallet, isAgentToken, readOnBase, walletRisks, TRADE_RISK, TRADE_RISK_MESSAGE, AGENT, USUAL_TAX_BPS, SOURCE };

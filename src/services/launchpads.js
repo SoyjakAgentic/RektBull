@@ -118,6 +118,13 @@ async function call(to, iface, fn, args = [], chain = 'base') {
   return iface.decodeFunctionResult(fn, raw);
 }
 const tryCall = (...a) => call(...a).catch(() => null);
+// For the launchpads' records: a call the contract refuses (a revert) is "not there". A read that fails (no endpoint
+// answered, a node's own error such as a rate limit, or an answer these known contracts can't have given, one that
+// doesn't decode) throws, so it isn't kept as "no launchpad".
+const lookUp = (...a) => call(...a).catch(err => {
+  if (rpc.isRevert(err) || err.code === 'CALL_EXCEPTION') return null;
+  throw err;
+});
 const bsc = (to, iface, fn, args) => call(to, iface, fn, args, 'bsc');
 const ZERO = '0x0000000000000000000000000000000000000000';
 
@@ -279,16 +286,21 @@ async function identify(chain, token) {
   }
   if (chain !== 'base') return { launchpad: null };
   const who = await cached(`launchpad:id:${token}`, 86400, async () => {
-    const [c, z, v5, v] = await Promise.all([
-      tryCall(ADDR.clanker, CLANKER, 'deploymentInfoForToken', [token]),
-      tryCall(ADDR.zora, ZORA, 'getVersionForDeployedCoin', [token]),
-      tryCall(ADDR.bondingV5, BONDING_V5, 'tokenInfo', [token]),
-      tryCall(ADDR.bonding, BONDING, 'tokenInfo', [token]),
+    // Each probe on its own: one launchpad's record answers whatever another's read did. Only when none claims the
+    // coin does a failed read throw (not kept as "no launchpad").
+    const settled = await Promise.allSettled([
+      lookUp(ADDR.clanker, CLANKER, 'deploymentInfoForToken', [token]),
+      lookUp(ADDR.zora, ZORA, 'getVersionForDeployedCoin', [token]),
+      lookUp(ADDR.bondingV5, BONDING_V5, 'tokenInfo', [token]),
+      lookUp(ADDR.bonding, BONDING, 'tokenInfo', [token]),
     ]);
+    const [c, z, v5, v] = settled.map(r => (r.status === 'fulfilled' ? r.value : null));
     if (c && String(c.token).toLowerCase() === token) return { launchpad: 'clanker', hook: String(c.hook).toLowerCase(), locker: String(c.locker).toLowerCase() };
     if (z && Number(z[0]) > 0) return { launchpad: 'zora', version: Number(z[0]) };
     if (v5 && String(v5.token).toLowerCase() === token) return { launchpad: 'virtuals', version: 5 };
     if (v && String(v.token).toLowerCase() === token) return { launchpad: 'virtuals' };
+    const failed = settled.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
     return { launchpad: null };
   });
   if (who.launchpad === 'clanker') {

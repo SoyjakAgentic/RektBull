@@ -271,6 +271,18 @@ test('four.meme (BNB Chain): recognised from its helper contract; its curve; the
     assert.match(c.source, /four\.meme's TokenManager2/);
     assert.match(c.note, /graduate to PancakeSwap/);
     await assert.rejects(launches.curves({ chain: 'ethereum' }), /chain must be one of: base, bsc/);
+
+    // On Base, a lookup no endpoint answered isn't kept as "no launchpad": it throws, and the next one reads again.
+    const BASE_COIN = T('6');
+    rpc.evmRpc = async () => { throw Object.assign(new rpc.RpcError('eth_call on base: every endpoint failed (timeout)'), { transient: true }); };
+    await assert.rejects(lp.identify('base', BASE_COIN), /every endpoint failed/);
+    // Nor is a node's own error that isn't a revert (a rate limit): it says nothing about the coin.
+    rpc.evmRpc = async () => { throw Object.assign(new rpc.RpcError('rate limit exceeded'), { fromNode: true, code: -32005 }); };
+    await assert.rejects(lp.identify('base', BASE_COIN), /rate limit/);
+    let calls = 0;
+    rpc.evmRpc = async () => { calls++; throw Object.assign(new rpc.RpcError('execution reverted'), { fromNode: true, code: 3 }); };
+    assert.deepEqual(await lp.identify('base', BASE_COIN), { launchpad: null }, 'each launchpad\'s own answer: not its coin');
+    assert.equal(calls, 4, 'read again, not the failure kept');
   } finally { rpc.evmRpc = realRpc; }
 });
 
@@ -308,6 +320,8 @@ test('launchpads: Clanker, Zora and Virtuals recognised from their own contracts
     if (to === PAIR) return iface.pair.encodeFunctionResult('getReserves', [e18(500_000_000), e18(9000)]);
     if (to === lp.ADDR.frouter) return iface.frouter.encodeFunctionResult('factory', [FFAC]);
     if (to === FFAC) return iface.ffac.encodeFunctionResult(data.startsWith(iface.ffac.getFunction('buyTax').selector) ? 'buyTax' : 'sellTax', [1]);
+    // BondingV5 refuses these coins (its own answer: not its coin), as against a read no node answered.
+    if (to === lp.ADDR.bondingV5) throw Object.assign(new rpc.RpcError('execution reverted'), { fromNode: true, code: 3 });
     throw new Error(`unexpected call to ${to}`);
   };
   try {

@@ -48,6 +48,13 @@ async function call(chain, method, params, { timeout = 12000, urls = rpcUrls(cha
   throw Object.assign(new RpcError(`${method} on ${chain}: every endpoint failed (${lastErr?.message || 'unknown error'})`), { transient, errors });
 }
 
+/**
+ * Did the contract itself refuse the call (a revert, or code that can't run it)? Only that is an answer about the
+ * contract: any other error a node returns (a rate limit, an internal error, a busy node) says nothing about it.
+ */
+const REVERTED = /revert|invalid opcode|invalid jump/i;
+const isRevert = err => !!err?.fromNode && (err.code === 3 || REVERTED.test(String(err.message || '')));
+
 const evmRpc = (chain, method, params, opts) => call(chain, method, params, opts);
 /** eth_getLogs for a filter, from endpoints that answer log queries. */
 const evmLogs = (chain, filter, opts = {}) => call(chain, 'eth_getLogs', [filter], { ...opts, urls: logsRpcUrls(chain), retryRefusals: true });
@@ -55,4 +62,4 @@ const evmLogs = (chain, filter, opts = {}) => call(chain, 'eth_getLogs', [filter
 const evmTopicLogs = (chain, filter, opts = {}) => call(chain, 'eth_getLogs', [filter], { ...opts, urls: topicLogsRpcUrls(chain), retryRefusals: true });
 const solanaRpc = (method, params, opts) => call('solana', method, params, opts);
 
-module.exports = { evmRpc, evmLogs, evmTopicLogs, solanaRpc, RpcError };
+module.exports = { evmRpc, evmLogs, evmTopicLogs, solanaRpc, RpcError, isRevert };

@@ -139,14 +139,15 @@
   // trade changes. Clicking within 30 seconds of it sends the trade straight to the wallet; the server
   // checks everything again on a fresh price, and refuses if the price is now past the preview's worst case.
   const FRESH_MS = 28 * 1000; // a little under the server's 30 seconds, for the round trip
-  const tradeState = { preview: null, previewing: null, seq: 0, edits: 0, ack: false, presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
+  const tradeState = { preview: null, previewing: null, seq: 0, edits: 0, ack: [], presets: { buy: [25, 50, 100], sell: [25, 50, 100] } };
   const isSell = () => $('side').value === 'sell';
   const SOL_MINT = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
   const tokenOk = () => (isSolanaChain() ? SOL_MINT : /^0x[0-9a-fA-F]{40}$/).test($('token').value.trim());
   const input = () => ({
     chain: $('chain').value, side: $('side').value, base: $('base').value, token: $('token').value.trim(),
     ...(isSell() ? { sell_fraction: Number($('fraction').value) / 100 } : { amount_usd: Number($('amount').value) }),
-    ...(tradeState.ack ? { acknowledge_risks: true } : {}),
+    // The risks confirmed, by id: only those the page showed (a risk found since is asked again).
+    ...(tradeState.ack.length ? { acknowledge_risks: tradeState.ack } : {}),
     ...(tradeState.snipe && isSolanaChain() && !isSell() ? { snipe: true } : {}),
     // The wallet can sign without sending: the server adds the user's tip, and sends it through Jito or Helius Sender.
     ...(isSolanaChain() && RB.solCanSign() ? { sign_only: true } : {}),
@@ -241,7 +242,7 @@
 
   let debounce = null;
   function changed({ keepAck = false } = {}) {
-    if (!keepAck) tradeState.ack = false;
+    if (!keepAck) tradeState.ack = [];
     tradeState.refreshOff = false;
     labelGo();
     clearTimeout(debounce);
@@ -302,7 +303,7 @@
     $('plan').replaceChildren(
       el('p', { class: 'risk' }, data.message),
       el('ul', {}, (data.risks || []).map(r => el('li', { class: 'risk' }, r.title, ' — ', r.evidence || ''))),
-      el('label', {}, el('span', {}, 'I\'ve read these risks and want to go ahead'), el('input', { type: 'checkbox', id: 'ack', onchange: e => { if (e.target.checked) { tradeState.ack = true; previewNow(); } } })),
+      el('label', {}, el('span', {}, 'I\'ve read these risks and want to go ahead'), el('input', { type: 'checkbox', id: 'ack', onchange: e => { if (e.target.checked) { tradeState.ack = [...new Set([...tradeState.ack, ...(data.risks || []).map(r => r.id)])]; previewNow(); } } })),
     );
     say('trade-msg', 'Tick the box to confirm you\'ve read the risks, then trade.', 'bad');
   }
