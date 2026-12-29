@@ -268,7 +268,9 @@ program refuses anything below it.
 **Placing.** The checks are the Trade desk's for a buy (`trade/solana.js`):
 - the per-trade amount;
 - RektBull's token check: a critical risk refuses, an unanswered "can it be
-  sold?" refuses, and high risks are shown and must be confirmed;
+  sold?" refuses, and high risks are shown and must be confirmed, by id (the
+  ids in the refusal's `risks`, sent back as `acknowledge_risks`; a risk not among
+  them is asked again, and a blanket `true` is a 400);
 - the bundle check for a coin under a week old;
 - selling straight back (Jupiter's quote);
 - the wallet's SOL, covering the order, the deposit, new accounts' rent and the

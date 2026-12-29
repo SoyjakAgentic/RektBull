@@ -87,6 +87,11 @@ test('EVM: a bundle funded through the deployer, already selling; an exchange-fu
   assert.ok(r.flags.some(f => f.severity === 'info' && /2 early buyers were funded from a busy wallet, not counted/.test(f.title)));
   assert.ok(!r.flags.some(f => f.severity !== 'info' && f.evidence.includes('0xeeee')), 'the exchange-funded pair raises nothing');
   assert.ok(r.flags.every(f => f.source), 'every finding names its source');
+  // Each flag has its own id, a group's from its funder: a buy confirms risks by id, so one never covers another.
+  const ids = r.flags.map(f => f.id);
+  assert.equal(new Set(ids).size, ids.length, `distinct ids: ${ids}`);
+  assert.equal(r.flags[0].id, `bundle:${'0x' + 'f'.repeat(40)}`);
+  assert.ok(ids.includes(`bundle_deployer:${'0x' + 'f'.repeat(40)}`) && ids.includes('deployer_linked'));
   assert.match(r.note, /Shared funding isn't proof of intent/);
   assert.deepEqual(r.not_checked, []);
 });

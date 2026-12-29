@@ -24,7 +24,7 @@
     $('so-prepare').addEventListener('click', prepare);
     $('so-setup-btn').addEventListener('click', setupNow);
     $('so-sign').addEventListener('click', place);
-    for (const id of ['so-token', 'so-share', 'so-spend', 'so-dip', 'so-stop', 'so-take', 'so-floor', 'so-slip', 'so-days', 'so-trail', 'so-steps', 'so-s1-take', 'so-s1-part', 'so-s2-take', 'so-s2-part', 'so-s3-take', 'so-s3-part']) $(id).addEventListener('input', () => { prepared = null; $('so-plan').hidden = true; $('so-sign').hidden = true; });
+    for (const id of ['so-kind', 'so-token', 'so-share', 'so-spend', 'so-dip', 'so-stop', 'so-take', 'so-floor', 'so-slip', 'so-days', 'so-trail', 'so-steps', 'so-s1-take', 'so-s1-part', 'so-s2-take', 'so-s2-part', 'so-s3-take', 'so-s3-part']) $(id).addEventListener('input', () => { prepared = null; $('so-plan').hidden = true; $('so-sign').hidden = true; });
     const chain = $('chain');
     if (chain) chain.addEventListener('change', () => { if (chain.value === 'solana' && $('token').value && !$('so-token').value) $('so-token').value = $('token').value; });
     showKind();
@@ -112,24 +112,42 @@
     return b;
   }
 
-  async function prepare(acknowledged = false) {
+  // `ack`: the ids of the risks the user read and confirmed (a refusal's risks), only for the order they were shown
+  // for: edited since, it's checked afresh. A click passes an event, not a list.
+  let checking = 0; // the latest check's turn
+  async function prepare(ack = []) {
+    if (!Array.isArray(ack)) ack = [];
     say('so-msg', 'Checking the coin, the price and the order in a simulation…');
     $('so-sign').hidden = true;
+    const asked = JSON.stringify(body());
+    // A reply is for the order asked about, from the latest check: one that comes back after the form was edited, or
+    // after a later check started, is dropped, so the plan shown and what's signed are always the form's (#267 review).
+    const turn = ++checking;
+    const stale = () => {
+      if (turn !== checking) return true;
+      if (JSON.stringify(body()) === asked) return false;
+      say('so-msg', 'The order changed while it was checked: check it again.');
+      return true;
+    };
+    let reply;
     try {
-      prepared = await api('POST', '/v1/solana/orders', { ...body(), ...(acknowledged === true ? { acknowledge_risks: true } : {}) });
+      reply = await api('POST', '/v1/solana/orders', { ...body(), ...(ack.length ? { acknowledge_risks: ack } : {}) });
     } catch (err) {
+      if (stale()) return;
       prepared = null;
       // High risks found by the buy checks: shown, and the user decides.
       if (err.data?.needs_acknowledgement) {
         $('so-plan').replaceChildren(el('strong', {}, 'Read these first'),
           el('ul', {}, ...err.data.risks.map(r => el('li', {}, `${r.title}${r.source ? ` (${r.source})` : ''}`))),
-          el('button', { class: 'btn', onclick: () => prepare(true) }, 'I\'ve read them: show the worst case'));
+          el('button', { class: 'btn', onclick: () => (JSON.stringify(body()) === asked ? prepare([...new Set([...ack, ...err.data.risks.map(r => r.id)])]) : prepare()) }, 'I\'ve read them: show the worst case'));
         $('so-plan').hidden = false;
         return say('so-msg', err.message, 'bad');
       }
       $('so-plan').hidden = true;
       return say('so-msg', err.message, 'bad');
     }
+    if (stale()) return;
+    prepared = reply;
     const p = prepared;
     const sym = p.order.symbol || short(p.order.token);
     const what = p.order.side === 'buy' ? `${p.order.spend_sol} SOL of ${sym}` : `${p.order.amount_whole.toLocaleString('en-US')} ${sym}`;

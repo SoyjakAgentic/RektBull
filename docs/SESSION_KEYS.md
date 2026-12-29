@@ -349,7 +349,11 @@ cost is a few dollars a month in total.
   it, so each retry names only the risk the latest refusal shows). Every
   confirmation on the Trade desk works this way, by id (`acknowledge_risks` is
   the list of the risks' ids, and anything else is refused with a 400): proposing,
-  a one-click trade and its preview, and a CoW quote. A risk found after the page
+  a one-click trade and its preview, a CoW quote, and a limit buy placed as an
+  order on BNB Chain, Base or Solana (`POST /v1/evm/orders`, `/v1/solana/orders`,
+  where a blanket `true` is a 400 whatever the order). Each risk has its own id,
+  the launch check's too (a bundle by the wallet that funded it), and a role's names
+  its holder, so confirming one bundle or one holder never covers another found since. A risk found after the page
   showed the others is asked again, and a proposal keeps only the ids of the
   risks it was shown. Two approvals of the same proposal at once can't undo each
   other: one whose re-check is refused fails the proposal only while it's still
