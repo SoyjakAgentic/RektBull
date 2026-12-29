@@ -112,18 +112,22 @@
     return b;
   }
 
-  async function prepare(acknowledged = false) {
+  // `ack`: the ids of the risks the user read and confirmed (a refusal's risks), only for the order they were shown
+  // for: edited since, it's checked afresh. A click passes an event, not a list.
+  async function prepare(ack = []) {
+    if (!Array.isArray(ack)) ack = [];
     say('so-msg', 'Checking the coin, the price and the order in a simulation…');
     $('so-sign').hidden = true;
+    const asked = JSON.stringify(body());
     try {
-      prepared = await api('POST', '/v1/solana/orders', { ...body(), ...(acknowledged === true ? { acknowledge_risks: true } : {}) });
+      prepared = await api('POST', '/v1/solana/orders', { ...body(), ...(ack.length ? { acknowledge_risks: ack } : {}) });
     } catch (err) {
       prepared = null;
       // High risks found by the buy checks: shown, and the user decides.
       if (err.data?.needs_acknowledgement) {
         $('so-plan').replaceChildren(el('strong', {}, 'Read these first'),
           el('ul', {}, ...err.data.risks.map(r => el('li', {}, `${r.title}${r.source ? ` (${r.source})` : ''}`))),
-          el('button', { class: 'btn', onclick: () => prepare(true) }, 'I\'ve read them: show the worst case'));
+          el('button', { class: 'btn', onclick: () => (JSON.stringify(body()) === asked ? prepare([...new Set([...ack, ...err.data.risks.map(r => r.id)])]) : prepare()) }, 'I\'ve read them: show the worst case'));
         $('so-plan').hidden = false;
         return say('so-msg', err.message, 'bad');
       }

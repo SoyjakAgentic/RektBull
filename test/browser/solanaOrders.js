@@ -46,7 +46,7 @@ const SIGNATURE = '5'.repeat(88);
   orders.prepare = async (_a, body) => {
     calls.push(['prepare', body]);
     if (body.kind === 'limit_buy') {
-      if (!body.acknowledge_risks) throw Object.assign(new Error('RektBull\'s checks found 1 high risk: Its supply can still be increased. Read them, then confirm to go ahead.'), { isTradeBlocked: true, status: 422, needsAcknowledgement: true, risks: [{ title: 'Its supply can still be increased', source: 'RektBull\'s token check' }] });
+      if (!body.acknowledge_risks?.includes('mint')) throw Object.assign(new Error('RektBull\'s checks found 1 high risk: Its supply can still be increased. Read them, then confirm to go ahead.'), { isTradeBlocked: true, status: 422, needsAcknowledgement: true, risks: [{ id: 'mint', title: 'Its supply can still be increased', source: 'RektBull\'s token check' }] });
       return {
         order: { ...open, id: 9, kind: 'limit_buy', kind_name: 'Limit buy', side: 'buy', spend_sol: '0.5', min_coins: 600.19, trigger_coins: 618.75, coins_when_placed: 495, bought_coins: 0 },
         worst_case: ['Worst case, even if RektBull were hacked: your 0.5 SOL buys 600.19 BULL (your limit less your slippage), the 1% fee included.'],
@@ -156,7 +156,7 @@ const SIGNATURE = '5'.repeat(88);
     assert.match(await page.textContent('#so-plan'), /your 0\.5 SOL buys 600\.19 BULL/);
     assert.match(await page.textContent('#so-plan'), /wrapped/);
     const buys = calls.filter(c => c[0] === 'prepare' && c[1].kind === 'limit_buy');
-    assert.deepEqual(buys.map(c => c[1].acknowledge_risks || false), [false, true]);
+    assert.deepEqual(buys.map(c => c[1].acknowledge_risks || false), [false, ['mint']], 'the ids of the risks shown, not a blanket yes');
     assert.deepEqual(Object.keys(buys[0][1]).sort(), ['days', 'dip_pct', 'kind', 'slippage_pct', 'spend_sol', 'token']);
     assert.deepEqual(errors, []);
     console.log('ok: the Solana orders card: off with its reason; the worst case before signing; placed from the wallet; cancelled; a limit buy with its risks read first');

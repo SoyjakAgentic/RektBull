@@ -265,7 +265,20 @@ test('orders on BNB Chain and Base, end to end: placed, signed, fired, filled by
 
   // 8. A limit buy on BNB Chain, on a four.meme curve: the buy checks, the wrapping and approval, and a fill on the curve itself.
   chain.native.set(owner, E18);
-  const lb = await orders.prepare(account, { chain: 'bsc', kind: 'limit_buy', token: FOUR, spend: 0.05, dip_pct: 20, slippage_pct: 3 });
+  // High risks are confirmed by id, as on the Trade desk: a blanket yes is a 400, a risk not confirmed is asked again.
+  const lbBody = { chain: 'bsc', kind: 'limit_buy', token: FOUR, spend: 0.05, dip_pct: 20, slippage_pct: 3 };
+  for (const kind of ['limit_buy', 'stop_loss']) {
+    await assert.rejects(orders.prepare(account, { ...lbBody, kind, acknowledge_risks: true }), err => err.status === 400 && /list of risk ids/.test(err.message));
+  }
+  await assert.rejects(orders.prepare(account, { ...lbBody, acknowledge_risks: [7] }), err => err.status === 400);
+  dd.quickCheck = async () => ({ verdict: 'high', flags: [{ id: 'mint', severity: 'high', title: 'Its supply can still be increased' }, { id: 'owner', severity: 'high', title: 'Its owner can change its rules' }] });
+  await assert.rejects(orders.prepare(account, lbBody), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'mint,owner');
+  await assert.rejects(orders.prepare(account, { ...lbBody, acknowledge_risks: ['mint'] }), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'owner' && /found 1 high risk: Its owner can change its rules\./.test(err.message));
+  const acked = await orders.prepare(account, { ...lbBody, acknowledge_risks: ['mint', 'owner'] });
+  assert.match(acked.checks.find(c => c.check === 'token_risk').detail, /you confirmed 2 high risks/);
+  await orders.cancel(account, acked.order.id);
+  dd.quickCheck = async () => ({ verdict: 'low', flags: [] });
+  const lb = await orders.prepare(account, lbBody);
   assert.equal(lb.order.spend_native, '0.05');
   assert.equal(lb.order.coins_when_placed, 990, '0.0495 BNB after the fee, at 20,000 a BNB');
   assert.equal(lb.order.trigger_coins, 1237.5);
