@@ -722,6 +722,13 @@ failing before its fix.
 | SI-6 (Info) OpenSSL accepted small-order Ed25519 public keys, so one fixed signature signed in as two Solana addresses nobody holds | `siws.signedBy` refuses small-order keys (y = 0, 1, p − 1 and the two of order 8, either sign) and encodings of y at or above p |
 | SI-7 (Info) Unlinking the EVM wallet neither named nor ended automatic GMX trading (it ended only at its next send, dropping a queued stop-loss) | `walletChange` names and ends GMX's grant (as `gmx/auto.js` ends one) and automatic GMX follows with the rest |
 
+Follow-up from the security review of the fixes: a Telegram chat a session linked, and "Trade from Telegram" a session
+switched on, outlived an unlink of the wallet that signed that session in (SI-1 ends the session, not what it set up).
+The chat now records the session's wallet (`alert_channels.linked_by`, from the link code's `signer`), and the switch
+its own (`telegram_trading.switched_on_by`); unlinking that wallet, either kind, names them in its confirmation and
+turns them off in the unlink's transaction (`walletChange.telegramEnds`, `test/telegramUnlink.test.js`). A chat or a
+switch that names no wallet counts as the unlinked wallet's.
+
 Not changed, as the audit found them sound or inherent: the challenge id is a bearer token, so a phished signature of
 RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on a domain mismatch; most Solana wallets
 don't check); the link message doesn't name the account, which is no worse than that; Telegram launch data can be

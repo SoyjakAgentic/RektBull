@@ -440,7 +440,7 @@ router.post('/v1/alerts/channels/telegram', requireAuth, fullSession, requireFre
   const r = require('../compliance/regions').blockedFor(req, 'telegram');
   if (r.blocked) return res.status(451).json({ error: 'region_blocked', message: r.reason });
   next();
-}, channelCall(req => alertChannels.startTelegram(req.account.id)));
+}, channelCall(req => alertChannels.startTelegram(req.account.id, req.account.sw)));
 router.post('/v1/alerts/channels/email', requireAuth, channelCall(req => alertChannels.startEmail(req.account.id, req.body?.email)));
 router.post('/v1/alerts/channels/push', requireAuth, channelCall(req => alertChannels.addPush(req.account.id, req.body?.subscription, req.body?.label)));
 router.patch('/v1/alerts/channels/:id', requireAuth, channelCall(req => alertChannels.update(req.account.id, req.params.id, req.body || {})));

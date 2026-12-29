@@ -263,21 +263,26 @@ async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = null 
     if (signer && (kind === 'evm' ? signer.toLowerCase() === String(me[col]).toLowerCase() : signer === me[col])) {
       throw Object.assign(new Error(`You're signed in with this wallet, so it can't unlink itself. Sign in with your other wallet (${me[other]}) first, then unlink this one.`), { status: 409, code: 'signed_in_with_it' });
     }
-    // The automatic trading the EVM wallet approved ends with it (auth/walletChange.js, OPEN_ITEMS 9): asked first.
-    let ended;
-    if (kind === 'evm') {
-      const ends = await walletChange.whatEnds(c, accountId);
-      // The answer counts only for what the page showed: this wallet, and this list (#214 review). Anything else (another
-      // wallet linked since, more turned on since) is asked again.
-      const confirm = { wallet: String(me[col]).toLowerCase(), ends };
-      const agreed = confirmEnds && typeof confirmEnds === 'object' && String(confirmEnds.wallet || '').toLowerCase() === confirm.wallet
-        && Array.isArray(confirmEnds.ends) && JSON.stringify(confirmEnds.ends) === JSON.stringify(ends);
-      if (ends.length && !agreed) {
-        throw Object.assign(new Error(`Unlinking this wallet ends ${listed(ends)}, which it approved: RektBull stops using it at once. To remove RektBull's key on those venues too, stop each one on its page first, while this wallet is still linked. Positions and orders already on those venues stay in that wallet's accounts there. Unlink anyway?`),
-          { status: 409, code: 'ends_automatic', ends, confirm });
-      }
-      if (ends.length) ended = await walletChange.end(c, accountId);
+    // The automatic trading the EVM wallet approved ends with it (auth/walletChange.js, OPEN_ITEMS 9), and, either kind,
+    // the Telegram chats its sessions linked and the "Trade from Telegram" they switched on (sign-in audit follow-up):
+    // asked first.
+    const automatic = kind === 'evm' ? await walletChange.whatEnds(c, accountId) : [];
+    const tg = await walletChange.telegramEnds(c, accountId, kind, me[col]);
+    const ends = [...automatic, ...tg.out];
+    // The answer counts only for what the page showed: this wallet, and this list (#214 review). Anything else (another
+    // wallet linked since, more turned on since) is asked again.
+    const confirm = { wallet: kind === 'evm' ? String(me[col]).toLowerCase() : String(me[col]), ends };
+    const answered = confirmEnds && typeof confirmEnds === 'object' ? String(confirmEnds.wallet || '') : '';
+    const agreed = !!answered && (kind === 'evm' ? answered.toLowerCase() : answered) === confirm.wallet
+      && Array.isArray(confirmEnds.ends) && JSON.stringify(confirmEnds.ends) === JSON.stringify(ends);
+    if (ends.length && !agreed) {
+      const venues = automatic.length ? ' To remove RektBull\'s key on those venues too, stop each one on its page first, while this wallet is still linked. Positions and orders already on those venues stay in that wallet\'s accounts there.' : '';
+      throw Object.assign(new Error(`Unlinking this wallet ends ${listed(ends)}: RektBull stops using ${ends.length === 1 ? 'it' : 'them'} at once.${venues} Unlink anyway?`),
+        { status: 409, code: 'ends_automatic', ends, confirm });
     }
+    let ended;
+    if (automatic.length) ended = await walletChange.end(c, accountId);
+    if (tg.out.length) ended = { ...(ended || {}), ...(await walletChange.endTelegram(c, accountId, tg)) };
     const { rows: [account] } = await c.query(`UPDATE accounts SET ${col} = NULL${kind === 'evm' ? ', contract_chain_id = NULL' : ''} WHERE id = $1 RETURNING id, wallet, solana_wallet`, [accountId]);
     return { token: issueToken(account, keep), account: present(account), ...(ended ? { ended } : {}) };
   });

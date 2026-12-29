@@ -65,6 +65,41 @@ async function stillLinked(c, accountId, wallet) {
   return !!a?.wallet && String(a.wallet).toLowerCase() === String(wallet || '').toLowerCase();
 }
 
+/**
+ * What a wallet's sessions set up in Telegram, ended when that wallet is unlinked, either kind (sign-in audit
+ * follow-up): a session counts only while its wallet is linked (middleware/auth.js), and a chat linked from one, or
+ * "Trade from Telegram" switched on from one, ends with it too, so a leaked key's sessions leave nothing behind. A chat
+ * or a switch that names no wallet is treated as this wallet's (it fails closed). The chats are turned off, not
+ * deleted: the Alerts page shows why, and the user links one again from a session of the wallet still linked.
+ */
+const sameWallet = (kind, a, b) => (kind === 'evm' ? String(a).toLowerCase() === String(b).toLowerCase() : String(a) === String(b));
+
+async function telegramEnds(c, accountId, kind, wallet) {
+  const { rows: chats } = await c.query(
+    `SELECT id, label, target, linked_by FROM alert_channels
+     WHERE account_id = $1 AND kind = 'telegram' AND verified_at IS NOT NULL AND disabled_at IS NULL ORDER BY id`, [accountId]);
+  const mine = chats.filter(ch => !ch.linked_by || sameWallet(kind, ch.linked_by, wallet));
+  const { rows: [t] } = await c.query('SELECT enabled, switched_on_by FROM telegram_trading WHERE account_id = $1', [accountId]);
+  const trading = !!t?.enabled && (!t.switched_on_by || sameWallet(kind, t.switched_on_by, wallet));
+  const out = [];
+  if (mine.length) out.push(mine.length === 1 ? `alerts and the Mini App in the Telegram chat it linked (${mine[0].label || `chat ${mine[0].target}`})` : `alerts and the Mini App in the ${mine.length} Telegram chats it linked`);
+  if (trading) out.push('"Trade from Telegram", which it switched on');
+  return { out, chats: mine.map(ch => ch.id), trading };
+}
+
+const TELEGRAM_WHY = 'The wallet that linked it was unlinked from the account. Link it again from the Alerts page.';
+
+/** Turns off what telegramEnds found, in the unlink's transaction. Returns how many chats, and whether the switch. */
+async function endTelegram(c, accountId, found) {
+  const chats = found.chats.length ? (await c.query(
+    `UPDATE alert_channels SET disabled_at = now(), disabled_reason = $3 WHERE account_id = $1 AND id = ANY($2::bigint[]) AND disabled_at IS NULL`,
+    [accountId, found.chats, TELEGRAM_WHY])).rowCount : 0;
+  const trading = found.trading
+    ? (await c.query('UPDATE telegram_trading SET enabled = false, switched_on_by = NULL, updated_at = now() WHERE account_id = $1 AND enabled', [accountId])).rowCount > 0
+    : false;
+  return { telegram_chats: chats, telegram_trading: trading };
+}
+
 const CHANGED = 'Your EVM wallet was unlinked from the account while this was being approved, so RektBull recorded nothing and won\'t use its key.';
 
-module.exports = { whatEnds, end, stillLinked, WHY, CHANGED };
+module.exports = { whatEnds, end, stillLinked, telegramEnds, endTelegram, WHY, CHANGED, TELEGRAM_WHY };

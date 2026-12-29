@@ -358,7 +358,7 @@ through), and say so on the page before the user confirms the change.
 **The wallet change: built (22 December 2026).** A wallet is linked only into an empty slot, so a change is always an
 unlink first. Unlinking the EVM wallet (`siwe.unlinkWallet`) now checks what that wallet approved (`walletChange.whatEnds`):
 the Hyperliquid, Aster and GMX grants, the Polymarket Session Key, the Hyperliquid and Aster follows, and Polymarket and
-GMX follows that copy automatically (GMX's since the sign-in audit, SI-7: before, it ended only at its next send). With any of them on, it's refused (409 `ends_automatic`) with a message naming them. The page
+GMX follows that copy automatically (GMX's since the sign-in audit, SI-7: before, it ended only at its next send). Unlinking either wallet also names the Telegram chats its sessions linked and "Trade from Telegram" if one switched it on (`walletChange.telegramEnds`, since the sign-in audit's follow-up), and turns them off. With any of them on, it's refused (409 `ends_automatic`) with a message naming them. The page
 shows that message in a confirmation dialog and unlinks only once the user confirms (`confirm_ends`, which names the
 wallet and the list shown: if either has changed by then, it's asked again). Then
 `walletChange.end` ends them all in the unlink's own transaction, with the account row locked, as a revoke ends them:

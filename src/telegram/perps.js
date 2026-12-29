@@ -68,8 +68,10 @@ async function setEnabled(account, enabled) {
     if (!(await auto.activeGrant(account.id))) no('Telegram commands trade through automatic trading: approve RektBull\'s agent, with your limits, first.');
   }
   await db.query(
-    `INSERT INTO telegram_trading (account_id, enabled, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`, [account.id, !!enabled]);
+    // Who switched it on: unlinking that wallet switches it off (auth/walletChange.js telegramEnds).
+    `INSERT INTO telegram_trading (account_id, enabled, updated_at, switched_on_by) VALUES ($1, $2, now(), $3)
+     ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now(), switched_on_by = EXCLUDED.switched_on_by`,
+    [account.id, !!enabled, enabled ? account.sw || null : null]);
   return status(account.id);
 }
 
