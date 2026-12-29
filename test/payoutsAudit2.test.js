@@ -142,6 +142,15 @@ test('second payouts audit: PO-1 to PO-5', { skip: !DB && 'set TEST_DATABASE_URL
     assert.strictEqual(w.status, 'sending', 'neither paid nor failed');
     assert.ok(w.stuck_at, 'marked stuck');
     assert.deepStrictEqual(w.prior_hashes, []);
+    // With no endpoint of our own set, the same: no receipt read, so no speed-up signed, only the broadcast.
+    const ownBase = process.env.RPC_URLS_BASE;
+    delete process.env.RPC_URLS_BASE;
+    onSign = async () => { signed++; };
+    chain.calls.length = 0;
+    try { await payouts.confirm(w); } finally { process.env.RPC_URLS_BASE = ownBase; onSign = null; }
+    assert.strictEqual(signed, 0, 'no speed-up signed without an endpoint of our own');
+    assert.ok(chain.calls.some(c => c.method === 'eth_sendRawTransaction'), 'broadcast again');
+    assert.ok(!chain.calls.some(c => c.method === 'eth_getTransactionReceipt'), 'no receipt read on a public endpoint');
     await fresh();
 
     // Solana: the status read fails, or no endpoint of our own is set any more (a restart without RPC_URLS_SOLANA).

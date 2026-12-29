@@ -363,7 +363,8 @@ async function confirm(w) {
     return;
   }
   if (unread) logger.warn('referral payout: its receipts could not be read; it is broadcast again', { withdrawal: w.id, error: unread.message });
-  if (w.speed_up_requested_at && !unread) {
+  // A speed-up is signed only once our own endpoint has read every receipt: never blind (CodeRabbit on #270).
+  if (w.speed_up_requested_at && at && !unread) {
     // A speed-up that can't be signed now (gas, the fee ceiling, a signer error) leaves the current transaction going out:
     // it is still the payout (third review, RR3-B5).
     const done = await speedUp(w).catch(async err => {
