@@ -1205,14 +1205,20 @@ async function afterClosed(row, g, { until = Infinity, stopAt = Date.now() + SWE
   const checked = []; // read as no longer resting (and not still on its way): done
   const seen = new Set(); // one recorded twice (by client and Aster's order id) is cancelled once
   let unread = false; // out of time before every exit was read: the rest next pass
+  // Once one is found still resting, reading stops at half the time left, so its cancel gets the rest: each pass cancels
+  // something rather than spending its time on reads (#268 review 5).
+  const readBy = Date.now() + Math.max(0, stopAt - Date.now()) / 2;
   for (const x of recorded.filter(hasExitRef)) {
     const ref = exitRef(x);
     if (done.has(exitName(ref))) continue;
-    if (Date.now() > stopAt) { unread = true; break; }
+    if (Date.now() > (exits.length ? readBy : stopAt)) { unread = true; break; }
     // One that can't be read is taken as still resting: cancelling is safe, and a cancel that fails warns the user.
     const st = await exitState(g, row.symbol, ref, purpose).catch(() => null);
     if (st?.orderId !== undefined && st?.orderId !== null) {
-      if (seen.has(String(st.orderId)) || done.has(String(st.orderId))) { checked.push(exitName(ref)); continue; }
+      // Recorded twice (an attempt by its client id, then placed by Aster's id): cancelled once, and not marked done for
+      // it, since it may still rest (#268 review 5). One an earlier go found gone or cancelled is done.
+      if (seen.has(String(st.orderId))) continue;
+      if (done.has(String(st.orderId))) { checked.push(exitName(ref)); continue; }
       seen.add(String(st.orderId));
     }
     if (!st?.status || ['NEW', 'PARTIALLY_FILLED'].includes(st.status) || inFlight(x, st)) exits.push(ref); // one still being sent too

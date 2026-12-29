@@ -267,7 +267,8 @@ orders for them, within the terms their wallet signed. The key is free.
   first, marked to sweep (`exits_missing_since`, with a `sweep` entry); the sweep itself runs in the pass's recovery,
   after its queued closes, never ahead of them. A pass's recovery takes on no row after 30 seconds (`RECOVERY_MS`), and
   neither a sweep nor an open's exits being placed again starts a read, cancel or exit after that (a sweep run on its
-  own: 20 seconds, `SWEEP_MS`). What's left waits for the next pass, which skips the exits already found gone,
+  own: 20 seconds, `SWEEP_MS`). Once a sweep has found one still resting, its reads stop at half the time left, so its
+  cancels get the rest: each pass cancels some rather than spending its time on reads. What's left waits for the next pass, which skips the exits already found gone,
   cancelled or placed, within the same 30 minutes (a request under way runs to its own timeout). So a close queued behind recovery never goes stale (#268 review).
   The cancels go as a copy's do: read first
   (one Aster can't give is taken as still resting), only with the grant held, never once the user has stopped

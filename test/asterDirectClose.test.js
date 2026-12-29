@@ -330,3 +330,43 @@ test('#268 review 4: restoring an open\'s exits starts no read past the pass\'s 
   assert.equal(r.exits_missing_since, null);
   assert.match(r.error, /placed after a delay/);
 });
+
+test('#268 review 5: an exit recorded twice (attempt, then placed) whose cancel waited is still cancelled next pass', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  // The attempt recorded by its client id, ahead of the entry Aster placed (a placing whose answer was read back).
+  const res = (await row(s, mine.id)).result;
+  const at = res.findIndex(x => x.exit && x.orderId);
+  res.splice(at, 0, { exit: res[at].exit, clientOrderId: res[at].clientOrderId });
+  await s.db.query('UPDATE aster_auto_intents SET result = $2 WHERE id = $1', [mine.id, JSON.stringify(res)]);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  // Every exit is read, the last slowly: out of time for the cancels, left to the next pass.
+  const realNow = Date.now;
+  let shift = 0; let n = 0;
+  Date.now = () => realNow() + shift;
+  t.after(() => { Date.now = realNow; });
+  s.onQuery = async () => { if (++n === 4) shift += 60000; };
+  await auto.tick();
+  let r = await row(s, c.id);
+  assert.equal(cancels(s).length, 0);
+  assert.ok(r.result.some(x => x.partial) && !r.result.some(x => x.swept));
+  s.onQuery = null;
+  Date.now = realNow;
+  await auto.tick();
+  r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED'], 'the one recorded twice too');
+});
+
+test('#268 review 5: a sweep whose reads would take all its time still cancels some each pass', { skip }, async t => {
+  const s = await setup(t, LIMITS);
+  const { mine, decided } = await opened(s);
+  const c = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'close' });
+  slowReads(t, s, 11000); // three exits at 11 seconds a read: more than a pass's time
+  await auto.tick();
+  assert.ok(cancels(s).length >= 1, 'the first pass cancels what it found');
+  for (let i = 0; i < 3 && !(await row(s, c.id)).result.some(x => x.swept); i++) await auto.tick();
+  const r = await row(s, c.id);
+  assert.ok(r.result.some(x => x.swept) && r.exits_missing_since === null);
+  assert.deepEqual(await statuses(s, mine.id, decided.id), ['CANCELED', 'CANCELED', 'CANCELED']);
+});
