@@ -165,7 +165,7 @@ last read. Per transaction and wallet, pushed or read:
 
 | What the logs show | Counted as | Extra lookup |
 | --- | --- | --- |
-| A token in and something out (a swap) | A buy of what came in, a sale of what went out | None |
+| A token in and something out (a swap) | A buy of what came in, a sale of what went out, only if the wallet sent the transaction itself: anyone can move a wallet's approved tokens out and send it a coin in one transaction, so a swap it didn't send is no signal (trade service second audit, TS-1) | The transaction |
 | Only a token in | A buy, only if the wallet sent the transaction and paid ETH or BNB with it | The transaction |
 | Only a token out | A sale, only if the wallet sent it and ETH or BNB came back: the router unwrapping WETH or WBNB (its `Withdrawal`, which also gives the amount), or four.meme's curve paying out | The receipt |
 | A token minted to the wallet or burnt from it | Not a trade (liquidity, vault or pool shares, a loan or its repayment) | None |
@@ -273,6 +273,10 @@ at once.
 ## Solana (built 23 November 2026, with the Yellowstone stream)
 
 `src/services/solanaTracker.js`.
+- **Only what the wallet signed.** A followed wallet's trade counts only in a
+  transaction it signed: anyone can send a coin to a wallet's token account
+  (it needn't sign to receive), so a transaction it didn't sign is never its
+  buy or sale, nor a signal to copy (trade service second audit, TS-1).
 - **Two streams.** Followed Solana wallets have a Yellowstone subscription of
   their own (`wallets`, filters of 200, up to 20), at "processed" commitment: a
   trade is seen as soon as the provider's node has executed it, about half a

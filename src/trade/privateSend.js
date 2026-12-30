@@ -91,14 +91,12 @@ const JITO_SPACING_MS = 1100; // Jito's limit: one request a second from an addr
 const JITO_WAIT_MS = 300; // the longest a send waits for a region to be free; longer, it goes the other ways at once
 const nextFree = new Map(); // block engine → when it may be sent to again
 
-/** Jito's tip accounts (8), from the block engine, kept a day. Never in a lookup table (Jito's rule). */
+/**
+ * Jito's tip accounts (8): the pinned list (JITO_TIP_ACCOUNTS, below), the executor's tips as the users' (trade service
+ * second audit, TS-6), never one a block engine names at the time. Never in a lookup table (Jito's rule).
+ */
 async function tipAccounts() {
-  return cached('jito:tip_accounts', 86_400, async () => {
-    const data = await track('jito', () => transport(`${jitoUrls()[0]}/api/v1/getTipAccounts`, { jsonrpc: '2.0', id: 1, method: 'getTipAccounts', params: [] }, 5000));
-    const list = [].concat(data?.result || []).filter(a => typeof a === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a));
-    if (!list.length) throw new Error('Jito gave no tip accounts');
-    return list;
-  });
+  return JITO_TIP_ACCOUNTS;
 }
 
 /**
@@ -367,6 +365,45 @@ function noOpCeiling(chain) {
   const wei = v * 1e9; // "Infinity", or so large it overflows: no ceiling (nothing re-priced, the owners told), never a throw
   return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
 }
+/**
+ * The most the executor's own trades (budget buys and sales, meme order fills) may pay per gas, in wei:
+ * EXECUTOR_MAX_FEE_GWEI_<CHAIN>, else the no-op's ceiling (trade service second audit, TS-5). 0n: no ceiling.
+ */
+function tradeFeeCeiling(chain) {
+  const own = process.env[`EXECUTOR_MAX_FEE_GWEI_${String(chain).toUpperCase()}`];
+  if (!own) return noOpCeiling(chain);
+  const wei = Number(own) * 1e9;
+  return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
+}
+
+/**
+ * An executor trade's fee kept under its chain's ceiling (TS-5), before it's signed: what the RPC filled in is lowered
+ * to the ceiling (a priority fee never above the most per gas), and when the node's own price now (eth_gasPrice) is
+ * over it, nothing is signed: an Error with `feeCeiling`, and the owners are told (once a day a chain). A bad or lying
+ * RPC can't make the executor pay more than the ceiling per gas; a real fee spike holds the trades until it passes.
+ */
+async function capTradeFee(chain, t, fee, label) {
+  const ceiling = tradeFeeCeiling(chain);
+  if (!ceiling) return t;
+  const gwei = v => Number(v) / 1e9;
+  const now = fee?.gasPrice ?? null;
+  if (now !== null && BigInt(now) > ceiling) {
+    const env = `EXECUTOR_MAX_FEE_GWEI_${String(chain).toUpperCase()}`;
+    await require('../alerts/owners').alertOwners({ monitorKind: 'executor_fee', source: 'RektBull\'s budget executor (trade service)' },
+      `executor_fee:${chain}`, `The executor's trades on ${chain} are held: fees are over the ceiling`,
+      `The network fee on ${chain} now (${gwei(now)} gwei, from RektBull's RPC) is over the executor's ceiling (${gwei(ceiling)} gwei, ${env}), so ${label} and the executor's other trades there wait until it falls. Budget exits wait too. If the fee is real, raising the ceiling lets them pay it; if not, the RPC endpoint is answering wrongly.`)
+      .catch(() => {});
+    throw Object.assign(new Error(`the network fee on ${chain} now (${gwei(now)} gwei) is over RektBull's ceiling (${gwei(ceiling)} gwei): it waits until it falls`), { feeCeiling: true });
+  }
+  const min = (a, b) => (a < b ? a : b);
+  if (t.maxFeePerGas != null) {
+    t.maxFeePerGas = min(BigInt(t.maxFeePerGas), ceiling);
+    if (t.maxPriorityFeePerGas != null) t.maxPriorityFeePerGas = min(BigInt(t.maxPriorityFeePerGas), t.maxFeePerGas);
+  }
+  if (t.gasPrice != null) t.gasPrice = min(BigInt(t.gasPrice), ceiling);
+  return t;
+}
+
 /** A no-op not mined this long after it was signed is re-signed at a higher fee (noOpFor's `over`). */
 const NOOP_REPRICE_MS = 10 * 60_000;
 
@@ -437,7 +474,7 @@ async function noOpFor(rawTx, exec, p, label, { over = null, ceiling = 0n } = {}
 
 module.exports = {
   relays, relayName, sendEvm, graceMs, jitoOn, jitoUrls, tipAccounts, tipLamports, sendJito, JITO_MIN_TIP, unreachable, noOpFor, signedBy, signerOf,
-  noOpCeiling, NOOP_REPRICE_MS, noOpStuck,
+  noOpCeiling, NOOP_REPRICE_MS, noOpStuck, tradeFeeCeiling, capTradeFee,
   senderOn, senderTip, sendSender, scrubSender, SENDER_TIP_ACCOUNTS, SENDER_MIN_TIP, leastPriorityPrice, solanaTips, viaOf, sendSolana,
   JITO_TIP_ACCOUNTS, USER_TIP_MAX_LAMPORTS, userTips,
   _setTransport: (post, getter) => { transport = post; if (getter) get = getter; nextFree.clear(); },

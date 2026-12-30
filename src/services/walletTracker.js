@@ -297,6 +297,13 @@ async function tradesIn(chain, logs, walletSet, txOf, receiptOf) {
     const qOut = moves.find(([t, v]) => v < 0n && quote[t]);
     const hasIn = moves.some(([, v]) => v > 0n); const hasOut = moves.some(([, v]) => v < 0n);
     let native = null;
+    if (hasIn && hasOut) {
+      // A swap only if the wallet sent the transaction itself (trade service second audit, TS-1): anyone's contract can
+      // log a Transfer out of the wallet without moving anything, and send it a little of another coin, which would
+      // read as the wallet buying that coin, and start every automatic copy of the wallet.
+      const tx = await txOf(e.tx).catch(() => null);
+      if (!tx || lower(tx.from) !== e.wallet) continue;
+    }
     if (!hasOut) {
       // Only received: a buy only if the wallet sent the transaction and paid ETH or BNB with it.
       const tx = await txOf(e.tx).catch(() => null);

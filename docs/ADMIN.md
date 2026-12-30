@@ -105,6 +105,17 @@ Each service is in one of three states:
   every buy RektBull's key makes (the AI's entries and automatic copies); a copied
   sale of what copying bought still goes out, as it does under a pause
   (docs/POLYMARKET.md, "Copy trading").
+- **Budgets' exits are the exception** (trade service second audit, TS-7): the
+  graduation sniper's Solana budgets, the BNB Chain and Base budgets and the DEX
+  budgets stop buying under the stop, but their exits (take-profit, stop-loss,
+  time, a followed wallet's sale, Meme Watch) keep selling, and a sale already
+  signed is still sent again until it lands: a stop never leaves a user holding
+  coins RektBull bought for them without the exits they set (docs/SNIPER.md,
+  docs/BUDGET_ORDERS.md). Each sale is still held to its budget's floor onchain.
+  No admin switch stops those sales: only turning a budget service off in its
+  settings (`SNIPER_ENABLED`, `MEME_BUDGETS_ENABLED`, `DEX_BUDGETS_ENABLED`) and
+  redeploying does, which stops its confirmations and read-backs too. The user can
+  always withdraw the coins from their hold.
 
 A stop is read from the database on every pass of the trade service, so it
 takes effect within one tick. It never stops a user acting from their own
