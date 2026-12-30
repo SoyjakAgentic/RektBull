@@ -51,6 +51,10 @@ async function main() {
     // Prices, agents' states and switches set in the admin panel: read again every minute (the web role does it per request).
     setInterval(() => require('./admin/settings').fresh(), 60 * 1000);
   }
+  // The worker and the trade service start from the owner's settings, not the defaults: their jobs start at once, and
+  // without this they'd run a minute on the environment's values (the Points rate, limits, agents' states: second
+  // payouts audit, PO-1). If they can't be read, the service doesn't start.
+  if ((role === 'worker' || role === 'trade' || role === 'all') && env.databaseUrl) await require('./admin/settings').reload();
   if ((role === 'worker' || role === 'all') && env.databaseUrl) {
     // Each job through admin/jobs.run: never two at once, and when it last worked is kept for the admin panel's health view.
     const job = (name, ms, fn) => setInterval(() => jobs.run(name, fn), ms);
