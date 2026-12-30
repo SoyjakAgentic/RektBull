@@ -294,3 +294,38 @@ test('#271 review: a reopen isn\'t lost when marking it fails once the retried c
   await copy.watch(leader);
   assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the reopen is still copied');
 });
+
+for (const [how, outcome] of [['cancelled', `status = 'cancelled'`], ['failed', `status = 'failed'`], ['executed with nothing filled', `status = 'done', filled_usd = 0`]]) {
+  test(`#271 review: a GMX copy whose open GMX ${how} while its close waited: the copy is closed and the reopen goes ahead`, { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+    const { s, leader, follow, tr } = await copied(t);
+    await s.db.query(`UPDATE hl_copy_follows SET venue = 'gmx' WHERE id = $1`, [follow.id]);
+    const crypto = require('node:crypto');
+    const hex = n => crypto.randomBytes(n).toString('hex');
+    const { rows: [g] } = await s.db.query(
+      `INSERT INTO gmx_auto_grants (id, account_id, wallet, key_id, subaccount, valid_until, max_trade_usd, max_day_usd, max_leverage, max_count, float_wei, top_up_wei)
+       VALUES ($1, $2, $3, $4, $5, now() + interval '1 day', 100, 1000, 2, 10, 0, 0) RETURNING id`,
+      [crypto.randomUUID(), s.acct.id, s.wallet, `gmx-sub-${hex(16)}`, `0x${hex(20)}`]);
+    const { rows: [o] } = await s.db.query(
+      `INSERT INTO gmx_auto_intents (id, account_id, grant_id, market, is_long, kind, size_usd, source, hl_follow_id, hl_coin, status, nonce)
+       VALUES ($1, $2, $3, $4, true, 'open', 100, 'hl_copy', $5, 'BTC', 'sent', 1) RETURNING id`,
+      [crypto.randomUUID(), s.acct.id, g.id, `0x${hex(20)}`, follow.id]);
+    await s.db.query(`UPDATE hl_copy_trades SET gmx_open_intent = $2 WHERE id = $1`, [tr.id, o.id]);
+    const gmx = require('../src/gmx/hlCopy');
+    const real = { open: gmx.copyOpen, close: gmx.copyClose };
+    const opens = []; let calls = 0;
+    gmx.copyClose = async (...a) => { if (!calls++) throw new Error('connection terminated unexpectedly'); return real.close(...a); };
+    gmx.copyOpen = async (f, p) => { opens.push(p.side); };
+    t.after(() => { gmx.copyOpen = real.open; gmx.copyClose = real.close; });
+    s.held[leader] = [pos('BTC', -1, 65400)]; // the trader flips
+    await copy.watch(leader); // the close fails
+    await copy.watch(leader); // GMX's open is on its way: the close is wanted once it executes
+    assert.ok((await s.db.query('SELECT close_wanted_at FROM hl_copy_trades WHERE id = $1', [tr.id])).rows[0].close_wanted_at);
+    assert.deepEqual(opens, []);
+    await s.db.query(`UPDATE gmx_auto_intents SET ${outcome}, finished_at = now() WHERE id = $1`, [o.id]); // GMX's outcome
+    await copy.watch(leader);
+    assert.equal((await s.db.query('SELECT status FROM hl_copy_trades WHERE id = $1', [tr.id])).rows[0].status, 'closed', 'nothing opened, so the copy is closed');
+    assert.deepEqual(opens, ['short'], 'and the trader\'s short is copied');
+    await copy.watch(leader);
+    assert.deepEqual(opens, ['short'], 'once');
+  });
+}

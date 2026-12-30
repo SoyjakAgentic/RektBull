@@ -505,8 +505,12 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
          OR EXISTS (SELECT 1 FROM gmx_auto_intents i WHERE i.close_of = t.gmx_open_intent AND i.kind = 'close' AND i.status IN ('queued', 'sending', 'sent')) AS closing
          FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id JOIN accounts a ON a.id = f.account_id
         WHERE f.leader = $1 AND f.status = 'active' AND t.reopen_pending ORDER BY t.closed_at`, [leader]);
-    for (const { copy_id: copyId, coin, copy_status: copyStatus, close_wanted_at: wanted, closing, ...f } of reopens) {
+    for (const { copy_id: copyId, coin, copy_status: status, close_wanted_at: wanted, closing, ...f } of reopens) {
       deferred.add(`${f.id} ${coin}`); // not opened again below in this read
+      let copyStatus = status;
+      // GMX's open, whose close was waiting for it to execute, was cancelled or failed, or filled nothing: the copy is
+      // closed (nothing to close), and the reopen goes ahead (#271 review).
+      if (copyStatus === 'open' && wanted && f.venue === 'gmx' && await require('../gmx/hlCopy').closeUnopened(lease, copyId)) copyStatus = 'closed';
       if (closing || (copyStatus === 'open' && wanted) || unreadDex(coin)) continue;
       const done = () => db.query('UPDATE hl_copy_trades SET reopen_pending = false WHERE id = $1', [copyId]);
       const p = now.find(x => x.coin === coin);

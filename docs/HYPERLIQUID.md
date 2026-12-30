@@ -611,7 +611,8 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   same side reopened), nothing is opened there for that follower until the old
   copy is closed: no close of it on its way or of unknown outcome (the rest of
   one that filled in part included; on GMX, one waiting for the copy's own
-  open to execute), and the trader's positions there read (a HIP-3 dex that
+  open to execute: if GMX cancels or fails that open, or it fills nothing, the
+  copy is closed, as nothing opened), and the trader's positions there read (a HIP-3 dex that
   couldn't be read waits). Then what the trader holds there is copied, with
   every check an open has. The wait is recorded before the close is queued,
   and ends only once the open is queued or refused: an error in between leaves
