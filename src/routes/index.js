@@ -49,7 +49,7 @@ router.post('/v1/auth/verify', async (req, res) => {
 
 // Link the other kind of wallet to the signed-in account: it signs a link message, like a sign-in.
 // Not from a Telegram Mini App token: only a full sign-in can change the account's wallets.
-const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com to change your wallets.' }) : next());
+const fullSession = (req, res, next) => (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Sign in on rektbull.com with your wallet to do this.' }) : next());
 router.post('/v1/auth/link/nonce', requireAuth, fullSession, requireFreshSignIn, async (req, res) => {
   res.json(await siwe.createChallenge({ address: req.body?.address, chainId: req.body?.chain_id, kind: req.body?.kind, linkAccountId: req.account.id }));
 });
@@ -434,7 +434,8 @@ const alertInbox = require('../alerts/inbox');
 router.get('/v1/alerts', requireAuth, async (req, res) => res.json({ alerts: await alertInbox.alerts(req.account.id, { unreadOnly: req.query.unread === '1' }), unread: await alertInbox.unread(req.account.id) }));
 router.post('/v1/alerts/read', requireAuth, async (req, res) => res.json(await alertInbox.markRead(req.account.id, req.body?.ids)));
 router.get('/v1/alerts/channels', requireAuth, channelCall(req => alertChannels.list(req.account.id)));
-router.post('/v1/alerts/channels/telegram', requireAuth, (req, res, next) => {
+// Linking Telegram needs a fresh signature: a linked chat can trade from Telegram and gets the account's Mini App (SI-3).
+router.post('/v1/alerts/channels/telegram', requireAuth, fullSession, requireFreshSignIn, (req, res, next) => {
   // No blocks by default; an admin can set some (compliance/regions.js "telegram").
   const r = require('../compliance/regions').blockedFor(req, 'telegram');
   if (r.blocked) return res.status(451).json({ error: 'region_blocked', message: r.reason });

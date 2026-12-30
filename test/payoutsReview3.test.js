@@ -544,7 +544,7 @@ test('referral payouts and sign-in: third review (RR3)', { skip: !DB && 'set TES
     await backdateSent(q.id, 31); await payouts.tick();
     assert.strictEqual((await call('GET', path, freshAdmin())).status, 404);
     assert.strictEqual((await call('POST', path, siwe.issueToken(p.R, { signer: p.R.wallet }), { reason: 'xyz' })).status, 403);
-    assert.strictEqual((await call('POST', path, siwe.issueToken(admin, { signer: null }), { reason: 'xyz' })).status, 403, 'no signer: no admin');
+    assert.strictEqual((await call('POST', path, siwe.issueToken(admin, { signer: null }), { reason: 'xyz' })).status, 401, 'no signer: no session (SI-1), so no admin');
     assert.strictEqual((await call('POST', path, siwe.issueToken(admin, { signer: ADMIN, signedAt: Math.floor(Date.now() / 1000) - 16 * 60 }), { reason: 'xyz' })).status, 401);
     assert.strictEqual((await call('POST', path, freshAdmin(), {})).status, 400, 'a reason is needed');
     assert.strictEqual((await call('POST', '/v1/admin/referrals/withdrawals/not-a-uuid/speed-up', freshAdmin(), { reason: 'xyz' })).status, 404);
