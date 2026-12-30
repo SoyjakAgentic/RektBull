@@ -115,8 +115,13 @@
     const t = await api('GET', '/v1/hyperliquid/telegram');
     $('tg-on').checked = t.enabled;
     $('tg-on').disabled = !t.linked;
+    // Only the chats linked when it was switched on trade; one linked since trades once it's switched on again.
+    const from = (t.chats || []).filter(c => c.trades).map(c => c.label);
+    const notYet = (t.chats || []).filter(c => !c.trades).map(c => c.label);
+    const chats = (t.enabled && from.length ? ` Trades from: ${from.join(', ')}.` : '')
+      + (notYet.length ? ` Not trading (linked for alerts${t.enabled ? ' since this was switched on' : ''}): ${notYet.join(', ')}.${t.enabled ? ' Switch this off and on again to trade from it too.' : ''}` : '');
     $('tg-note').textContent = t.linked
-      ? `${t.risk} Commands: ${t.commands.join(', ')}.`
+      ? `${t.risk} Commands: ${t.commands.join(', ')}.${chats}`
       : 'Link Telegram for alerts first (Connect Telegram on the AI agents page), then you can trade from it.';
   }
   async function setTelegram() {
@@ -126,6 +131,7 @@
       const t = await api('PUT', '/v1/hyperliquid/telegram', { enabled: on });
       $('tg-on').checked = t.enabled;
       say('tg-msg', t.enabled ? 'On: send /perps to the RektBull bot to start.' : 'Off: Telegram commands no longer trade.', 'ok');
+      await loadTelegram(true);
     } catch (err) { $('tg-on').checked = !on; say('tg-msg', err.message, 'bad'); }
   }
 

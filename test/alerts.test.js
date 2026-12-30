@@ -85,7 +85,7 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
   await t.test('push: a browser subscription; the request web-push builds is signed (VAPID) and encrypted', async () => {
     const ecdh = crypto.createECDH('prime256v1');
     ecdh.generateKeys();
-    pushSub = { endpoint: 'https://push.example.test/abc', keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
+    pushSub = { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
     assert.equal((await call('POST', '/v1/alerts/channels/push', { subscription: { endpoint: 'http://insecure' } })).status, 400);
     assert.equal((await call('POST', '/v1/alerts/channels/push', { subscription: pushSub, label: 'This browser' })).body.kind, 'push');
     const req = webpush.generateRequestDetails(pushSub, JSON.stringify({ title: 'x' }), { vapidDetails: { subject: 'mailto:a@b.c', publicKey: vapid.publicKey, privateKey: vapid.privateKey } });
@@ -103,6 +103,10 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
   const deliveries = async id => (await db.query('SELECT c.kind, d.status, d.attempts, d.last_error FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id WHERE d.alert_id = $1 ORDER BY c.kind', [id])).rows;
 
   await t.test('an alert goes to every channel that wants it, with its reasons, sources and a link', async () => {
+    // First, what linking the three channels raised: each new channel told the owner (web audit 2, WA-1).
+    const { rows: links } = await db.query(`SELECT title FROM monitor_alerts WHERE account_id = $1 AND kind = 'channel_linked' ORDER BY id`, [acct.id]);
+    assert.deepEqual(links.map(l => l.title.split(' now ')[0]), ['A Telegram chat', 'An email address', 'A browser']);
+    await dispatch.tick();
     const before = { ...Object.fromEntries(Object.entries(sent).map(([k, v]) => [k, v.length])) };
     const id = await alert('critical', 'A new wallet was linked: <script>x</script>');
     assert.equal(await dispatch.tick(), 3);

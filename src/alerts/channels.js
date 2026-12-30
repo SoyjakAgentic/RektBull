@@ -41,18 +41,44 @@ async function useCode(c, kind) {
   return rows[0] || null;
 }
 
+const KIND_NAMES = { telegram: 'Telegram chat', email: 'email address', push: 'browser' };
+
 async function upsertVerified(accountId, kind, target, label) {
+  // `newly`: not linked and active before this (the snapshot `prev` reads is from before the statement).
   const { rows } = await db.query(
-    `INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, $2, $3, $4, now())
+    `WITH prev AS (SELECT 1 FROM alert_channels WHERE account_id = $1 AND kind = $2 AND target = $3 AND verified_at IS NOT NULL AND disabled_at IS NULL)
+     INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, $2, $3, $4, now())
      ON CONFLICT (account_id, kind, target) DO UPDATE SET
        -- linked again while active: it keeps the time it was first verified (an unsent alert from before still goes to it);
        -- re-enabled after it was switched off: verified now, so alerts from while it was off aren't sent to it
        verified_at = CASE WHEN alert_channels.disabled_at IS NULL AND alert_channels.verified_at IS NOT NULL THEN alert_channels.verified_at ELSE now() END,
        disabled_at = NULL, disabled_reason = NULL, label = COALESCE(EXCLUDED.label, alert_channels.label)
-     RETURNING *`,
+     RETURNING *, NOT EXISTS (SELECT 1 FROM prev) AS newly`,
     [accountId, kind, target, label],
   );
-  return rows[0];
+  const { newly, ...row } = rows[0];
+  if (newly) await linkedAlert(accountId, row).catch(err => require('../config/logger').warn('a channel-link alert failed', { account: accountId, error: err.message }));
+  return row;
+}
+
+/**
+ * Tells the owner a new place gets their alerts (web audit 2, WA-1), as a wallet link does (src/auth/siwe.js): in the
+ * inbox and on every channel, the new one too. Adding one needs a signature from the last 15 minutes.
+ */
+async function linkedAlert(accountId, ch) {
+  const { rows: [me] } = await db.query('SELECT wallet, solana_wallet FROM accounts WHERE id = $1', [accountId]);
+  if (!me) return;
+  const what = KIND_NAMES[ch.kind] || ch.kind;
+  const name = ch.kind === 'email' ? ch.target : ch.label || what;
+  const more = ch.kind === 'telegram' ? ' It trades only if you switch on "Trade from Telegram" again on the Perps page.' : '';
+  const { rows } = await db.query(
+    `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
+     VALUES ($1, $2, 'channel_linked', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
+    [accountId, me.wallet || me.solana_wallet || '', `${/^[aeiou]/.test(what) ? 'An' : 'A'} ${what} now receives your RektBull alerts`,
+      JSON.stringify({ reasons: [{ text: `${name} was linked to your account's alerts.${more} If this wasn't you, remove it under Alerts on the AI agents page, and sign out of RektBull on devices you don't use.`, source: 'RektBull account' }] }),
+      `channel_linked:${ch.id}:${Date.now()}`],
+  );
+  if (rows.length) await require('./dispatch').enqueue([rows[0].id]).catch(() => {});
 }
 
 const present = c => ({
@@ -181,10 +207,23 @@ async function unsubscribe(channelId, token) {
 }
 
 /* ── Push ── */
+/**
+ * The browsers' own push services, the only hosts a push subscription may name (web audit 2, WA-2): Chrome and the
+ * browsers built on it (FCM), Firefox (Mozilla's), Safari (Apple's) and Edge (WNS).
+ */
+const PUSH_HOSTS = ['fcm.googleapis.com', 'updates.push.services.mozilla.com', 'web.push.apple.com'];
+const PUSH_SUFFIXES = ['.notify.windows.com'];
+function pushService(endpoint) {
+  let u;
+  try { u = new URL(String(endpoint || '')); } catch { return false; }
+  if (u.protocol !== 'https:' || u.username || u.password || u.port) return false;
+  return PUSH_HOSTS.includes(u.hostname) || PUSH_SUFFIXES.some(x => u.hostname.endsWith(x));
+}
+
 async function addPush(accountId, subscription, label) {
   if (!push.enabled()) throw new ChannelRefused('Browser notifications are not set up on this server yet.', 503);
   const s = subscription || {};
-  if (!/^https:\/\//.test(String(s.endpoint || '')) || !s.keys?.p256dh || !s.keys?.auth) throw new ChannelRefused('That isn\'t a browser push subscription.');
+  if (!pushService(s.endpoint) || !s.keys?.p256dh || !s.keys?.auth) throw new ChannelRefused('That isn\'t a browser push subscription (from Chrome, Firefox, Safari or Edge).');
   const target = JSON.stringify({ endpoint: s.endpoint, keys: { p256dh: s.keys.p256dh, auth: s.keys.auth } });
   return present(await upsertVerified(accountId, 'push', target, label ? String(label).slice(0, 60) : 'Browser'));
 }
@@ -204,6 +243,6 @@ async function remove(accountId, id) {
 }
 
 module.exports = {
-  list, upsertVerified, startTelegram, telegramUpdate, startEmail, confirmEmail, unsubscribe, unsubscribeUrl, unsubscribeToken,
+  list, upsertVerified, pushService, startTelegram, telegramUpdate, startEmail, confirmEmail, unsubscribe, unsubscribeUrl, unsubscribeToken,
   addPush, update, remove, ChannelRefused, SEVERITIES,
 };

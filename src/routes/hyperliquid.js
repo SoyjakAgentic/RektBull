@@ -9,7 +9,7 @@
  */
 const express = require('express');
 const env = require('../config/env');
-const { requireEvmWallet } = require('../middleware/auth');
+const { requireEvmWallet, requireFreshSignIn } = require('../middleware/auth');
 const hl = require('../providers/hyperliquid');
 const markets = require('../hyperliquid/markets');
 const relay = require('../hyperliquid/relay');
@@ -222,7 +222,10 @@ router.delete('/v1/hyperliquid/auto/intents/:id', requireEvmWallet, refusal(asyn
 /* ── from Telegram (telegram/perps.js): "Trade from Telegram", switched on here, with the wallet signed in ── */
 
 router.get('/v1/hyperliquid/telegram', requireEvmWallet, refusal(async (req, res) => res.json(await require('../telegram/perps').status(req.account.id))));
-router.put('/v1/hyperliquid/telegram', requireEvmWallet, refusal(async (req, res) => {
+// Switching it on needs a signature from the last 15 minutes (web audit 2, WA-1): it lets the chats linked now trade.
+// Switching it off never does.
+const freshToSwitchOn = (req, res, next) => (req.body?.enabled === true ? requireFreshSignIn(req, res, next) : next());
+router.put('/v1/hyperliquid/telegram', requireEvmWallet, freshToSwitchOn, refusal(async (req, res) => {
   const tg = require('../telegram/perps');
   const on = req.body?.enabled === true;
   if (on) regions.refuseAutoIfBlocked(req, 'hyperliquid'); // switching it off is never blocked

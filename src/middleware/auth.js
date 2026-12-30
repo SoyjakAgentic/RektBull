@@ -95,11 +95,15 @@ function requireFreshAdmin(req, res, next) {
   }
   next();
 }
-/** Linking or unlinking a wallet: a signature from one of the account's wallets in the last 15 minutes (referral audit, F5). */
+/**
+ * Linking or unlinking a wallet (referral audit, F5), and adding a place the account's alerts go or its trades can come
+ * from (an alert channel, "Trade from Telegram"; web audit 2, WA-1): a signature from one of the account's wallets in
+ * the last 15 minutes, so a copied session can't.
+ */
 function requireFreshSignIn(req, res, next) {
   if (!req.account) return requireAuth(req, res, next);
   if (!freshlySigned(req.account)) {
-    return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet first: linking or unlinking a wallet needs a signature from the last 15 minutes.' });
+    return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet first: this change (linking a wallet, Telegram or an alert channel, or trading from Telegram) needs a signature from the last 15 minutes.' });
   }
   next();
 }
