@@ -1,6 +1,6 @@
 /**
  * What ends when an account's EVM wallet is unlinked (OPEN_ITEMS 9): the automatic trading that wallet approved. An
- * Aster grant, a Hyperliquid grant and a Polymarket Session Key each act in the first wallet's own account there (its
+ * Aster grant, a Hyperliquid grant, a GMX grant and a Polymarket Session Key each act in the first wallet's own account there (its
  * Aster and Hyperliquid accounts, its Deposit Wallet), and the account's next wallet isn't that one. They're ended as a
  * revoke ends them (what's queued and not yet sent is cancelled), and the copying that runs on them stops: Hyperliquid
  * and Aster follows are stopped, and Polymarket follows stop copying automatically (copying by hand, which the user's
@@ -21,6 +21,11 @@ async function whatEnds(c, accountId) {
   if (hl) out.push(`copying ${hl} trader${hl === 1 ? '' : 's'} on Hyperliquid or Aster`);
   const pm = await n(`SELECT count(*)::int AS n FROM polymarket_copy_follows WHERE account_id = $1 AND status = 'active' AND automatic`);
   if (pm) out.push(`copying ${pm} Polymarket trader${pm === 1 ? '' : 's'} automatically`);
+  // GMX's grant trades for the wallet that approved it, and ends at its next send once that wallet is gone: asked here
+  // and ended with the rest, so the page says so first (sign-in audit SI-7).
+  if (await n(`SELECT count(*)::int AS n FROM gmx_auto_grants WHERE account_id = $1 AND status IN ('pending', 'active')`)) out.push('automatic trading on GMX');
+  const gmx = await n(`SELECT count(*)::int AS n FROM gmx_copy_follows WHERE account_id = $1 AND status = 'active' AND automatic`);
+  if (gmx) out.push(`copying ${gmx} GMX trader${gmx === 1 ? '' : 's'} automatically`);
   return out;
 }
 
@@ -39,6 +44,14 @@ async function end(c, accountId) {
   }
   ended.follows = await run(`UPDATE hl_copy_follows SET status = 'stopped', stop_reason = $2, stopped_at = now() WHERE account_id = $1 AND status = 'active'`, [accountId, WHY]);
   ended.polymarket_automatic_copies = await run(`UPDATE polymarket_copy_follows SET automatic = false WHERE account_id = $1 AND status = 'active' AND automatic`);
+  // GMX: ended as gmx/auto.js ends a grant (its unsent opens and closes failed; a copy's stop-loss, and the key's ETH
+  // sent back to the wallet that approved it, still go out under the key while it's kept). Automatic GMX follows stop
+  // copying automatically; copying by hand carries on.
+  const gmxAuto = require('../gmx/auto');
+  const { rows: grants } = await c.query(`SELECT * FROM gmx_auto_grants WHERE account_id = $1 AND status IN ('pending', 'active')`, [accountId]);
+  ended.gmx = 0;
+  for (const g of grants) if (await gmxAuto.end(g, 'the account\'s linked wallet changed', c)) ended.gmx++;
+  ended.gmx_automatic_copies = await run(`UPDATE gmx_copy_follows SET automatic = false WHERE account_id = $1 AND status = 'active' AND automatic`);
   return ended;
 }
 

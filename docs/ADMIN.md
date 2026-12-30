@@ -285,8 +285,10 @@ Google Secret Manager, and rotating one is a step in the Google Cloud console.
 Look up a wallet or account number: its wallets, agents and alert channels, and whether it's blocked. The
 action needs a reason and is logged:
 
-- **Block:** the wallet can't sign in, and its sessions stop working within a
-  minute. Admin wallets can't be blocked here.
+- **Block:** the wallet can't sign in, and every session of its account stops
+  working within a minute, whichever wallet signed it in and however old it is
+  (sessions are checked against the account's wallets as they are now). Admin
+  wallets can't be blocked here.
 
 
 ## Tools and banner

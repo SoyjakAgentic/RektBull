@@ -53,7 +53,7 @@ test('an EVM wallet change ends the automatic trading that wallet approved', { s
   // Confirmed: unlinked, and all of it ended in the same transaction.
   const out = await siwe.unlinkWallet({ accountId: a.id, kind: 'evm', confirmEnds: err.confirm });
   assert.equal(out.account.wallet, null);
-  assert.deepEqual(out.ended, { hyperliquid: 1, aster: 1, polymarket: 1, follows: 1, polymarket_automatic_copies: 1 });
+  assert.deepEqual(out.ended, { hyperliquid: 1, aster: 1, polymarket: 1, follows: 1, polymarket_automatic_copies: 1, gmx: 0, gmx_automatic_copies: 0 });
   const one = async sql => (await db.query(sql, [a.id])).rows[0];
   assert.equal((await one(`SELECT status FROM hl_auto_grants WHERE account_id = $1`)).status, 'revoked');
   assert.equal((await one(`SELECT status FROM aster_auto_grants WHERE account_id = $1`)).status, 'revoked');

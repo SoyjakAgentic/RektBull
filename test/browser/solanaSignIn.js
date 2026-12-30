@@ -85,10 +85,12 @@ const base58 = require('../../src/lib/base58');
     const { rows: [acct] } = await db.query('SELECT wallet, solana_wallet FROM accounts');
     assert.deepEqual([acct.wallet, acct.solana_wallet], [evm.address.toLowerCase(), solAddress]);
 
-    // Both wallets, each with Unlink; then the screenshot.
+    // Both wallets; Unlink only on the EVM one: the Solana wallet signed this session in, and can't unlink itself. Then
+    // the screenshot.
     await page.click('#hdr-connect');
     await menu.locator('button', { hasText: 'Sign out' }).waitFor();
-    assert.equal(await menu.locator('button.link', { hasText: 'Unlink' }).count(), 2);
+    assert.equal(await menu.locator('button.link', { hasText: 'Unlink' }).count(), 1);
+    assert.match(await menu.textContent(), /Solana wallet: \S+ · signed in with this one/);
     if (process.argv[2]) await page.screenshot({ path: process.argv[2] });
 
     // Signing out forgets the session.

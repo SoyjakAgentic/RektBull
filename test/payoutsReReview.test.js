@@ -305,7 +305,8 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
     const p = await pair({ solana: true }); await earn(p, 600);
     const held = await withdrawEvm(p, 600);
     assert.strictEqual(held.status, 'review');
-    assert.strictEqual((await call('POST', '/v1/auth/unlink', siwe.issueToken(p.R), { kind: 'evm' })).status, 200);
+    // (Unlinked from the Solana wallet's session: a wallet can't unlink itself, sign-in audit SI-1.)
+    assert.strictEqual((await call('POST', '/v1/auth/unlink', siwe.issueToken(p.R, { signer: p.R.solana_wallet }), { kind: 'evm' })).status, 200);
     await referrals.review(held.id, true, { wallet: ADMIN, reason: 'looks fine' });
     await payouts.tick();
     const row = await wd(held.id);
@@ -436,6 +437,8 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
   await t.test('(held) F7: a dropped broadcast and a failed send: the withdrawal keeps its one transaction, and a second asset on the same chain shares the nonce sequence', async () => {
     await reset();
     payouts.ASSETS.usdt_base_test = { ...payouts.ASSETS.usdc_base, label: 'USDT on Base (test)', token: '0x' + '33'.repeat(20) };
+    // The table takes only the assets RektBull pays in (migration 117, PO-2): this test's second Base asset for its run.
+    await db.query('ALTER TABLE referral_withdrawals DROP CONSTRAINT referral_withdrawals_asset_known');
     try {
       const a = await pair(); await earn(a, 20); const qa = await withdrawEvm(a, 20);
       const b = await pair(); await earn(b, 20); const qb = await withdrawEvm(b, 20, 'usdt_base_test');
@@ -448,7 +451,11 @@ test('referral payouts: re-review of the F3-F8 fixes', { skip: !DB && 'set TEST_
       await payouts.tick();
       assert.deepStrictEqual([(await wd(qa.id)).status, (await wd(qb.id)).status], ['sent', 'sent']);
       assert.strictEqual((await wd(qa.id)).tx_hash, hashA, 'the same transaction, broadcast again');
-    } finally { delete payouts.ASSETS.usdt_base_test; }
+    } finally {
+      delete payouts.ASSETS.usdt_base_test;
+      await db.query(`DELETE FROM referral_withdrawals WHERE asset = 'usdt_base_test'`);
+      await db.query(`ALTER TABLE referral_withdrawals ADD CONSTRAINT referral_withdrawals_asset_known CHECK (asset IN ('sol', 'usdt_bsc', 'usdc_base', 'usdt_ethereum'))`);
+    }
   });
 
   await t.test('(held) F8: a freeze that lands while send() is signing (after its frozen check) stops the payout: nothing recorded or broadcast', async () => {
