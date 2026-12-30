@@ -95,7 +95,7 @@ async function copyOpen(f, p, lease = UNFENCED) {
 async function copyClose(f, p, lease = UNFENCED) {
   const { rows: [t] } = await db.query(
     `SELECT t.*, i.status AS open_status, i.filled_usd, i.symbol FROM hl_copy_trades t LEFT JOIN aster_auto_intents i ON i.id = t.aster_open_intent
-     WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
+     WHERE t.follow_id = $1 AND t.coin = $2 AND t.side = $3 AND t.status = 'open'`, [f.id, p.coin, p.side]); // that side's copy only (#271 review)
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
     return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');

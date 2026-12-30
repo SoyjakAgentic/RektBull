@@ -89,13 +89,16 @@ async function info(body, { ms = 0, ttl = 0 } = {}) {
  */
 async function exchange(payload) {
   return track('hyperliquid-exchange', async () => {
-    spend(1 + Math.floor((payload.action?.orders?.length || payload.action?.cancels?.length || 0) / 40));
+    // notSent: known not to have reached Hyperliquid's matching (RektBull's own budget spent, or Hyperliquid rate-limiting
+    // the request), so whoever sent it may treat it as never sent (a proposal is given back: routes/hyperliquid.js).
+    try { spend(1 + Math.floor((payload.action?.orders?.length || payload.action?.cancels?.length || 0) / 40)); } catch (err) { err.notSent = true; throw err; }
     try {
       return await transport('/exchange', payload);
     } catch (err) {
       if (err.isHyperliquid) throw err;
       const status = err.response?.status;
-      throw new HyperliquidError(status === 429 ? 'Hyperliquid is rate-limiting RektBull just now. Nothing was sent; try again in a minute.' : `Hyperliquid didn't accept the request (${String(why(err)).slice(0, 200)})`, status === 429 ? 503 : 502);
+      if (status === 429) throw Object.assign(new HyperliquidError('Hyperliquid is rate-limiting RektBull just now. Nothing was sent; try again in a minute.', 503), { notSent: true });
+      throw new HyperliquidError(`Hyperliquid didn't accept the request (${String(why(err)).slice(0, 200)})`, 502);
     }
   });
 }

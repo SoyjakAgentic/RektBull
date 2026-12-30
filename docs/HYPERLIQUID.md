@@ -599,8 +599,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   (a read or the database; not a refusal, which the copy tells the user about)
   isn't lost: that position is kept in the trader's snapshot as it was, so the
   next read sees the close again and copies it then (a copy already closed isn't
-  closed twice), and the copy says why it's still open meanwhile. Queueing a
-  close reads nothing of the market (HL2-3).
+  closed twice, and a close seen again closes only a copy of the side the trader
+  closed: a follower whose copy already followed the trader into the other side
+  keeps it, on Hyperliquid, Aster and GMX alike), and the copy says why it's
+  still open meanwhile. Queueing a close reads nothing of the market (HL2-3).
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled; one already being sent
   is held to, as above.
@@ -642,8 +644,10 @@ positions" card):
 - **A proposal is good for 10 minutes and is used once.** Then it's made again
   from the prices then (`hl_proposals`). It's claimed, in one write, before its
   order is relayed, so two requests naming it at once (a double tap, two tabs)
-  can't both carry its fee; one refused before anything was placed (the relay's
-  rules, or Hyperliquid refusing the whole action) gives it back (HL2-4).
+  can't both carry its fee; one refused or failed before anything was placed (a
+  check, the relay's rules, RektBull's own Hyperliquid request budget spent just
+  then, or Hyperliquid refusing or rate-limiting the whole action) gives it back
+  (HL2-4). One sent with no answer back stays used: it may have been placed.
 - **No AI.** Each proposal's words are written from its facts, and every fact
   names its source. If the candles or open orders can't be read, the proposal
   says so. With open orders unread, it doesn't propose a second stop-loss.

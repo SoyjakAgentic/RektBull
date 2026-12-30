@@ -44,10 +44,11 @@ test('HL2-4: two requests naming one proposal at once: only one carries its fee'
   // Hyperliquid takes a moment to answer an order (as it does): long enough for a second request to arrive.
   const exchange = [];
   let arrived = null; const both = new Promise(r => { arrived = r; });
-  let refuse = false; // Hyperliquid refuses the whole action
+  let refuse = false; // Hyperliquid refuses the whole action, or ('429') rate-limits it
   hl._reset();
   hl.setTransport(async (p, body) => {
     if (p === '/exchange') {
+      if (refuse === '429') { refuse = false; throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429, data: 'Too many requests' } }); }
       if (refuse) { refuse = false; return { status: 'err', response: 'Order price cannot be more than 80% away from the reference price' }; }
       exchange.push(body);
       if (exchange.length === 2) arrived();
@@ -91,6 +92,20 @@ test('HL2-4: two requests naming one proposal at once: only one carries its fee'
   assert.equal(no.status, 422, JSON.stringify(no.body));
   const { rows: [p] } = await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id]);
   assert.equal(p.acted_at, null, 'a refused order leaves the proposal to use');
+
+  // Nothing sent (#271 review): RektBull's own Hyperliquid budget spent just then, or Hyperliquid rate-limiting it.
+  // The proposal is given back, so the same "Add a stop-loss" works once it has passed.
+  const weight = env.hlWeightPerMinute;
+  env.hlWeightPerMinute = 0;
+  const busy = await call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }));
+  env.hlWeightPerMinute = weight;
+  assert.equal(busy.status, 503, JSON.stringify(busy.body));
+  assert.equal((await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id])).rows[0].acted_at, null, 'not sent for RektBull\'s own budget: given back');
+  refuse = '429';
+  const limited = await call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }));
+  assert.equal(limited.status, 503, JSON.stringify(limited.body));
+  assert.equal((await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id])).rows[0].acted_at, null, 'rate-limited by Hyperliquid: given back');
+  assert.equal(exchange.length, 0, 'none of these placed anything');
 
   // A double tap on "Add a stop-loss": two requests, each signed, both naming the proposal.
   const [a, b] = await Promise.all([call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id })), call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }))]);

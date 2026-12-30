@@ -122,27 +122,34 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
   // The HIP-3 dexes orders may name (read only when the request names one: most don't).
   const a = req.body?.action || {};
   const namesHip3 = [...(a.orders || []).map(o => o?.a), ...(a.cancels || []).map(c => c?.a ?? c?.asset), a.asset].some(x => Number.isInteger(x) && x >= 100000) || a.type === 'sendAsset';
-  const out = await relay.send(req.body, {
+  let sending = false; // past every check, on its way to Hyperliquid
+  const out = await (async () => relay.send(req.body, {
     wallet: req.account.wallet,
     proposal,
     hip3: namesHip3 ? await markets.hip3Dexes() : new Map(),
     before: async checked => {
-      // RektBull's own agents are approved only through /auto/grant, so their limits are always recorded with them.
-      const a = checked.payload.action;
-      if (a.type === 'approveAgent' && (a.agentName.startsWith(auto.AGENT_NAME) || await agentKeys.isOurs(a.agentAddress))) {
-        throw new relay.RelayRefused('RektBull\'s automatic-trading agent is approved from the Automatic trading section, with your limits.', 422, 'use_auto_grant');
-      }
-      if (regionMatters(checked)) {
-        regions.refuseIfBlocked(req, 'hyperliquid');
-        return require('../admin/services').refuseIfPaused('perps'); // paused: nothing new opens; closing still works
-      }
+      await checks(checked);
+      sending = true;
     },
-  }).catch(async err => {
-    // Refused before anything was placed (the relay's rules, or Hyperliquid refusing the whole action): the proposal is
-    // given back, so the user can act on it again. Any other error (no answer) may have placed it, so it stays used.
-    if (proposal && err instanceof relay.RelayRefused) await protect.release(proposal.id).catch(() => {});
+  }))().catch(async err => {
+    // Refused or failed before anything was placed (a check, the relay's rules, RektBull's own Hyperliquid budget,
+    // Hyperliquid refusing or rate-limiting the whole action): the proposal is given back, so the user can act on it
+    // again (#271 review). Any other error once it was sent (no answer) may have placed it, so it stays used.
+    if (proposal && (!sending || err instanceof relay.RelayRefused || err.notSent)) await protect.release(proposal.id).catch(() => {});
     throw err;
   });
+  // What every action passes before it's sent.
+  async function checks(checked) {
+    // RektBull's own agents are approved only through /auto/grant, so their limits are always recorded with them.
+    const a = checked.payload.action;
+    if (a.type === 'approveAgent' && (a.agentName.startsWith(auto.AGENT_NAME) || await agentKeys.isOurs(a.agentAddress))) {
+      throw new relay.RelayRefused('RektBull\'s automatic-trading agent is approved from the Automatic trading section, with your limits.', 422, 'use_auto_grant');
+    }
+    if (regionMatters(checked)) {
+      regions.refuseIfBlocked(req, 'hyperliquid');
+      return require('../admin/services').refuseIfPaused('perps'); // paused: nothing new opens; closing still works
+    }
+  }
   // RektBull Points: a rebate of the builder fee on what filled (Hyperliquid's own answer, not the page's), only when the
   // order was signed for this account's own Hyperliquid account (its wallet, or an agent it approved).
   const b = req.body?.action?.builder;

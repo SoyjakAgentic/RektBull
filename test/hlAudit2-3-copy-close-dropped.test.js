@@ -72,3 +72,30 @@ test('HL2-3: a trader\'s close whose queueing fails (not refused) is copied on t
   assert.equal(closes.length, 1, `the trader's close is still copied once the error has passed (copy ${after.status}, reason: ${after.reason})`);
   assert.equal(after.status, 'closed');
 });
+
+test('#271 review: a trader\'s close seen again closes only a copy of that side, on every venue', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  // A flip seen again (HL2-3 kept the old side in the snapshot because some follower's close couldn't be queued): this
+  // follower already closed its long and opened the short. The long's close, seen again, must leave that short alone.
+  const s = await setup(t);
+  const leader = ethers.Wallet.createRandom().address.toLowerCase();
+  s.held[leader] = [];
+  const { follow } = await copy.follow(s.acct, { leader, trade_usd: 100, max_leverage: 2, stop_loss_pct: 5 });
+  const venues = { hyperliquid: copy, aster: require('../src/aster/copy'), gmx: require('../src/gmx/hlCopy') };
+  const queued = [];
+  for (const [m, fn] of [[auto, 'queue'], [require('../src/aster/auto'), 'queue'], [require('../src/gmx/auto'), 'queueHl']]) {
+    const real = m[fn];
+    m[fn] = async (...a) => { queued.push(a); return { id: null }; };
+    t.after(() => { m[fn] = real; });
+  }
+  for (const [venue, into] of Object.entries(venues)) {
+    await s.db.query(`UPDATE hl_copy_trades SET status = 'closed', closed_at = now() WHERE follow_id = $1 AND status = 'open'`, [follow.id]);
+    await s.db.query(`UPDATE hl_copy_follows SET venue = $2 WHERE id = $1`, [follow.id, venue]);
+    const { rows: [short] } = await s.db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason)
+       VALUES (gen_random_uuid(), $1, 'BTC', 'short', 65000, 'open', 'Copying: they opened a short in BTC') RETURNING *`, [follow.id]);
+    const { rows: [f] } = await s.db.query(`SELECT f.*, a.wallet FROM hl_copy_follows f JOIN accounts a ON a.id = f.account_id WHERE f.id = $1`, [follow.id]);
+    await into.copyClose(f, { coin: 'BTC', side: 'long', entry_px: 65400 });
+    const { rows: [after] } = await s.db.query('SELECT status, reason FROM hl_copy_trades WHERE id = $1', [short.id]);
+    assert.deepEqual([venue, after.status, after.reason], [venue, 'open', short.reason], `${venue}: the short copy is left as it was`);
+    assert.equal(queued.length, 0, `${venue}: no close queued`);
+  }
+});
