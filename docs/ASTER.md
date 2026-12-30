@@ -256,6 +256,27 @@ orders for them, within the terms their wallet signed. The key is free.
   (`exits_missing_since`): each pass from a minute later sends the cancel again (one already gone is harmless), waiting
   while RektBull has paused automatic trading, for up to 30 minutes, and tells the user once it's done. Once the user
   has stopped automatic trading it isn't sent again.
+- **A close the user asks for directly** (`POST /v1/aster/auto/orders` with `side: close`, never a copy's) closes the
+  whole position, and once it has, the stop-losses and take-profits of the automatic opens it closed are cancelled, as
+  a copy's close cancels its copy's: the user's own automatic opens and the ones RektBull decided alike, left resting
+  they could close part of a position the user opens later. Those are the account's automatic opens in that market, on
+  that side, for the same wallet, recorded as filled before the close read the position (one filled after it may be on
+  a position of its own: its exits stay), since the last direct close for that wallet that swept them (at most 50, the
+  latest of those with an exit recorded: one that filled nothing placed none, and doesn't count). What it covers is recorded on the close before it's sent, so a close whose answer is lost, or that the
+  service stopped while sending, says so and does the same once it's read back as filled in full. The close is recorded
+  first, marked to sweep (`exits_missing_since`, with a `sweep` entry); the sweep itself runs in the pass's recovery,
+  after its queued closes, never ahead of them. A pass's recovery takes on no row after 30 seconds (`RECOVERY_MS`), and
+  neither a sweep nor an open's exits being placed again starts a read, cancel or exit after that (a sweep run on its
+  own: 20 seconds, `SWEEP_MS`). Once a sweep has found one still resting, its reads stop at half the time left, so its
+  cancels get the rest: each pass cancels some rather than spending its time on reads. What's left waits for the next pass, which skips the exits already found gone,
+  cancelled or placed, within the same 30 minutes (a request under way runs to its own timeout). So a close queued behind recovery never goes stale (#268 review).
+  The cancels go as a copy's do: read first
+  (one Aster can't give is taken as still resting), only with the grant held, never once the user has stopped
+  automatic trading (and none while RektBull has paused it, a pause that lands while they go out included), tried again
+  each pass for 30 minutes while one gets no answer, and the user is told what's left; once a later pass cancels them,
+  that warning is replaced by saying so.
+  A direct close that takes only part of the position leaves them: they protect what's left. Opens' exits in other
+  markets, or on the other side, are never touched.
 - **Queued closes come first in each pass**: a trade-service pass sends the queued closes (a copy's, or one asked for
   directly) before it places or cancels any account's missing exits, so that recovery never holds a close up past its
   two minutes (#264 review 8). A copy's close whose outcome isn't known (its answer lost, or the service stopped while

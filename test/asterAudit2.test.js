@@ -940,17 +940,18 @@ test('#264 review 8: a missing exit\'s attempt is timed from just before its own
   const i = await auto.queue(s.acct, { symbol: 'ETHUSDT', side: 'long', size_usd: 100, leverage: 3, stop_loss_pct: 5, take_profit_pct: 10 });
   await auto.tick();
   s.exitDown = false;
-  // The reads inside the hold take long: the take-profit's attempt is recorded only once they're done.
+  // The reads inside the hold take long: the take-profit's attempt is recorded only once they're done. (20 seconds, inside
+  // the pass's recovery time, RECOVERY_MS: past that the take-profit is left to the next pass, #268 review 3.)
   let reads = 0; const real = Date.now;
   t.after(() => { Date.now = real; });
-  s.onPositions = async () => { if (++reads === 2) { const at = real() + 90000; Date.now = () => at; } };
+  s.onPositions = async () => { if (++reads === 2) { const at = real() + 20000; Date.now = () => at; } };
   await due(s, i.id);
   const start = real();
   await auto.restoreExits();
   s.onPositions = null;
   const tp = (await row(s, i.id)).result.find(x => x.exit === 'TAKE_PROFIT_MARKET' && x.attempt);
   assert.ok(tp, 'recorded');
-  assert.ok(Number(tp.at) >= start + 90000, 'timed after the reads, so it counts as on its way for the whole time it may be sent');
+  assert.ok(Number(tp.at) >= start + 20000, 'timed after the reads, so it counts as on its way for the whole time it may be sent');
 });
 
 test('#264 review 8: a resumed sweep whose 30 minutes run out while it reads sends no cancel', { skip }, async t => {
