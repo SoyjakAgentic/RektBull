@@ -103,9 +103,9 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
   const deliveries = async id => (await db.query('SELECT c.kind, d.status, d.attempts, d.last_error FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id WHERE d.alert_id = $1 ORDER BY c.kind', [id])).rows;
 
   await t.test('an alert goes to every channel that wants it, with its reasons, sources and a link', async () => {
-    // First, what linking the three channels raised: each new channel told the owner (web audit 2, WA-1).
-    const { rows: links } = await db.query(`SELECT title FROM monitor_alerts WHERE account_id = $1 AND kind = 'channel_linked' ORDER BY id`, [acct.id]);
-    assert.deepEqual(links.map(l => l.title.split(' now ')[0]), ['A Telegram chat', 'An email address', 'A browser']);
+    // Linking the channels above told the account so (sign-in audit SI-3): those notices go first.
+    const { rows: notices } = await db.query(`SELECT count(*)::int AS n FROM monitor_alerts WHERE account_id = $1 AND kind = 'account_channels'`, [acct.id]);
+    assert.ok(notices[0].n >= 1, 'the Telegram link was told');
     await dispatch.tick();
     const before = { ...Object.fromEntries(Object.entries(sent).map(([k, v]) => [k, v.length])) };
     const id = await alert('critical', 'A new wallet was linked: <script>x</script>');

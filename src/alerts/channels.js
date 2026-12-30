@@ -41,7 +41,6 @@ async function useCode(c, kind) {
   return rows[0] || null;
 }
 
-const KIND_NAMES = { telegram: 'Telegram chat', email: 'email address', push: 'browser' };
 
 async function upsertVerified(accountId, kind, target, label) {
   // `newly`: not linked and active before this (the snapshot `prev` reads is from before the statement).
@@ -60,28 +59,14 @@ async function upsertVerified(accountId, kind, target, label) {
     [accountId, kind, target, label],
   );
   const { newly, ...row } = rows[0];
-  if (newly) await linkedAlert(accountId, row).catch(err => require('../config/logger').warn('a channel-link alert failed', { account: accountId, error: err.message }));
+  // A new place getting the alerts is told on every channel (web audit 2, WA-1); a Telegram chat is told where it's
+  // linked (telegramUpdate, sign-in audit SI-3).
+  if (newly && kind !== 'telegram') {
+    const what = kind === 'email' ? `Email (${target})` : `Browser notifications (${row.label || 'a browser'})`;
+    await accountNotice(accountId, `An alert channel was added to your RektBull account`,
+      `${what} now gets your RektBull alerts. If this wasn't you, remove it on the Alerts page, sign in again, and check your linked wallets.`);
+  }
   return row;
-}
-
-/**
- * Tells the owner a new place gets their alerts (web audit 2, WA-1), as a wallet link does (src/auth/siwe.js): in the
- * inbox and on every channel, the new one too. Adding one needs a signature from the last 15 minutes.
- */
-async function linkedAlert(accountId, ch) {
-  const { rows: [me] } = await db.query('SELECT wallet, solana_wallet FROM accounts WHERE id = $1', [accountId]);
-  if (!me) return;
-  const what = KIND_NAMES[ch.kind] || ch.kind;
-  const name = ch.kind === 'email' ? ch.target : ch.label || what;
-  const more = ch.kind === 'telegram' ? ' It trades only if you switch on "Trade from Telegram" again on the Perps page.' : '';
-  const { rows } = await db.query(
-    `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-     VALUES ($1, $2, 'channel_linked', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
-    [accountId, me.wallet || me.solana_wallet || '', `${/^[aeiou]/.test(what) ? 'An' : 'A'} ${what} now receives your RektBull alerts`,
-      JSON.stringify({ reasons: [{ text: `${name} was linked to your account's alerts.${more} If this wasn't you, remove it under Alerts on the AI agents page, and sign out of RektBull on devices you don't use.`, source: 'RektBull account' }] }),
-      `channel_linked:${ch.id}:${Date.now()}`],
-  );
-  if (rows.length) await require('./dispatch').enqueue([rows[0].id]).catch(() => {});
 }
 
 const present = c => ({
@@ -141,8 +126,11 @@ async function telegramUpdate(headers, update) {
     const row = await useCode(start[1], 'telegram');
     if (!row) { await reply('This link has expired or was already used. Open RektBull and press "Connect Telegram" again.'); return { ok: true }; }
     const who = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name || 'Telegram';
-    await upsertVerified(row.account_id, 'telegram', String(chatId), who);
+    const linked = await upsertVerified(row.account_id, 'telegram', String(chatId), who);
     await reply('Linked. RektBull will send your alerts here (your agents, and RektBull about your account). Send /stop to turn them off.');
+    // The owner is told on every channel (sign-in audit SI-3): a linked chat gets the account's alerts and its Mini App.
+    await accountNotice(row.account_id, 'A Telegram chat was linked to your RektBull account',
+      `${who} (chat ${linked.target}) now gets your RektBull alerts and can open RektBull inside Telegram. It trades only once you switch on "Trade from Telegram" again on the Perps page. If this wasn't you, remove it on the Alerts page, sign in again, and check your linked wallets.`);
     return { ok: true, linked: true };
   }
   if (/^\/poster/i.test(text) && env.databaseUrl) {
@@ -240,9 +228,36 @@ async function update(accountId, id, { min_severity: sev }) {
 }
 
 async function remove(accountId, id) {
-  const { rowCount } = await db.query('DELETE FROM alert_channels WHERE id = $1 AND account_id = $2', [id, accountId]);
-  if (!rowCount) throw new ChannelRefused('not found', 404);
+  const { rows: [gone] } = await db.query('DELETE FROM alert_channels WHERE id = $1 AND account_id = $2 RETURNING *', [id, accountId]);
+  if (!gone) throw new ChannelRefused('not found', 404);
+  // The removed channel is told too, so a session that removes the owner's channels before linking a wallet can't do it
+  // unseen (sign-in audit SI-4).
+  const what = gone.kind === 'email' ? `Email (${gone.target})` : gone.kind === 'telegram' ? `Telegram (${gone.label || 'a chat'})` : `Browser notifications (${gone.label || 'a browser'})`;
+  await accountNotice(accountId, 'An alert channel was removed from your RektBull account',
+    `${what} no longer gets your RektBull alerts. If this wasn't you, sign in, check your linked wallets and channels, and contact support.`,
+    { removed: gone.verified_at && !gone.disabled_at ? gone : null });
   return { ok: true };
+}
+
+/**
+ * A change to how the account is reached, told on every channel it has (and on a channel just removed), at critical so
+ * no channel's minimum severity holds it back (sign-in audit SI-3, SI-4). Best effort: the change itself is already
+ * saved, and a failed notice is logged.
+ */
+async function accountNotice(accountId, title, text, { removed = null } = {}) {
+  try {
+    const { rows: [a] } = await db.query('SELECT wallet, solana_wallet FROM accounts WHERE id = $1', [accountId]);
+    if (!a) return;
+    const { rows: [alert] } = await db.query(
+      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
+       VALUES ($1, $2, 'account_channels', 'critical', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING *`,
+      [accountId, a.wallet || a.solana_wallet || '', title, JSON.stringify({ reasons: [{ text, source: 'RektBull account' }] }), `account_channels:${crypto.randomUUID()}`]);
+    if (!alert) return;
+    await require('./dispatch').enqueue([alert.id]);
+    if (removed) await require('./dispatch').sendOne(removed, alert);
+  } catch (err) {
+    require('../config/logger').warn('an account notice failed', { account: accountId, error: err.message });
+  }
 }
 
 module.exports = {

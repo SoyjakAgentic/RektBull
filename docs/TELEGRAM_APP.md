@@ -42,6 +42,10 @@ Orders go through automatic trading (`hyperliquid/auto.js`):
 - **The Telegram token** (scope `telegram`, 12 hours):
   - It works on `/v1/tg/*` only. It can't sign in to the site, change settings,
     link wallets, switch on its own trading, or delete data.
+- **Linking the chat** ("Connect Telegram") and switching on "Trade from
+  Telegram" need a signature from one of the account's wallets in the last 15
+  minutes, as linking a wallet does: a session alone can't give a chat a hold on
+  the account. Once a chat is linked, every channel of the account is told.
   - Every call checks the chat is still linked, so unlinking or `/stop` ends
     it at once.
 

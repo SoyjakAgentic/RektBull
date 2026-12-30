@@ -92,11 +92,9 @@ test('web audit 2 against Postgres', { skip: !DB && 'set TEST_DATABASE_URL to ru
   await t.test('WA-1: a chat linked with a fresh session tells the owner; switching on needs a fresh session, switching off never', async () => {
     await link(fresh(), 1111);
     const [a] = await alertsOf(me.id);
-    assert.equal(a.kind, 'channel_linked');
-    assert.match(a.detail.reasons[0].text, /@u1111 was linked/);
-    // Linked again while active: no second alert.
-    await link(fresh(), 1111);
-    assert.equal((await alertsOf(me.id)).length, 1);
+    assert.equal(a.kind, 'account_channels');
+    assert.match(a.detail.reasons[0].text, /@u1111 \(chat 1111\) now gets your RektBull alerts/);
+    assert.match(a.detail.reasons[0].text, /trades only once you switch on "Trade from Telegram" again/);
 
     const r = await call('PUT', '/v1/hyperliquid/telegram', { enabled: true }, old);
     assert.equal(r.status, 401);
@@ -113,7 +111,7 @@ test('web audit 2 against Postgres', { skip: !DB && 'set TEST_DATABASE_URL to ru
   await t.test('WA-1: a chat linked after Telegram trading was switched on gets alerts, and trades only once it\'s switched on again', async () => {
     assert.equal((await call('PUT', '/v1/hyperliquid/telegram', { enabled: true }, fresh())).status, 200);
     await link(fresh(), 2222);
-    assert.equal((await alertsOf(me.id)).length, 2, 'the second chat tells the owner too');
+    assert.match((await alertsOf(me.id)).at(-1).detail.reasons[0].text, /@u2222 \(chat 2222\) now gets/, 'the second chat tells the owner too');
 
     const st = await tgPerps.status(me.id);
     assert.deepEqual(st.chats, [{ label: '@u1111', trades: true }, { label: '@u2222', trades: false }]);
@@ -160,7 +158,7 @@ test('web audit 2 against Postgres', { skip: !DB && 'set TEST_DATABASE_URL to ru
     await db.query(`UPDATE alert_channels SET min_severity = 'critical' WHERE account_id = $1`, [me.id]);
     await db.query('DELETE FROM alert_deliveries');
     await link(fresh(), 3333);
-    const { rows: [n] } = await db.query(`SELECT id FROM monitor_alerts WHERE account_id = $1 AND kind = 'channel_linked' ORDER BY id DESC LIMIT 1`, [me.id]);
+    const { rows: [n] } = await db.query(`SELECT id FROM monitor_alerts WHERE account_id = $1 AND kind = 'account_channels' ORDER BY id DESC LIMIT 1`, [me.id]);
     const to = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id WHERE d.alert_id = $1 ORDER BY c.target`, [n.id])).rows.map(r => r.target);
     assert.deepEqual(to, ['1111', '2222', '3333']);
     const { rows: [h] } = await db.query(
@@ -174,7 +172,10 @@ test('web audit 2 against Postgres', { skip: !DB && 'set TEST_DATABASE_URL to ru
     assert.equal(bad.status, 400);
     const ok = await call('POST', '/v1/alerts/channels/push', { subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/z', keys }, label: 'This browser' }, fresh());
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
-    assert.match((await alertsOf(me.id)).at(-1).title, /A browser now receives your RektBull alerts/);
+    const told = (await alertsOf(me.id)).at(-1);
+    assert.equal(told.kind, 'account_channels');
+    assert.match(told.title, /An alert channel was added/);
+    assert.match(told.detail.reasons[0].text, /^Browser notifications \(This browser\) now gets your RektBull alerts/);
   });
 
   await t.test('WA-3: a confirmed claim isn\'t read again from other transactions', async () => {

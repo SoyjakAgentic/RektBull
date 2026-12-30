@@ -15,13 +15,28 @@ async function optionalAuth(req, _res, next) {
     } else if (account?.scope) {
       account = null; // no other scope is issued
     }
-    // A wallet blocked in the admin panel is treated as signed out (admin/accounts.js).
-    const { isBlocked } = require('../admin/accounts');
-    if (account && (isBlocked(account.wallet) || isBlocked(account.solana_wallet))) account = null;
+    if (account) account = await current(account);
     req.account = account;
     next();
   } catch (err) { next(err); }
 }
+
+/**
+ * The token checked against the account as stored now (sign-in audit SI-1, SI-2): a token can be up to 7 days older than
+ * a link, an unlink or a block. A full session counts only while the wallet that signed it (`sw`) is still one of the
+ * account's wallets, so unlinking a wallet whose key leaked signs out every session it made. A wallet blocked in the
+ * admin panel (admin/accounts.js) signs out the account's sessions, whichever wallet they were made with. The wallets
+ * the request sees are the account's now, never the token's.
+ */
+async function current(account) {
+  const now = await require('../auth/siwe').wallets(account.id);
+  if (!now) return null;
+  const { isBlocked } = require('../admin/accounts');
+  if ([account.wallet, account.solana_wallet, now.wallet, now.solana_wallet].some(w => w && isBlocked(w))) return null;
+  if (!account.scope && !signerStillLinked(account.sw, now)) return null;
+  return { ...account, wallet: now.wallet, solana_wallet: now.solana_wallet };
+}
+const signerStillLinked = (sw, now) => !!sw && ((!!now.wallet && String(sw).toLowerCase() === String(now.wallet).toLowerCase()) || (!!now.solana_wallet && sw === now.solana_wallet));
 
 function requireAuth(req, res, next) {
   if (!req.account) return res.status(401).json({ error: 'sign_in_required', message: 'Sign in with your wallet first (POST /v1/auth/nonce).' });
@@ -96,9 +111,10 @@ function requireFreshAdmin(req, res, next) {
   next();
 }
 /**
- * Linking or unlinking a wallet (referral audit, F5), and adding a place the account's alerts go or its trades can come
- * from (an alert channel, "Trade from Telegram"; web audit 2, WA-1): a signature from one of the account's wallets in
- * the last 15 minutes, so a copied session can't.
+ * Linking or unlinking a wallet (referral audit, F5), linking Telegram or switching on trading from it (sign-in
+ * audit SI-3), and adding any other place the account's alerts go (an email address, a browser; web audit 2, WA-1):
+ * a full session whose signature, from one of the account's wallets now (optionalAuth), is from the last 15 minutes.
+ * A stolen session older than that can't give its holder a lasting hold on the account.
  */
 function requireFreshSignIn(req, res, next) {
   if (!req.account) return requireAuth(req, res, next);

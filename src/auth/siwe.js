@@ -231,10 +231,11 @@ async function linkWallet({ accountId, challengeId, signature: sig, session = {}
   return out;
 }
 
+// Critical, so no channel's minimum severity holds it back (sign-in audit SI-4).
 async function linkedAlert(me, label, wallet) {
   const { rows } = await db.query(
     `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key)
-     VALUES ($1, $2, 'wallet_linked', 'high', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
+     VALUES ($1, $2, 'wallet_linked', 'critical', $3, $4, $5) ON CONFLICT (account_id, dedupe_key) DO NOTHING RETURNING id`,
     [me.id, me.wallet || me.solana_wallet, `A ${label} wallet was linked to your RektBull account`,
       JSON.stringify({ reasons: [{ text: `${wallet} can now sign in to your account and receive its referral withdrawals (after 48 hours). If this wasn't you, sign in and unlink it, and contact support.`, source: 'RektBull account' }] }),
       `wallet_linked:${wallet}:${Date.now()}`],
@@ -256,6 +257,12 @@ async function unlinkWallet({ accountId, kind, session = {}, confirmEnds = null 
     const other = COLUMN[kind === 'evm' ? 'solana' : 'evm'];
     if (!me[col]) return { token: issueToken(me, keep), account: present(me) };
     if (!me[other]) throw Object.assign(new Error('This is the only wallet on the account, so it can\'t be unlinked: it\'s how you sign in.'), { status: 409, code: 'only_wallet' });
+    // A session counts only while the wallet that signed it in is the account's (middleware/auth.js, sign-in audit SI-1),
+    // so a wallet can't unlink itself: the session would end with it. The other wallet's sign-in unlinks it.
+    const signer = String(keep.signer || '');
+    if (signer && (kind === 'evm' ? signer.toLowerCase() === String(me[col]).toLowerCase() : signer === me[col])) {
+      throw Object.assign(new Error(`You're signed in with this wallet, so it can't unlink itself. Sign in with your other wallet (${me[other]}) first, then unlink this one.`), { status: 409, code: 'signed_in_with_it' });
+    }
     // The automatic trading the EVM wallet approved ends with it (auth/walletChange.js, OPEN_ITEMS 9): asked first.
     let ended;
     if (kind === 'evm') {
