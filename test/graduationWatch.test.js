@@ -324,7 +324,8 @@ test('Graduation Watch: about to graduate, graduated, once each', { skip: !DB &&
   assert.equal(relinked.verified_at.getTime(), (await db.query('SELECT verified_at FROM alert_channels WHERE id = $1', [first.id])).rows[0].verified_at.getTime());
   assert.ok(Date.now() - back.verified_at.getTime() < 30000 && !back.disabled_at, 'switched on again: verified now');
   await gw.tick();
-  const h3d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1`, [h3])).rows.map(r => r.target);
+  const h3d = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id JOIN monitor_alerts a ON a.id = d.alert_id WHERE a.account_id = $1 AND a.kind <> 'channel_linked'`, [h3])).rows.map(r => r.target);
+  // (Not counting the owner's "now receives your alerts" alerts for each new link, web audit 2, WA-1.)
   assert.deepEqual(h3d, ['47'], 'sent to the channel linked again, not to the one switched back on since');
 
   // Listed, not held: its graduation goes under Meme Watch's key too, so a later buy can't bring a second one.
