@@ -700,3 +700,29 @@ is constant within a real transaction).
 
 `contracts/config/<chain>.json` still lists both contracts under `awaitingAudit`: this review doesn't replace the
 external audit, so the deploy pre-flight refuses them until that audit's commit replaces `auditedCommit`.
+
+### Second Opus audit: sign-in and wallet linking (29 December 2026)
+
+A second review of sign-in (EVM, smart wallets through EIP-1271 and EIP-6492, Solana, Telegram's Mini App), sessions,
+and linking and unlinking wallets, with what trusts the linked wallet (referral payouts, automatic trading, the admin
+panel, data export and deletion), assuming an attacker with their own wallets, a stolen session, or a leaked key of one
+of the account's wallets. 0 Critical, 0 High, 1 Medium, 4 Low, 2 Info. The signatures held: no one signs in as a wallet
+they don't hold, or links one they don't control; challenges are single-use, expiring and bound to their purpose and
+account; admin rights come only from the wallet that signed the session. The gaps were in what a session could still
+do afterwards. Each proof is now a regression test (`test/signInAudit1.test.js` to `test/signInAudit7.test.js`), each
+failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| SI-1 (Medium) A session kept working for its 7 days after the wallet that signed it was unlinked, and still counted as fresh: a leaked key's holder, signed out by the owner's unlink, linked their own wallet with it and then unlinked the owner's | `optionalAuth` reads the account's wallets on every request: a full session counts only while its signer (`sw`) is still one of them (one with none is refused), and the request sees the wallets as they are now. So a wallet can't unlink itself (its session would end with it): the other wallet's session does it, and the account menu offers Unlink only there |
+| SI-2 (Low) A block reached only the wallets named in the token, so a session issued before the blocked wallet was linked kept working | The block is checked against the token's wallets and the account's wallets now |
+| SI-3 (Low) A session alone, of any age, linked the attacker's Telegram and switched on "Trade from Telegram", a lasting hold on the account's Hyperliquid grant, and the owner wasn't told | Both need a fresh signature from a full session (`requireFreshSignIn`), as linking a wallet does; switching off never does. A linked chat is told to every channel of the account |
+| SI-4 (Low) The session that links a wallet could first remove every channel, unseen, so the wallet-link alert reached nobody | A removed channel is told it was removed; the wallet-link alert is critical (no minimum severity holds it back) |
+| SI-5 (Low) Deleting data went through while a Solana, meme or DEX budget was open, which kept trading with its alerts going nowhere | Refused while any of them is open and current, its rows locked as the orders' are |
+| SI-6 (Info) OpenSSL accepted small-order Ed25519 public keys, so one fixed signature signed in as two Solana addresses nobody holds | `siws.signedBy` refuses small-order keys (y = 0, 1, p − 1 and the two of order 8, either sign) and encodings of y at or above p |
+| SI-7 (Info) Unlinking the EVM wallet neither named nor ended automatic GMX trading (it ended only at its next send, dropping a queued stop-loss) | `walletChange` names and ends GMX's grant (as `gmx/auto.js` ends one) and automatic GMX follows with the rest |
+
+Not changed, as the audit found them sound or inherent: the challenge id is a bearer token, so a phished signature of
+RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on a domain mismatch; most Solana wallets
+don't check); the link message doesn't name the account, which is no worse than that; Telegram launch data can be
+replayed within its hour; Hyperliquid copy follows outlive a deletion, idle with no grant.
