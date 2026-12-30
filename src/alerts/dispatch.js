@@ -19,6 +19,12 @@ const BACKOFF_MINUTES = [1, 5, 30, 120, 360];
 const PER_TICK = 50;
 
 /**
+ * Account changes every channel gets, whatever its lowest severity ("Critical only" included): a new place getting the
+ * alerts (web audit 2, WA-1). Ordinary alerts keep each channel's threshold.
+ */
+const EVERY_CHANNEL = ['channel_linked'];
+
+/**
  * Queues the alerts for every active channel of their accounts that wants them. With channelsThen, only channels
  * already verified when each alert was raised (a late retry doesn't send an older alert to a channel linked since).
  */
@@ -29,10 +35,10 @@ async function enqueue(alertIds, { channelsThen = false, client = db } = {}) {
      SELECT a.id, c.id FROM monitor_alerts a
      JOIN alert_channels c ON c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL
      WHERE a.id = ANY($1::bigint[]) AND (NOT $2 OR c.verified_at <= a.created_at)
-       AND (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
-        >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
+       AND (a.kind = ANY($3::text[]) OR (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
+        >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END))
      ON CONFLICT (alert_id, channel_id) DO NOTHING`,
-    [alertIds.map(Number), channelsThen],
+    [alertIds.map(Number), channelsThen, EVERY_CHANNEL],
   );
   return rowCount;
 }
@@ -48,9 +54,9 @@ async function requeueUnsent(kind) {
     `SELECT a.id FROM monitor_alerts a WHERE a.kind = $1 AND a.created_at > now() - interval '1 day'
        AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.alert_id = a.id)
        AND EXISTS (SELECT 1 FROM alert_channels c WHERE c.account_id = a.account_id AND c.verified_at IS NOT NULL AND c.verified_at <= a.created_at AND c.disabled_at IS NULL
-         AND (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
-          >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END))
-     ORDER BY a.id DESC LIMIT 200`, [kind]);
+         AND (a.kind = ANY($2::text[]) OR (CASE a.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
+          >= (CASE c.min_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)))
+     ORDER BY a.id DESC LIMIT 200`, [kind, EVERY_CHANNEL]);
   return rows.length ? enqueue(rows.map(r => r.id), { channelsThen: true }) : 0;
 }
 

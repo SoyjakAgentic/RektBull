@@ -139,6 +139,35 @@ test('web audit 2 against Postgres', { skip: !DB && 'set TEST_DATABASE_URL to ru
     assert.equal((await tgPerps.status(me.id, '2222')).enabled, true);
   });
 
+  await t.test('WA-1: a chat removed or stopped, then linked again, trades only once it\'s switched on again', async () => {
+    // Both chats trade (the test above). One is removed, the other turned off with /stop; both are linked again.
+    const { rows: [c2] } = await db.query(`SELECT id FROM alert_channels WHERE account_id = $1 AND target = '2222'`, [me.id]);
+    await channels.remove(me.id, c2.id);
+    await hook(1111, '/stop');
+    await link(fresh(), 2222);
+    await link(fresh(), 1111);
+    assert.deepEqual((await tgPerps.status(me.id)).chats, [{ label: '@u1111', trades: false }, { label: '@u2222', trades: false }]);
+    for (const chat of ['1111', '2222']) assert.equal((await tgPerps.status(me.id, chat)).enabled, false, chat);
+    const said = [];
+    require('../src/providers/telegramBot').send = async (chat, text) => { said.push({ chat, text }); return { message_id: 1 }; };
+    await hook(1111, '/perps');
+    assert.match(said.at(-1).text, /Trading from Telegram is off for this chat/);
+    const again = await call('PUT', '/v1/hyperliquid/telegram', { enabled: true }, fresh());
+    assert.deepEqual(again.body.chats, [{ label: '@u1111', trades: true }, { label: '@u2222', trades: true }]);
+  });
+
+  await t.test('WA-1: a channel set to critical alerts only is told of a new channel too; ordinary alerts keep its setting', async () => {
+    await db.query(`UPDATE alert_channels SET min_severity = 'critical' WHERE account_id = $1`, [me.id]);
+    await db.query('DELETE FROM alert_deliveries');
+    await link(fresh(), 3333);
+    const { rows: [n] } = await db.query(`SELECT id FROM monitor_alerts WHERE account_id = $1 AND kind = 'channel_linked' ORDER BY id DESC LIMIT 1`, [me.id]);
+    const to = (await db.query(`SELECT c.target FROM alert_deliveries d JOIN alert_channels c ON c.id = d.channel_id WHERE d.alert_id = $1 ORDER BY c.target`, [n.id])).rows.map(r => r.target);
+    assert.deepEqual(to, ['1111', '2222', '3333']);
+    const { rows: [h] } = await db.query(
+      `INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, dedupe_key) VALUES ($1, $2, 'test', 'high', 'High', 'wa1-high') RETURNING id`, [me.id, wallet]);
+    assert.equal(await require('../src/alerts/dispatch').enqueue([h.id]), 1, 'a high alert goes only to the new chat, still at its default');
+  });
+
   await t.test('WA-2: a fresh session adds only a browser push service, and the owner is told', async () => {
     const keys = { p256dh: 'k', auth: 'a' };
     const bad = await call('POST', '/v1/alerts/channels/push', { subscription: { endpoint: 'https://attacker.example/hook', keys } }, fresh());

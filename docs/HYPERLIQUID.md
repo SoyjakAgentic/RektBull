@@ -432,7 +432,8 @@ positions, within the user's automatic-trading limits. Code:
 - **Only the chats it was switched on for.** It trades from the chats linked
   when it was switched on (`telegram_trading.chats`, migration 119), while
   they stay linked. A chat linked since gets alerts, and trades only once the
-  user switches it on again; the Perps page lists which chats trade. Linking a
+  user switches it on again, as does a chat removed or stopped (`/stop`) and
+  then linked again; the Perps page lists which chats trade. Linking a
   chat (like any alert channel) also needs a fresh signature, and tells the
   owner in the inbox and on every channel (web audit 2, WA-1).
 - **Every open asks for a tap on Confirm.** It's good for 60 seconds and used

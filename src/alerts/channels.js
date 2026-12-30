@@ -46,7 +46,10 @@ const KIND_NAMES = { telegram: 'Telegram chat', email: 'email address', push: 'b
 async function upsertVerified(accountId, kind, target, label) {
   // `newly`: not linked and active before this (the snapshot `prev` reads is from before the statement).
   const { rows } = await db.query(
-    `WITH prev AS (SELECT 1 FROM alert_channels WHERE account_id = $1 AND kind = $2 AND target = $3 AND verified_at IS NOT NULL AND disabled_at IS NULL)
+    `WITH prev AS (SELECT 1 FROM alert_channels WHERE account_id = $1 AND kind = $2 AND target = $3 AND verified_at IS NOT NULL AND disabled_at IS NULL),
+     -- a Telegram chat linked anew (removed or stopped before) trades only once "Trade from Telegram" is switched on again
+     relinked AS (UPDATE telegram_trading SET chats = array_remove(chats, $3), updated_at = now()
+       WHERE account_id = $1 AND $2 = 'telegram' AND $3 = ANY(chats) AND NOT EXISTS (SELECT 1 FROM prev))
      INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, $2, $3, $4, now())
      ON CONFLICT (account_id, kind, target) DO UPDATE SET
        -- linked again while active: it keeps the time it was first verified (an unsent alert from before still goes to it);

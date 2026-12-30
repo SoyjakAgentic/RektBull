@@ -127,12 +127,12 @@
   async function setTelegram() {
     const on = $('tg-on').checked;
     if (on && !window.confirm('Trade from Telegram? Anyone who gets into your Telegram could open and close positions within your automatic-trading limits (never withdraw). Every open needs a tap on Confirm.')) { $('tg-on').checked = false; return; }
-    try {
-      const t = await api('PUT', '/v1/hyperliquid/telegram', { enabled: on });
-      $('tg-on').checked = t.enabled;
-      say('tg-msg', t.enabled ? 'On: send /perps to the RektBull bot to start.' : 'Off: Telegram commands no longer trade.', 'ok');
-      await loadTelegram(true);
-    } catch (err) { $('tg-on').checked = !on; say('tg-msg', err.message, 'bad'); }
+    let t;
+    try { t = await api('PUT', '/v1/hyperliquid/telegram', { enabled: on }); } catch (err) { $('tg-on').checked = !on; return say('tg-msg', err.message, 'bad'); }
+    $('tg-on').checked = t.enabled;
+    say('tg-msg', t.enabled ? 'On: send /perps to the RektBull bot to start.' : 'Off: Telegram commands no longer trade.', 'ok');
+    // The change is made: a refresh that fails only leaves the chat list as it was.
+    await loadTelegram(true).catch(err => say('tg-msg', `${t.enabled ? 'On' : 'Off'}, but the chats couldn't be read again: ${err.message}`, 'bad'));
   }
 
   async function grant() {
