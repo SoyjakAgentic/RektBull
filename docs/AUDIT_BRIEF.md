@@ -727,6 +727,31 @@ RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on
 don't check); the link message doesn't name the account, which is no worse than that; Telegram launch data can be
 replayed within its hour; Hyperliquid copy follows outlive a deletion, idle with no grant.
 
+### Second Opus audit: referral payouts (29 December 2026)
+
+A second review of the referral payouts (`src/rewards/payouts.js`, `src/rewards/referrals.js`, the fee crediting that
+feeds them, the admin payout controls), after the five rounds of 2-3 December and the removal of the paid services on
+26-27 December, assuming an attacker with many accounts and wallets who can race requests, or a stolen user or admin
+session. 0 Critical, 0 High, 0 Medium, 1 Low, 4 Info. The payout path held: each fee is credited once, cash never
+exceeds the fee, withdrawals are serialized per account and checked again against earnings at send, a payout goes only
+to the account's current 48-hour-linked wallet, which signed for it, it is signed and recorded before it's broadcast,
+and no admin route names a destination. Since the cleanup, cash comes only from fees on results (no sold product is
+left in `SOURCES`). Each finding is a regression test in `test/payoutsAudit2.test.js`, each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| PO-1 (Low) For about a minute after each start, the trade service ran on the environment's defaults, not the owner's settings: payouts up to the default all-accounts limit ($10,000) went out with no limit alert, and fees were credited Points at the default rate | The payout job reads the all-accounts limit from the database before each payout, as the pause and the blocks are read. The worker and the trade service load the settings before their jobs start, and don't start if they can't |
+| PO-2 (Info) A withdrawal's asset could be a name from Object's prototype (`constructor`): queued, never payable, its amount reserved until cancelled | Only the listed assets (`Object.hasOwn`), and the table takes only those (migration 117) |
+| PO-3 (Info) A payout was marked paid or failed on any endpoint, the keyless public fallback included, and failed on a revert in the head block, while "never landed" needs our own endpoint and 12 blocks of depth | Paid or failed only on RektBull's own endpoint; a revert counts 12 blocks deep. With no endpoint of our own, the payout is only broadcast again, and after 30 minutes the owner is told it's stuck |
+| PO-4 (Info) The pause was read once per pass, so a pause made during a pass let the rest of it (up to 10 payouts) go out | Read again just before each payout is signed |
+| PO-5 (Info) A blocked wallet's check counted as "not blocked" if its read failed | The error stops the payout; it's tried again in 2 minutes |
+
+Not changed, as the audit found them sound or out of reach: a smart wallet's withdrawal signature is checked on the
+payout chain (an attacker would need a contract at the same address there); "never landed" on Solana relies on our
+node's history index covering the payout's slot (operational, and the owner still acts); rounding to a millionth of a
+dollar, within the cap on shares; a referral attached before a pending fee is credited; one-level loops between two
+accounts, bounded by the fee.
+
 ### Second Opus audit: the trade service's decisions (30 December 2026)
 
 A second review of the code that decides what RektBull's executor does without the user's signature on each trade:
