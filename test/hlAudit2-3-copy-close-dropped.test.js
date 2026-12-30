@@ -175,3 +175,85 @@ test('#271 review: a close that couldn\'t be queued, then the trader reopens the
   await copy.watch(leader);
   assert.equal((await opensOf(s, follow, 'long')).length, 2, 'once');
 });
+
+/** Through the retried close of a copy whose trader closed and then opened the same side again (above): queued. */
+async function reopenWaiting(t) {
+  const c = await copied(t);
+  failCloseOnce(t);
+  c.s.held[c.leader] = [];
+  await copy.watch(c.leader);
+  c.s.held[c.leader] = [pos('BTC', 1, 65400)];
+  await copy.watch(c.leader);
+  const [close] = await closesOf(c.s, c.tr);
+  assert.ok(close, 'the old copy\'s close is queued');
+  return { ...c, close };
+}
+const skippedOf = async (s, follow) => (await s.db.query(`SELECT reason FROM hl_copy_trades WHERE follow_id = $1 AND status = 'skipped'`, [follow.id])).rows.map(r => r.reason);
+
+test('#271 review: a reopen waits while the retried close\'s outcome is unknown', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, close } = await reopenWaiting(t);
+  await s.db.query(`UPDATE hl_auto_intents SET status = 'unknown' WHERE id = $1`, [close.id]); // its answer was lost
+  await copy.watch(leader);
+  assert.deepEqual(await skippedOf(s, follow), [], 'not skipped while the old copy may still be held');
+  await s.db.query(`UPDATE hl_auto_intents SET status = 'done' WHERE id = $1`, [close.id]); // read back: it closed
+  s.held[s.wallet] = [];
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the reopen is copied once the close is known to be done');
+});
+
+test('#271 review: a reopen waits for the rest of a close that filled only in part', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, close } = await reopenWaiting(t);
+  await s.db.query(`UPDATE hl_auto_intents SET status = 'done' WHERE id = $1`, [close.id]); // part filled; the rest is queued
+  const { rows: [rest] } = await s.db.query(`INSERT INTO hl_auto_intents SELECT (jsonb_populate_record(NULL::hl_auto_intents, to_jsonb(i) || jsonb_build_object(
+      'id', gen_random_uuid(), 'status', 'queued', 'created_at', now()))).* FROM hl_auto_intents i WHERE i.id = $1 RETURNING id`, [close.id]);
+  await copy.watch(leader);
+  assert.deepEqual(await skippedOf(s, follow), [], 'not skipped while the rest of the old copy is being closed');
+  await s.db.query(`UPDATE hl_auto_intents SET status = 'done' WHERE id = $1`, [rest.id]);
+  s.held[s.wallet] = [];
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the reopen is copied once all of it is closed');
+});
+
+test('#271 review: a reopen waits through GMX deferring the old copy\'s close until its open executes', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, tr } = await copied(t);
+  await s.db.query(`UPDATE hl_copy_follows SET venue = 'gmx' WHERE id = $1`, [follow.id]);
+  const gmx = require('../src/gmx/hlCopy');
+  const real = { open: gmx.copyOpen, close: gmx.copyClose };
+  const opens = []; let calls = 0;
+  gmx.copyClose = async () => {
+    if (!calls++) throw new Error('connection terminated unexpectedly');
+    // GMX's open is still being executed: the close is wanted, and queued once it has.
+    await s.db.query(`UPDATE hl_copy_trades SET close_wanted_at = now() WHERE id = $1`, [tr.id]);
+  };
+  gmx.copyOpen = async (f, p) => { opens.push(p.side); };
+  t.after(() => { gmx.copyOpen = real.open; gmx.copyClose = real.close; });
+  s.held[leader] = [pos('BTC', -1, 65400)]; // the trader flips
+  await copy.watch(leader); // the close fails
+  await copy.watch(leader); // the close is wanted, not yet queued
+  assert.deepEqual(opens, [], 'nothing opened while the old copy is still open');
+  await s.db.query(`UPDATE hl_copy_trades SET status = 'closed', close_wanted_at = NULL, closed_at = now() WHERE id = $1`, [tr.id]); // GMX executed it
+  await copy.watch(leader);
+  assert.deepEqual(opens, ['short'], 'the trader\'s short is copied once the old copy is closed');
+});
+
+test('#271 review: a reopen waits while its HIP-3 dex can\'t be read', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow } = await copied(t);
+  const markets = require('../src/hyperliquid/markets');
+  const realHip3 = markets.hip3;
+  markets.hip3 = async () => ({ dexes: [{ name: 'xyz', tradable: true }] });
+  t.after(() => { markets.hip3 = realHip3; s.onRead = null; });
+  const btc = s.held[leader];
+  s.held[leader] = [...btc, pos('xyz:TSLA', 1, 400)];
+  await copy.watch(leader); // xyz read for the first time: a starting point, not copied
+  // A copy in xyz:TSLA whose retried close is done waits to copy what the trader holds there.
+  await s.db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason, closed_at, reopen_pending)
+    VALUES (gen_random_uuid(), $1, 'xyz:TSLA', 'long', 400, 'closed', 'Closed when the trader closed.', now(), true)`, [follow.id]);
+  s.onRead = body => { if (body.type === 'clearinghouseState' && body.dex === 'xyz') throw new Error('timeout'); };
+  await copy.watch(leader); // xyz can't be read just now
+  const { rows: [w] } = await s.db.query(`SELECT count(*)::int AS n FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'xyz:TSLA' AND reopen_pending`, [follow.id]);
+  assert.equal(w.n, 1, 'still waiting: the trader\'s xyz positions weren\'t read');
+  s.onRead = null;
+  await copy.watch(leader);
+  const { rows } = await s.db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'xyz:TSLA' AND NOT reopen_pending`, [follow.id]);
+  assert.ok(rows.some(r => r.status !== 'closed'), `the reopen is tried once xyz is read (${rows.map(r => r.status)})`);
+});

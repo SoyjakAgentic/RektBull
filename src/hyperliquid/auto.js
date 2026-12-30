@@ -1422,6 +1422,15 @@ async function execute(row) {
  * user when one couldn't be cancelled (null when all were).
  */
 async function cancelExits(oids, asset, intent, g, signer, results) {
+  // At most 20 to an action, as the relay's rules allow (relay.check): a direct close can leave more (#271 review). Each
+  // batch is recorded on its own, so one refused leaves only its own to the next passes (retryCancels).
+  if (oids.length > CANCELS_PER_ACTION) {
+    let warning = null;
+    for (let i = 0; i < oids.length; i += CANCELS_PER_ACTION) {
+      warning = (await cancelExits(oids.slice(i, i + CANCELS_PER_ACTION), asset, intent, g, signer, results)) || warning;
+    }
+    return warning;
+  }
   try {
     const answer = await hl.exchange(await signed({ type: 'cancel', cancels: oids.map(o => ({ a: asset, o })) }, intent, g, signer));
     const statuses = answer?.status === 'ok' ? answer.response?.data?.statuses || [] : [];
@@ -1436,6 +1445,7 @@ async function cancelExits(oids, asset, intent, g, signer, results) {
   }
   return cancelLeftWarning(intent.coin, !intent.close_of);
 }
+const CANCELS_PER_ACTION = 20;
 const cancelLeftWarning = (coin, direct = false) => (direct
   ? `Your ${coin} position was closed, but a stop-loss or take-profit RektBull placed on it couldn't be cancelled: cancel it on the Perps page, or it could close part of a ${coin} position you open later. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`
   : `The copy was closed, but its stop-loss or take-profit couldn't be cancelled: cancel it on the Perps page, or it could close part of your own ${coin} position. RektBull keeps trying for ${EXITS_GIVE_UP_MS / 60000} minutes.`);

@@ -127,3 +127,33 @@ test('#271 review: a direct close finds an old open\'s exits behind any number o
   assert.equal((await row(s, close.id)).status, 'done');
   assert.deepEqual(cancelledIn(s.sent.slice(n)), [900, 901], 'both exits cancelled');
 });
+
+test('#271 review: a direct close cancels more than 20 exits, 20 to an action', { skip }, async t => {
+  const s = await setup(t);
+  // Eleven automatic longs on BTC, each with its stop-loss and take-profit resting: 22 exits in all.
+  let next = 900;
+  s.onOrder = o => (o.t.trigger ? { resting: { oid: next++ } } : { filled: { totalSz: o.s, avgPx: o.p, oid: 55 } });
+  let size = 0;
+  for (let k = 0; k < 11; k++) {
+    const open = await auto.queue(s.acct, { coin: 'BTC', side: 'long', size_usd: 20, leverage: 2, stop_loss_pct: 5, take_profit_pct: 10 });
+    await auto.tick();
+    const r = await row(s, open.id);
+    assert.equal(r.status, 'done', r.error);
+    size += r.result.find(x => x.filled && !x.exit).size;
+    s.held[s.wallet] = [pos('BTC', size, 65000)];
+  }
+  const oids = Array.from({ length: 22 }, (_, k) => 900 + k);
+  s.openOrders = oids.map(oid => ({ coin: 'BTC', oid, isTrigger: true, reduceOnly: true, sz: '0.0003', cloid: null }));
+  s.orderStatus = b => (oids.includes(Number(b.oid)) || String(b.oid).startsWith('0x')
+    ? { status: 'order', order: { status: 'open', order: { oid: Number(b.oid) || 900, origSz: '0.0003', sz: '0.0003', limitPx: '60000' } } }
+    : { status: 'unknownOid' });
+  const n = s.sent.length;
+  const close = await auto.queue(s.acct, { coin: 'BTC', side: 'close' }, { source: 'user', reason: 'From Telegram' });
+  await auto.tick();
+  const c = await row(s, close.id);
+  assert.equal(c.status, 'done', c.error);
+  const cancels = s.sent.slice(n).filter(b => b.action.type === 'cancel');
+  assert.ok(cancels.every(b => b.action.cancels.length <= 20), 'at most 20 to an action');
+  assert.deepEqual(cancelledIn(s.sent.slice(n)), oids, `all 22 cancelled (${c.error})`);
+  assert.equal(c.exits_missing_since, null, c.error);
+});

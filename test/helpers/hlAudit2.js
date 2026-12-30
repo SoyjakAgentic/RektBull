@@ -73,7 +73,7 @@ async function setup(t, { limits = LIMITS, optIns = {} } = {}) {
       s.onAccountRead = null;
       await f();
     }
-    if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: s.held[body.user] || [], time: Date.now() };
+    if (body.type === 'clearinghouseState') return { marginSummary: { accountValue: '100000', totalMarginUsed: '0', totalNtlPos: '0' }, withdrawable: '100000', assetPositions: (s.held[body.user] || []).filter(p => (String(p.position.coin).split(':')[1] === undefined ? !body.dex : String(p.position.coin).split(':')[0] === body.dex)), time: Date.now() };
     const v = {
       metaAndAssetCtxs: fixture('metaAndAssetCtxs'), frontendOpenOrders: s.openOrders || [], maxBuilderFee: s.builderApproved,
       extraAgents: s.agentListed ? [{ name: auto.AGENT_NAME, address: s.agent, validUntil: Date.now() + DAY }] : [],
