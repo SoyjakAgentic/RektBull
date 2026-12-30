@@ -34,6 +34,7 @@ const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
   orders._setProvider(name => chain.provider(orders.CHAINS[name].chainId));
   require('../../src/services/dueDiligence').quickCheck = async () => ({ verdict: 'low', flags: [], disagreements: [] });
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
+  require('../../src/trade/virtualsControls').isAgentToken = async () => false; // not an AgentToken: no real Base node
   // The token's chart (docs/CHARTS.md): its main pool from DexScreener, 48 hourly candles from GeckoTerminal, the last closing at 0.1.
   const dexscreener = require('../../src/providers/dexscreener');
   const realMarket = dexscreener.market;

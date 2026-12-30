@@ -103,7 +103,8 @@
         el('td', {}, o.symbol || short(o.market)), el('td', {}, o.side), el('td', {}, o.type + (o.frozen ? ' (frozen)' : '')),
         el('td', { class: 'num' }, usdFmt(o.size_usd)), el('td', { class: 'num' }, price(o.trigger_price)),
         el('td', {}, el('button', { type: 'button', class: 'link', onclick: () => cancel(o) }, 'Cancel'))))
-        : [el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'No open orders.'))]));
+        : [el('tr', {}, el('td', { colspan: 6, class: 'muted' }, 'No open orders.'))]),
+        ...(a.orders_note ? [el('tr', {}, el('td', { colspan: 6, class: 'muted' }, a.orders_note))] : []));
       $('account-note').textContent = a.note;
       say('account-msg', `Read from ${a.source} at ${new Date(a.read_at).toLocaleTimeString()}.`);
       chart.redraw();

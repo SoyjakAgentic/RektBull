@@ -700,3 +700,54 @@ is constant within a real transaction).
 
 `contracts/config/<chain>.json` still lists both contracts under `awaitingAudit`: this review doesn't replace the
 external audit, so the deploy pre-flight refuses them until that audit's commit replaces `auditedCommit`.
+
+### Second Opus audit: sign-in and wallet linking (29 December 2026)
+
+A second review of sign-in (EVM, smart wallets through EIP-1271 and EIP-6492, Solana, Telegram's Mini App), sessions,
+and linking and unlinking wallets, with what trusts the linked wallet (referral payouts, automatic trading, the admin
+panel, data export and deletion), assuming an attacker with their own wallets, a stolen session, or a leaked key of one
+of the account's wallets. 0 Critical, 0 High, 1 Medium, 4 Low, 2 Info. The signatures held: no one signs in as a wallet
+they don't hold, or links one they don't control; challenges are single-use, expiring and bound to their purpose and
+account; admin rights come only from the wallet that signed the session. The gaps were in what a session could still
+do afterwards. Each proof is now a regression test (`test/signInAudit1.test.js` to `test/signInAudit7.test.js`), each
+failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| SI-1 (Medium) A session kept working for its 7 days after the wallet that signed it was unlinked, and still counted as fresh: a leaked key's holder, signed out by the owner's unlink, linked their own wallet with it and then unlinked the owner's | `optionalAuth` reads the account's wallets on every request: a full session counts only while its signer (`sw`) is still one of them (one with none is refused), and the request sees the wallets as they are now. So a wallet can't unlink itself (its session would end with it): the other wallet's session does it, and the account menu offers Unlink only there |
+| SI-2 (Low) A block reached only the wallets named in the token, so a session issued before the blocked wallet was linked kept working | The block is checked against the token's wallets and the account's wallets now |
+| SI-3 (Low) A session alone, of any age, linked the attacker's Telegram and switched on "Trade from Telegram", a lasting hold on the account's Hyperliquid grant, and the owner wasn't told | Both need a fresh signature from a full session (`requireFreshSignIn`), as linking a wallet does; switching off never does. A linked chat is told to every channel of the account |
+| SI-4 (Low) The session that links a wallet could first remove every channel, unseen, so the wallet-link alert reached nobody | A removed channel is told it was removed; the wallet-link alert is critical (no minimum severity holds it back) |
+| SI-5 (Low) Deleting data went through while a Solana, meme or DEX budget was open, which kept trading with its alerts going nowhere | Refused while any of them is open and current, its rows locked as the orders' are |
+| SI-6 (Info) OpenSSL accepted small-order Ed25519 public keys, so one fixed signature signed in as two Solana addresses nobody holds | `siws.signedBy` refuses small-order keys (y = 0, 1, p − 1 and the two of order 8, either sign) and encodings of y at or above p |
+| SI-7 (Info) Unlinking the EVM wallet neither named nor ended automatic GMX trading (it ended only at its next send, dropping a queued stop-loss) | `walletChange` names and ends GMX's grant (as `gmx/auto.js` ends one) and automatic GMX follows with the rest |
+
+Not changed, as the audit found them sound or inherent: the challenge id is a bearer token, so a phished signature of
+RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on a domain mismatch; most Solana wallets
+don't check); the link message doesn't name the account, which is no worse than that; Telegram launch data can be
+replayed within its hour; Hyperliquid copy follows outlive a deletion, idle with no grant.
+
+### Second Opus audit: referral payouts (29 December 2026)
+
+A second review of the referral payouts (`src/rewards/payouts.js`, `src/rewards/referrals.js`, the fee crediting that
+feeds them, the admin payout controls), after the five rounds of 2-3 December and the removal of the paid services on
+26-27 December, assuming an attacker with many accounts and wallets who can race requests, or a stolen user or admin
+session. 0 Critical, 0 High, 0 Medium, 1 Low, 4 Info. The payout path held: each fee is credited once, cash never
+exceeds the fee, withdrawals are serialized per account and checked again against earnings at send, a payout goes only
+to the account's current 48-hour-linked wallet, which signed for it, it is signed and recorded before it's broadcast,
+and no admin route names a destination. Since the cleanup, cash comes only from fees on results (no sold product is
+left in `SOURCES`). Each finding is a regression test in `test/payoutsAudit2.test.js`, each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| PO-1 (Low) For about a minute after each start, the trade service ran on the environment's defaults, not the owner's settings: payouts up to the default all-accounts limit ($10,000) went out with no limit alert, and fees were credited Points at the default rate | The payout job reads the all-accounts limit from the database before each payout, as the pause and the blocks are read. The worker and the trade service load the settings before their jobs start, and don't start if they can't |
+| PO-2 (Info) A withdrawal's asset could be a name from Object's prototype (`constructor`): queued, never payable, its amount reserved until cancelled | Only the listed assets (`Object.hasOwn`), and the table takes only those (migration 117) |
+| PO-3 (Info) A payout was marked paid or failed on any endpoint, the keyless public fallback included, and failed on a revert in the head block, while "never landed" needs our own endpoint and 12 blocks of depth | Paid or failed only on RektBull's own endpoint; a revert counts 12 blocks deep. With no endpoint of our own, the payout is only broadcast again, and after 30 minutes the owner is told it's stuck |
+| PO-4 (Info) The pause was read once per pass, so a pause made during a pass let the rest of it (up to 10 payouts) go out | Read again just before each payout is signed |
+| PO-5 (Info) A blocked wallet's check counted as "not blocked" if its read failed | The error stops the payout; it's tried again in 2 minutes |
+
+Not changed, as the audit found them sound or out of reach: a smart wallet's withdrawal signature is checked on the
+payout chain (an attacker would need a contract at the same address there); "never landed" on Solana relies on our
+node's history index covering the payout's slot (operational, and the owner still acts); rounding to a millionth of a
+dollar, within the cap on shares; a referral attached before a pending fee is credited; one-level loops between two
+accounts, bounded by the fee.

@@ -298,11 +298,11 @@ test('referral payouts and sign-in: second re-review (RR2)', { skip: !DB && 'set
     await db.query('UPDATE accounts SET solana_wallet = $2, solana_linked_at = now() WHERE id = $1', [admin.id, S.address]);
     try {
       const legacy = jwt.sign({ sub: String(admin.id), wallet: ADMIN, sol: S.address, sat: now() - 120 }, 'test-secret', { expiresIn: '7d' });
+      // A session that names no signer is no session at all now (sign-in audit SI-1: one counts only while the wallet
+      // that signed it is still the account's), so it can't re-link its way to one, nor reach the admin panel.
       const n = await call('POST', '/v1/auth/link/nonce', legacy, { address: S.address, kind: 'solana' });
-      const v = await call('POST', '/v1/auth/link/verify', legacy, { challenge_id: n.body.challenge_id, signature: S.sign(n.body.message) });
-      assert.deepStrictEqual([v.status, v.body.already_linked], [200, true]);
-      assert.strictEqual(jwt.decode(v.body.token).sw, undefined, 'no signer named');
-      assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', v.body.token, { review_usd: 9999999, reason: 'raised' })).status, 403);
+      assert.strictEqual(n.status, 401);
+      assert.strictEqual((await call('PUT', '/v1/admin/referrals/limits', legacy, { review_usd: 9999999, reason: 'raised' })).status, 401);
       assert.notStrictEqual(referrals.limits().review_usd, 9999999);
     } finally {
       await db.query('UPDATE accounts SET solana_wallet = NULL WHERE id = $1', [admin.id]);

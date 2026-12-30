@@ -145,7 +145,10 @@ test('accounts: sign in with Solana or EVM, link the other, unlink, and EVM-only
   assert.equal((await call(theirSession.body.token, 'POST', '/v1/auth/link/verify', { challenge_id: mine.ch.challenge_id, signature: mine.signature })).status, 401);
 
   // ── Unlink, then link another ──
-  const unlinked = await call(token, 'POST', '/v1/auth/unlink', { kind: 'solana' });
+  // A wallet can't unlink itself (its session would end with it, SI-1): the other wallet's session does it.
+  const itself = await call(token, 'POST', '/v1/auth/unlink', { kind: 'solana' });
+  assert.deepStrictEqual([itself.status, itself.body.code], [409, 'signed_in_with_it']);
+  const unlinked = await call(evmSession.body.token, 'POST', '/v1/auth/unlink', { kind: 'solana' });
   assert.equal(unlinked.status, 200);
   assert.equal(unlinked.body.account.solana_wallet, null);
   token = unlinked.body.token;

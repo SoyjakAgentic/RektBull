@@ -193,6 +193,12 @@ test('token risk flags: honeypot is critical; a renounced owner-only power is in
   assert.equal(evmFlags({ ...base, source: minted, ownership: { renounced: true, owner: '0x000000000000000000000000000000000000dead' } }).find(f => f.id === 'power_mint').severity, 'info');
 
   assert.equal(evmFlags({ ...base, source: { verified: false } }).find(f => f.id === 'unverified').severity, 'high');
+
+  // One flag a role holder, its id naming the holder: confirming one holder never covers another found since.
+  const A = '0x' + 'a'.repeat(40), B = '0x' + 'B'.repeat(40);
+  const roles = { list: [{ role: 'MINTER_ROLE', power: 'mint', holders: [{ address: A, one_key: true, label: 'a wallet' }, { address: B, one_key: true, label: 'a wallet' }] }] };
+  const held = evmFlags({ ...base, holders: { roles } }).filter(f => f.id.startsWith('role_'));
+  assert.deepEqual(held.map(f => [f.id, f.severity]), [[`role_mint:${A}`, 'high'], [`role_mint:${B.toLowerCase()}`, 'high']]);
   assert.match(disagreements({ sellable: true }, { honeypot: true })[0], /GoPlus calls it a honeypot/);
 });
 

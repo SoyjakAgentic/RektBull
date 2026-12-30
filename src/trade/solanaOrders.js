@@ -71,6 +71,8 @@ const whole = (raw, decimals) => Number(raw) / 10 ** decimals;
 const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 6 : 2 });
 const short = a => `${a.slice(0, 4)}…${a.slice(-4)}`;
 const refuse = (message, status = 422) => Object.assign(new TradeBlocked(message), { status });
+/** The risk ids a request confirms (rules.riskIdsOf): a list of ids from a refusal's risks, or nothing; anything else, `true` among it, is a 400. */
+const riskIds = v => { try { return require('./rules').riskIdsOf(v); } catch (err) { throw refuse(err.message, 400); } };
 
 /* ── Configuration ── */
 
@@ -249,6 +251,7 @@ async function memeWatchOn(accountId) {
  * refusal saying which check failed.
  */
 async function prepare(account, body = {}) {
+  riskIds(body.acknowledge_risks); // checked before anything else: a blanket yes is refused, whatever the order
   const cfg = await ready();
   const owner = account.solana_wallet;
   if (!owner) throw refuse('Link a Solana wallet to your account to place orders on Solana.', 409);
@@ -405,13 +408,18 @@ async function prepareBuy(account, body, { cfg, owner, token, days, settings }) 
   if (launch.risk === 'block') throw refuse(`RektBull's bundle check found a critical risk: ${launch.flags.find(f => f.severity === 'critical').title}. Not placing a buy.`);
   const high = [
     ...risk.flags.filter(f => f.severity === 'high'),
-    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ id: 'bundle', ...f })) : []),
+    ...(launch.risk === 'confirm' ? launch.flags.filter(f => f.severity === 'high').map(f => ({ ...f, id: f.id || 'bundle' })) : []),
     ...(launch.risk === 'unknown' ? [{ id: 'bundle_unchecked', severity: 'high', title: 'This token is under a week old and RektBull couldn\'t check it for a bundled launch', evidence: launch.detail, source: 'Launch Safety' }] : []),
   ];
-  if (high.length && !body.acknowledge_risks) {
-    const err = refuse(`RektBull's checks found ${high.length} high risk${high.length > 1 ? 's' : ''}: ${high.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
+  // Confirmed by id, as on the Trade desk: a risk the user wasn't shown (one that turned up since) is asked again.
+  const many = require('./rules').tooManyRisks(high);
+  if (many) throw refuse(many);
+  const confirmed = riskIds(body.acknowledge_risks);
+  const left = high.filter(f => !confirmed.includes(f.id));
+  if (left.length) {
+    const err = refuse(`RektBull's checks found ${left.length} high risk${left.length > 1 ? 's' : ''}: ${left.map(f => f.title).join('; ')}. Read them, then confirm to go ahead.`);
     err.needsAcknowledgement = true;
-    err.risks = high;
+    err.risks = left;
     throw err;
   }
   checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}${high.length ? ` (you confirmed ${high.length} high risk${high.length > 1 ? 's' : ''})` : ''}`, source: 'RektBull\'s token check' });

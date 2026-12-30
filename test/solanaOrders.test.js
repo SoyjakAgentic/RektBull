@@ -425,7 +425,15 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   await assert.rejects(orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 5 }), /\$750 is over your per-trade amount of \$500/);
   verdict = { verdict: 'high', flags: [{ id: 'mint', severity: 'high', title: 'Its supply can still be increased' }] };
   await assert.rejects(orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 1 }), err => err.needsAcknowledgement && /Its supply can still be increased/.test(err.message));
-  const lb = await orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 1, dip_pct: 20, slippage_pct: 3, acknowledge_risks: true });
+  // Confirmed by id: a blanket yes is a 400, and a risk not confirmed (another id) is asked again.
+  for (const kind of ['limit_buy', 'stop_loss']) {
+    await assert.rejects(orders.prepare(account, { kind, token: TOKEN, spend_sol: 1, acknowledge_risks: true }), err => err.status === 400 && /list of risk ids/.test(err.message));
+  }
+  await assert.rejects(orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 1, acknowledge_risks: ['bundle'] }), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'mint');
+  verdict = { verdict: 'high', flags: [{ id: 'mint', severity: 'high', title: 'Its supply can still be increased' }, { id: 'freeze', severity: 'high', title: 'Its tokens can be frozen' }] };
+  await assert.rejects(orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 1, acknowledge_risks: ['mint'] }), err => err.needsAcknowledgement && err.risks.map(r => r.id).join() === 'freeze' && /found 1 high risk: Its tokens can be frozen\./.test(err.message));
+  verdict = { verdict: 'high', flags: [{ id: 'mint', severity: 'high', title: 'Its supply can still be increased' }] };
+  const lb = await orders.prepare(account, { kind: 'limit_buy', token: TOKEN, spend_sol: 1, dip_pct: 20, slippage_pct: 3, acknowledge_risks: ['mint'] });
   verdict = { verdict: 'low', flags: [] };
   assert.equal(lb.order.side, 'buy');
   assert.equal(lb.order.spend_sol, '1');

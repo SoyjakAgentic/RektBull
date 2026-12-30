@@ -35,6 +35,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
 
   // No launchpad and no young-token check here (both would read live chains).
   require('../../src/services/launchpads').identify = async () => ({ launchpad: null });
+  require('../../src/trade/virtualsControls').isAgentToken = async () => false; // not an AgentToken: no real Base node
   // The token's chart (docs/CHARTS.md): its main pool from DexScreener, 48 hourly candles from GeckoTerminal, the last closing at 2.
   const dexscreener = require('../../src/providers/dexscreener');
   const realMarket = dexscreener.market;
@@ -141,7 +142,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     // than the look, finds the box gone and waits for it until it times out. What shows the tick took is the preview it
     // sends, with the risks confirmed (and then the plan each caller waits for).
     const confirmRisks = async () => {
-      const confirmed = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/preview' && r.postDataJSON()?.acknowledge_risks === true);
+      const confirmed = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/trading/preview' && r.postDataJSON()?.acknowledge_risks?.includes('upgradeable'));
       await page.click('#ack');
       await confirmed;
     };
@@ -299,7 +300,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
       const n = sale++;
       if (n >= 2) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
       // The test wallet holds none of the token, so the sale's preview stands in: the buy's, as a sale.
-      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: ['upgradeable'] }) });
       const body = await res.json();
       Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
       if (n === 0) body.quoted_at = new Date(Date.now() - 21000).toISOString();
@@ -329,7 +330,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
       const n = sale++;
       if (n === 1) return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } });
       if (n >= 2) { await new Promise(r => setTimeout(r, 1500)); return route.fulfill({ status: 502, json: { error: 'upstream', message: '0x didn\'t answer' } }); }
-      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: ['upgradeable'] }) });
       const body = await res.json();
       Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' }, quoted_at: new Date(Date.now() - 35000).toISOString() });
       await route.fulfill({ response: res, json: body });
@@ -354,7 +355,7 @@ Object.assign(process.env, { DATABASE_URL: DB, JWT_SECRET: 'test', API_RATE_LIMI
     await page.route('**/v1/trading/preview', async route => {
       checkedFractions.push(route.request().postDataJSON()?.sell_fraction);
       await new Promise(r => setTimeout(r, 1500));
-      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: true }) });
+      const res = await route.fetch({ postData: JSON.stringify({ ...route.request().postDataJSON(), side: 'buy', amount_usd: 100, acknowledge_risks: ['upgradeable'] }) });
       const body = await res.json();
       Object.assign(body, { side: 'sell', seen: { ...body.seen, side: 'sell' } });
       await route.fulfill({ response: res, json: body });
