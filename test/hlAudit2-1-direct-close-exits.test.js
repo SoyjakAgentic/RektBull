@@ -109,3 +109,21 @@ test('#271 review: a direct close cancels the exits of an automatic open however
   assert.equal((await row(s, close.id)).status, 'done');
   assert.deepEqual(cancelledIn(s.sent.slice(n)), [900, 901], 'both exits cancelled');
 });
+
+test('#271 review: a direct close finds an old open\'s exits behind any number of newer opens', { skip }, async t => {
+  const s = await setup(t);
+  const { open, entry } = await opened(s);
+  s.orderStatus = b => ([900, 901].includes(Number(b.oid)) || String(b.oid).startsWith('0x')
+    ? { status: 'order', order: { status: 'open', order: { oid: Number(b.oid) || 900, origSz: String(entry.size), sz: String(entry.size), limitPx: '60000' } } }
+    : { status: 'unknownOid' });
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '1 day' WHERE id = $1`, [open.id]);
+  // 250 newer automatic opens on that side, without exits of their own (copies placed without a stop-loss, say).
+  await s.db.query(`INSERT INTO hl_auto_intents SELECT (jsonb_populate_record(NULL::hl_auto_intents, to_jsonb(i) || jsonb_build_object(
+      'id', gen_random_uuid(), 'stop_loss_pct', NULL, 'take_profit_pct', NULL, 'result', '[]'::jsonb, 'finished_at', now() - make_interval(mins => n)))).*
+    FROM hl_auto_intents i, generate_series(1, 250) n WHERE i.id = $1`, [open.id]);
+  const n = s.sent.length;
+  const close = await auto.queue(s.acct, { coin: 'BTC', side: 'close' }, { source: 'user', reason: 'From Telegram' });
+  await auto.tick();
+  assert.equal((await row(s, close.id)).status, 'done');
+  assert.deepEqual(cancelledIn(s.sent.slice(n)), [900, 901], 'both exits cancelled');
+});

@@ -307,7 +307,7 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   the same once it's read back as filled in full; one that can't be read or
   cancelled is tried again by the passes below for up to 30 minutes, the user
   told, as for a copy's close. It covers every automatic open on that side
-  before it, however long ago it filled. A close that takes only part of the
+  before it, however long ago it filled, however many there are. A close that takes only part of the
   position leaves them: they protect what's left (HL2-1).
 - **Stopping.** "Stop automatic trading" ends the grant at once, cancels
   queued orders, and has the wallet sign a replacement agent under the same
@@ -605,7 +605,10 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   and GMX alike) before it copies anything new, until it's queued; the copy says
   why it's still open meanwhile. The trader's snapshot is saved as the read
   found it, so every other follower copies the trader's next moves as usual
-  (#271 review). Queueing a close reads nothing of the market (HL2-3).
+  (#271 review). Should the trader hold that coin again by then (a flip, or the
+  same side reopened), nothing is opened there for that follower until the old
+  copy's close is done; then what the trader holds there is copied, with every
+  check an open has. Queueing a close reads nothing of the market (HL2-3).
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled; one already being sent
   is held to, as above.

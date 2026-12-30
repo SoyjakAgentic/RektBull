@@ -898,10 +898,12 @@ async function directExits(close, wallet) {
   const covers = coversOf(close.result);
   if (!covers) return [];
   const { rows: opens } = await db.query(
-    `SELECT i.* FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
+    // Every one of them, however many (#271 review): only those that had exits, and only what finding them needs.
+    `SELECT i.id, i.result, i.stop_loss_pct, i.take_profit_pct FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
      WHERE i.account_id = $1 AND i.coin = $2 AND i.side = $3 AND i.status = 'done' AND g.wallet = $4
        AND i.finished_at < $5::timestamptz
-     ORDER BY i.finished_at DESC LIMIT 200`, [close.account_id, close.coin, covers.side, wallet, covers.before]);
+       AND (i.stop_loss_pct IS NOT NULL OR i.take_profit_pct IS NOT NULL OR jsonb_path_exists(i.result, '$[*] ? (@.exit == true)'))`,
+    [close.account_id, close.coin, covers.side, wallet, covers.before]);
   const oids = new Set(); const cloids = new Set();
   for (const o of opens) {
     for (const x of (Array.isArray(o.result) ? o.result : []).filter(e => e.exit && e.oid)) oids.add(Number(x.oid));

@@ -129,3 +129,49 @@ test('#271 review: a close whose queueing failed for one follower doesn\'t hold 
   assert.equal(bOpen.n, 0);
   assert.equal((await closesOf(s, tr)).length, 1, 'A\'s long close is still copied, once');
 });
+
+/** The follower's copy close fails to queue once, as a passing database or read error would. */
+function failCloseOnce(t) {
+  const real = auto.queue;
+  const state = { failed: false };
+  auto.queue = async (...a) => { if (a[1]?.side === 'close' && !state.failed) { state.failed = true; throw new Error('connection terminated unexpectedly'); } return real(...a); };
+  t.after(() => { auto.queue = real; });
+  return state;
+}
+const opensOf = async (s, follow, side) => (await s.db.query(`SELECT * FROM hl_auto_intents WHERE follow_id = $1 AND side = $2 ORDER BY created_at`, [follow.id, side])).rows;
+
+test('#271 review: a flip whose close couldn\'t be queued: once the close is, the trader\'s new side is still copied', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, tr } = await copied(t);
+  const fail = failCloseOnce(t);
+  s.held[leader] = [pos('BTC', -1, 65400)]; // the trader flips to a short
+  await copy.watch(leader);
+  assert.ok(fail.failed);
+  assert.equal((await opensOf(s, follow, 'short')).length, 0, 'the long copy is still open: the short waits');
+  await copy.watch(leader); // the close is queued now
+  assert.equal((await closesOf(s, tr)).length, 1);
+  await auto.tick(); // and it closes
+  s.held[s.wallet] = [];
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'short')).length, 1, 'the trader\'s short is copied once the long is closed');
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'short')).length, 1, 'once');
+});
+
+test('#271 review: a close that couldn\'t be queued, then the trader reopens the same side: the reopen is copied once the close is done', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, tr } = await copied(t);
+  const fail = failCloseOnce(t);
+  s.held[leader] = []; // the trader closes
+  await copy.watch(leader);
+  assert.ok(fail.failed);
+  s.held[leader] = [pos('BTC', 1, 65400)]; // and opens a long again before the next read
+  await copy.watch(leader); // the old copy's close is queued; the follower still holds the old long
+  assert.equal((await closesOf(s, tr)).length, 1);
+  const { rows: skipped } = await s.db.query(`SELECT reason FROM hl_copy_trades WHERE follow_id = $1 AND status = 'skipped'`, [follow.id]);
+  assert.equal(skipped.length, 0, `the reopen isn't skipped as a position copying didn't open (${skipped.map(x => x.reason).join('; ')})`);
+  await auto.tick(); // the close fills
+  s.held[s.wallet] = [];
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the trader\'s new long is copied once the old one is closed');
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'once');
+});
