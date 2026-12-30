@@ -900,7 +900,7 @@ async function directExits(close, wallet) {
   const { rows: opens } = await db.query(
     `SELECT i.* FROM hl_auto_intents i JOIN hl_auto_grants g ON g.id = i.grant_id
      WHERE i.account_id = $1 AND i.coin = $2 AND i.side = $3 AND i.status = 'done' AND g.wallet = $4
-       AND i.finished_at < $5::timestamptz AND i.finished_at > $5::timestamptz - interval '60 days'
+       AND i.finished_at < $5::timestamptz
      ORDER BY i.finished_at DESC LIMIT 200`, [close.account_id, close.coin, covers.side, wallet, covers.before]);
   const oids = new Set(); const cloids = new Set();
   for (const o of opens) {
@@ -1337,10 +1337,13 @@ async function execute(row) {
           if (!pos) {
             await alive();
             const lev = H.updateLeverageAction({ asset: m.asset, isCross: false, leverage: intent.leverage });
-            await send(await signed(lev, intent, g, signer, { held: true }));
+            const levAction = await signed(lev, intent, g, signer, { held: true });
+            await alive(); // and again once it's signed, just before it's posted: lost while signing, nothing is sent (#271 review)
+            await send(levAction);
           }
           await alive();
           const entryAction = await signed(H.orderAction([entry], { builder: b }), intent, g, signer, { held: true });
+          await alive();
           inFlight = true;
           const filled = await send(entryAction);
           inFlight = false;

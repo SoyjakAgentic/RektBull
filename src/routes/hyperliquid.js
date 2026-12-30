@@ -135,7 +135,7 @@ router.post('/v1/hyperliquid/exchange', requireEvmWallet, refusal(async (req, re
     // Refused or failed before anything was placed (a check, the relay's rules, RektBull's own Hyperliquid budget,
     // Hyperliquid refusing or rate-limiting the whole action): the proposal is given back, so the user can act on it
     // again (#271 review). Any other error once it was sent (no answer) may have placed it, so it stays used.
-    if (proposal && (!sending || err instanceof relay.RelayRefused || err.notSent)) await protect.release(proposal.id).catch(() => {});
+    if (proposal && (!sending || err instanceof relay.RelayRefused || err.notSent || err.isProviderLimit)) await protect.release(proposal.id).catch(() => {});
     throw err;
   });
   // What every action passes before it's sent.

@@ -105,6 +105,13 @@ test('HL2-4: two requests naming one proposal at once: only one carries its fee'
   const limited = await call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }));
   assert.equal(limited.status, 503, JSON.stringify(limited.body));
   assert.equal((await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id])).rows[0].acted_at, null, 'rate-limited by Hyperliquid: given back');
+  // Hyperliquid's exchange switched off in the admin panel (the provider gate refuses before anything is sent): given back.
+  const settings = require('../src/admin/settings');
+  await settings.set('provider:hyperliquid-exchange', { off: true }, { wallet: '0xtest', action: 'provider_off', reason: 'test' });
+  const off = await call('POST', '/v1/hyperliquid/exchange', await signed(at50, { proposal_id: stop.id }));
+  await settings.set('provider:hyperliquid-exchange', {}, { wallet: '0xtest', action: 'provider_on', reason: 'test' });
+  assert.notEqual(off.status, 200, JSON.stringify(off.body));
+  assert.equal((await db.query('SELECT acted_at FROM hl_proposals WHERE id = $1', [stop.id])).rows[0].acted_at, null, 'switched off in the admin panel: given back');
   assert.equal(exchange.length, 0, 'none of these placed anything');
 
   // A double tap on "Add a stop-loss": two requests, each signed, both naming the proposal.

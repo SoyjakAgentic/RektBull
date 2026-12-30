@@ -42,3 +42,30 @@ test('HL2-2b: stopping a follow while its copy is being checked: the copy isn\'t
   const r = await row(s, q.id);
   assert.equal(opensSent(s).length, 0, `no copy is opened after the user stopped copying (the copy ended ${r.status}: ${r.error})`);
 });
+
+test('#271 review: a hold lost while the signing service signs the open: what was signed isn\'t sent', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const s = await setup(t);
+  const signerClient = require('../src/signer/client');
+  const holdTx = s.db.holdTx; const sign0 = signerClient.sign;
+  t.after(() => { s.db.holdTx = holdTx; signerClient.sign = sign0; });
+  for (const what of ['updateLeverage', 'open']) {
+    s.sent.length = 0;
+    // No position yet: the leverage is set first, then the open sent.
+    const open = await auto.queue(s.acct, { coin: what === 'open' ? 'ETH' : 'BTC', side: 'long', size_usd: 100, leverage: 2, stop_loss_pct: 5 });
+    let pid = null; let lost = false;
+    s.db.holdTx = fn => holdTx(async (c, alive) => { ({ rows: [{ pid }] } = await c.query('SELECT pg_backend_pid() AS pid')); return fn(c, alive); });
+    signerClient.sign = async req => {
+      const out = await sign0(req);
+      const a = req.action;
+      const at = what === 'updateLeverage' ? a.type === 'updateLeverage' : a.type === 'order' && a.orders.some(o => !o.r);
+      if (at && pid && !lost) { await s.db.query('SELECT pg_terminate_backend($1)', [pid]); await new Promise(r => setTimeout(r, 100)); lost = true; } // lost while it signed
+      return out;
+    };
+    try { await auto.tick(); } finally { s.db.holdTx = holdTx; signerClient.sign = sign0; }
+    const r = await row(s, open.id);
+    assert.ok(lost, `the hold was lost (${what})`);
+    const sentNow = s.sent.filter(b => (what === 'updateLeverage' ? b.action.type === 'updateLeverage' : b.action.type === 'order' && b.action.orders.some(o => !o.r)));
+    assert.equal(sentNow.length, 0, `the signed ${what} isn't sent once the hold is lost (the open ended ${r.status}: ${r.error})`);
+    assert.equal(opensSent(s).length, 0, 'nothing opened');
+  }
+});

@@ -95,3 +95,17 @@ test('HL2-1: a direct close whose answer was lost cancels the exits once it\'s r
   assert.equal(c.status, 'done');
   assert.deepEqual(cancelledIn(s.sent.slice(n)), [900, 901], 'the closed open\'s exits are cancelled once it\'s read back');
 });
+
+test('#271 review: a direct close cancels the exits of an automatic open however long ago it filled', { skip }, async t => {
+  const s = await setup(t);
+  const { open, entry } = await opened(s);
+  s.orderStatus = b => ([900, 901].includes(Number(b.oid)) || String(b.oid).startsWith('0x')
+    ? { status: 'order', order: { status: 'open', order: { oid: Number(b.oid) || 900, origSz: String(entry.size), sz: String(entry.size), limitPx: '60000' } } }
+    : { status: 'unknownOid' });
+  await s.db.query(`UPDATE hl_auto_intents SET finished_at = now() - interval '90 days' WHERE id = $1`, [open.id]); // three months old
+  const n = s.sent.length;
+  const close = await auto.queue(s.acct, { coin: 'BTC', side: 'close' }, { source: 'user', reason: 'From Telegram' });
+  await auto.tick();
+  assert.equal((await row(s, close.id)).status, 'done');
+  assert.deepEqual(cancelledIn(s.sent.slice(n)), [900, 901], 'both exits cancelled');
+});

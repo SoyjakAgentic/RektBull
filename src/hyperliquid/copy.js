@@ -441,13 +441,8 @@ async function copyClose(f, p, lease = UNFENCED) {
       { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent,
         inTx: fenced(lease, (c, row) => closedBy(c, t, 'close_intent', row.id, 'Closed when the trader closed.')) });
   } catch (err) {
-    if (!(err instanceof auto.AutoRefused)) {
-      // Not a refusal (a read or the database, for now): the trader's close is seen again next read and copied then
-      // (watch keeps it out of the snapshot, HL2-3); the user sees why it's still open meanwhile.
-      await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1 AND status = 'open'`, [t.id, `The trader closed, but the close couldn't be queued yet (${String(err.message).replace(/\.+$/, '')}): RektBull tries again on its next read of the trader.`])
-        .catch(e => logger.warn('copy: why its close waits not recorded', { copy: t.id, error: e.message }));
-      throw err;
-    }
+    // Not a refusal (a read or the database, for now): watch marks the copy to be closed on the next read (HL2-3).
+    if (!(err instanceof auto.AutoRefused)) throw err;
     // The copy stays open with its stop-loss; the user is told to close it.
     await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1`, [t.id, `The trader closed, but the close couldn't be queued: ${err.message} Close it on the Perps page.`]);
   }
@@ -474,11 +469,23 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
   const covered = new Set(l?.read_dexes || []);
   const readNow = new Set(now.dexes);
   const kept = prev.filter(p => dexOf(p.coin) && !readNow.has(dexOf(p.coin)));
-  // A trader's close whose copy couldn't be queued for some follower (an error, not a refusal): that position is kept in
-  // the snapshot as it was, so the next read sees the close again and copies it then (HL2-3). Copying a close twice
-  // closes nothing twice: a copy already closed isn't found open again.
-  const unsure = new Set();
   if (l?.read_at) {
+    // Copies whose trader closed but whose close couldn't be queued on an earlier read (HL2-3): tried again first, each
+    // by its own copy and side, so a trader who reopened since is copied after it (#271 review). The snapshot isn't held
+    // back for them: the other followers copy the trader's moves as they come.
+    const { rows: retries } = await db.query(
+      `SELECT f.*, a.wallet, t.id AS copy_id, t.coin, t.side FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id JOIN accounts a ON a.id = f.account_id
+       WHERE f.leader = $1 AND f.status = 'active' AND t.status = 'open' AND t.close_retry_at IS NOT NULL ORDER BY t.close_retry_at`, [leader]);
+    for (const { copy_id: copyId, coin, side, ...f } of retries) {
+      const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyClose };
+      try {
+        await into.copyClose(f, { coin, side }, lease);
+        await db.query('UPDATE hl_copy_trades SET close_retry_at = NULL WHERE id = $1', [copyId]); // queued, or refused (the copy says why)
+      } catch (err) {
+        if (err instanceof readLease.LeaseLost) throw err;
+        logger.error('copy close retry failed', { follow: f.id, coin, error: err.message });
+      }
+    }
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
     const closed = prev.filter(p => !kept.includes(p) && after.get(p.coin)?.side !== p.side);
@@ -501,7 +508,16 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
         const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen, copyClose };
         // A lapsed lease ends the read (readLease): nothing more is copied or saved.
         const failed = what => err => { if (err instanceof readLease.LeaseLost) throw err; logger.error(`copy ${what} failed`, { follow: f.id, error: err.message }); };
-        for (const p of closed) await into.copyClose(f, p, lease).catch(err => { failed(`close in ${p.coin}`)(err); unsure.add(p.coin); });
+        // A close that couldn't be queued (not refused) is marked on the copy and tried again on the next read (above). If
+        // even that can't be written, the read ends here, unsaved: the next one sees the same change again.
+        for (const p of closed) {
+          await into.copyClose(f, p, lease).catch(async err => {
+            failed(`close in ${p.coin}`)(err);
+            await db.query(`UPDATE hl_copy_trades SET close_retry_at = COALESCE(close_retry_at, now()), reason = $4
+               WHERE follow_id = $1 AND coin = $2 AND side = $3 AND status = 'open'`,
+            [f.id, p.coin, p.side, `The trader closed, but the close couldn't be queued yet (${String(err.message).replace(/\.+$/, '')}): RektBull tries again on its next read of the trader.`]);
+          });
+        }
         // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
         // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
         const held = new Set(f.baseline || []);
@@ -529,7 +545,7 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
   // per market (hl_copy_trades_one_open) keeps it from opening twice.
   await db.tx(async c => {
     await lease.fence(c); // a read whose lease lapsed never overwrites the snapshot another read may have saved
-    await saveSnapshot(c, leader, [...now.filter(p => !unsure.has(p.coin)), ...kept, ...prev.filter(p => unsure.has(p.coin))], [...new Set([...now.dexes, ...covered])]);
+    await saveSnapshot(c, leader, [...now, ...kept], [...new Set([...now.dexes, ...covered])]);
     // A follow's starting positions are in the snapshot now, held or not, where this read, started after the follow,
     // covered them: they're dropped from its baseline, so a later reopen there is copied. Those on a dex this read couldn't
     // cover stay until one does; a read started before the follow (saved after it) drops nothing.

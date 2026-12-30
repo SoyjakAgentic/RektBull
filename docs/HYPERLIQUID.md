@@ -306,15 +306,18 @@ FET (mark 0.71% from oracle) and xyz:SKHX (1.24% from Kraken) were refused.
   close whose answer is lost, or that the service stopped while sending, does
   the same once it's read back as filled in full; one that can't be read or
   cancelled is tried again by the passes below for up to 30 minutes, the user
-  told, as for a copy's close. A close that takes only part of the position
-  leaves them: they protect what's left (HL2-1).
+  told, as for a copy's close. It covers every automatic open on that side
+  before it, however long ago it filled. A close that takes only part of the
+  position leaves them: they protect what's left (HL2-1).
 - **Stopping.** "Stop automatic trading" ends the grant at once, cancels
   queued orders, and has the wallet sign a replacement agent under the same
   name, so Hyperliquid drops RektBull's agent too. An open already being sent
   holds the grant (and a copy's follow) from its last read until its leverage
   change and the open itself are answered: a stop, a follow stopped or a wallet
   change that lands meanwhile waits for that one opening (seconds), and nothing
-  is signed once it has (HL2-2, as on Aster). Its stop-loss and take-profit,
+  is signed once it has, and nothing signed is sent once the hold is lost
+  (it's checked again after each signature, just before posting) (HL2-2, as on
+  Aster). Its stop-loss and take-profit,
   once it's placed, still are: they only protect it. The admin panel's
   "Automatic trading" emergency stop cancels every queued order and refuses
   new ones. Open positions stay open in every case: the user closes them on
@@ -597,12 +600,12 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   minutes; once it goes through the user is told it was done.
 - **A trader's close that can't be queued** for a follower for a passing reason
   (a read or the database; not a refusal, which the copy tells the user about)
-  isn't lost: that position is kept in the trader's snapshot as it was, so the
-  next read sees the close again and copies it then (a copy already closed isn't
-  closed twice, and a close seen again closes only a copy of the side the trader
-  closed: a follower whose copy already followed the trader into the other side
-  keeps it, on Hyperliquid, Aster and GMX alike), and the copy says why it's
-  still open meanwhile. Queueing a close reads nothing of the market (HL2-3).
+  isn't lost: that copy is marked, and each later read of the trader tries its
+  close again (that copy, of the side the trader closed, on Hyperliquid, Aster
+  and GMX alike) before it copies anything new, until it's queued; the copy says
+  why it's still open meanwhile. The trader's snapshot is saved as the read
+  found it, so every other follower copies the trader's next moves as usual
+  (#271 review). Queueing a close reads nothing of the market (HL2-3).
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled; one already being sent
   is held to, as above.
@@ -646,7 +649,8 @@ positions" card):
   order is relayed, so two requests naming it at once (a double tap, two tabs)
   can't both carry its fee; one refused or failed before anything was placed (a
   check, the relay's rules, RektBull's own Hyperliquid request budget spent just
-  then, or Hyperliquid refusing or rate-limiting the whole action) gives it back
+  then, Hyperliquid's exchange switched off in the admin panel, or Hyperliquid
+  refusing or rate-limiting the whole action) gives it back
   (HL2-4). One sent with no answer back stays used: it may have been placed.
 - **No AI.** Each proposal's words are written from its facts, and every fact
   names its source. If the candles or open orders can't be read, the proposal

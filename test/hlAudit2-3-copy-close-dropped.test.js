@@ -99,3 +99,33 @@ test('#271 review: a trader\'s close seen again closes only a copy of that side,
     assert.equal(queued.length, 0, `${venue}: no close queued`);
   }
 });
+
+test('#271 review: a close whose queueing failed for one follower doesn\'t hold the trader\'s snapshot back for the others', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  // Follower A copies onto Hyperliquid (this account); follower B onto another venue (a stand-in that records what it's
+  // asked to copy). The trader flips BTC long to short; A's close can't be queued just then; B follows the flip. The
+  // trader then closes the short before the next read: B's short is closed, and A's long close is still copied.
+  const { s, leader, follow, tr } = await copied(t);
+  const { rows: [b] } = await s.db.query(`INSERT INTO accounts (wallet) VALUES ($1) RETURNING id`, [ethers.Wallet.createRandom().address.toLowerCase()]);
+  const { rows: [fb] } = await s.db.query(`INSERT INTO hl_copy_follows SELECT (jsonb_populate_record(NULL::hl_copy_follows, to_jsonb(f) || jsonb_build_object('id', gen_random_uuid(), 'account_id', $2::bigint, 'venue', 'aster'))).* FROM hl_copy_follows f WHERE id = $1 RETURNING id`, [follow.id, b.id]);
+  await s.db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason) VALUES (gen_random_uuid(), $1, 'BTC', 'long', 65400, 'open', 'Copying')`, [fb.id]);
+  const aster = require('../src/aster/copy');
+  const real = { open: aster.copyOpen, close: aster.copyClose, queue: auto.queue };
+  const asked = [];
+  aster.copyOpen = async (f, p) => { asked.push(`open ${p.side}`); await s.db.query(`INSERT INTO hl_copy_trades (id, follow_id, coin, side, leader_entry_px, status, reason) VALUES (gen_random_uuid(), $1, $2, $3, 1, 'open', 'Copying')`, [f.id, p.coin, p.side]); };
+  aster.copyClose = async (f, p) => { asked.push(`close ${p.side}`); await s.db.query(`UPDATE hl_copy_trades SET status = 'closed', closed_at = now() WHERE follow_id = $1 AND coin = $2 AND side = $3 AND status = 'open'`, [f.id, p.coin, p.side]); };
+  let failedOnce = false;
+  auto.queue = async (...a) => { if (a[1]?.side === 'close' && !failedOnce) { failedOnce = true; throw new Error('connection terminated unexpectedly'); } return real.queue(...a); };
+  t.after(() => { aster.copyOpen = real.open; aster.copyClose = real.close; auto.queue = real.queue; });
+
+  s.held[leader] = [pos('BTC', -1, 65000)]; // the flip
+  await copy.watch(leader);
+  assert.ok(failedOnce);
+  assert.deepEqual(asked, ['close long', 'open short'], 'B follows the flip');
+  s.held[leader] = []; // the trader closes the short before the next read
+  await copy.watch(leader);
+  await copy.watch(leader);
+  assert.deepEqual(asked, ['close long', 'open short', 'close short'], 'B\'s short is closed when the trader closes it');
+  const { rows: [bOpen] } = await s.db.query(`SELECT count(*)::int AS n FROM hl_copy_trades WHERE follow_id = $1 AND status = 'open'`, [fb.id]);
+  assert.equal(bOpen.n, 0);
+  assert.equal((await closesOf(s, tr)).length, 1, 'A\'s long close is still copied, once');
+});
