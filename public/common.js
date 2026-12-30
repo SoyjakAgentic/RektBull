@@ -267,7 +267,8 @@
       const line = (label, addr, kind) => {
         const other = kind === 'evm' ? a.solana_wallet : a.wallet;
         rows.push(el('p', { class: 'acct-menu-note' }, `${label}: `, addr ? el('code', {}, short(addr)) : 'none',
-          addr && other ? [' · ', el('button', { type: 'button', class: 'link', onclick: () => unlink(kind) }, 'Unlink')] : null));
+          // The wallet this session signed in with can't unlink itself (the session ends with it): the other one's can.
+          addr && other ? (kind === state.kind ? ' · signed in with this one' : [' · ', el('button', { type: 'button', class: 'link', onclick: () => unlink(kind) }, 'Unlink')]) : null));
         if (!addr) {
           const choices = state.wallets.filter(w => w.kind === kind);
           rows.push(choices.length

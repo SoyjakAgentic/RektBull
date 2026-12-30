@@ -68,6 +68,8 @@ wt.setCopy = async (_id, id, b) => { followed[Number(id) - 1].copy = b.usd ? { u
     assert.match(await page.textContent('#f-off'), /Sign in to follow wallets/);
     console.log('✔ signed out: asks to sign in');
 
+    // A session counts only for an account that exists with the wallet that signed it in (sign-in audit SI-1).
+    await db.query('INSERT INTO accounts (id, wallet) VALUES (7, $1)', [addr(0xabc).toLowerCase()]);
     const token = require('../../src/auth/siwe').issueToken({ id: 7, wallet: addr(0xabc) });
     await page.evaluate(([t, a]) => { sessionStorage.setItem('rb_token', t); sessionStorage.setItem('rb_wallet', a); }, [token, addr(0xabc)]);
     await page.reload();

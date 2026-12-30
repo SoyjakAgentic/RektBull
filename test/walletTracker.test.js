@@ -483,6 +483,12 @@ test('wallet tracker: follow, read a chain, alert each follower once', { skip: !
   // Your data: what you follow is in the export, and deleted with the rest.
   const myData = require('../src/privacy/myData');
   assert.deepEqual((await myData.exportAll({ id: b.id })).followed_wallets.map(w => w.address), [W]);
+  // Not while a budget is open (sign-in audit SI-5): it would go on trading with nowhere to send its alerts.
+  const { rows: openBudgets } = await db.query(`SELECT id FROM dex_budgets WHERE account_id = $1 AND state = 'open'`, [b.id]);
+  if (openBudgets.length) {
+    await assert.rejects(myData.deleteMine({ id: b.id }, { confirm: 'DELETE' }), /End your DEX copy-trading budgets first/);
+    await db.query(`UPDATE dex_budgets SET state = 'cancelled' WHERE account_id = $1 AND state = 'open'`, [b.id]);
+  }
   const gone = await myData.deleteMine({ id: b.id }, { confirm: 'DELETE' });
   assert.equal(gone.removed.followed_wallets, 1);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM followed_wallets WHERE account_id = $1', [b.id])).rows[0].n, 0);

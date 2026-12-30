@@ -47,17 +47,32 @@ function signatureBytes(signature) {
   }
 }
 
+/**
+ * A public key no one can own (sign-in audit SI-6): a point of small order (1, 2, 4 or 8), for which OpenSSL accepts a
+ * fixed signature, or an encoding of y that isn't below p. A point's order is fixed by its y here (x only flips its
+ * sign): y = 1 (order 1), p - 1 (2), 0 (4), and Y8 or p - Y8 (8), with the sign bit cleared.
+ */
+const P25519 = 2n ** 255n - 19n;
+const Y8 = 2707385501144840649318225287225658788936804267575313519463743609750303402022n;
+const SMALL_ORDER_Y = new Set([0n, 1n, P25519 - 1n, Y8, P25519 - Y8]);
+function unownable(key) {
+  const y = BigInt(`0x${Buffer.from(key).reverse().toString('hex')}`) & ((1n << 255n) - 1n);
+  return y >= P25519 || SMALL_ORDER_Y.has(y);
+}
+
 /** True when signature is the Solana wallet's Ed25519 signature of message. */
 function signedBy(message, signature, wallet) {
   if (!base58.isSolanaAddress(wallet)) return false;
   const sig = signatureBytes(signature);
   if (!sig) return false;
   try {
-    const key = crypto.createPublicKey({ key: Buffer.concat([SPKI_ED25519, base58.decode(wallet)]), format: 'der', type: 'spki' });
+    const pub = base58.decode(wallet);
+    if (pub.length !== 32 || unownable(pub)) return false;
+    const key = crypto.createPublicKey({ key: Buffer.concat([SPKI_ED25519, pub]), format: 'der', type: 'spki' });
     return crypto.verify(null, Buffer.from(message, 'utf8'), key, sig);
   } catch {
     return false;
   }
 }
 
-module.exports = { buildMessage, signedBy, signatureBytes, STATEMENTS };
+module.exports = { buildMessage, signedBy, signatureBytes, unownable, STATEMENTS };

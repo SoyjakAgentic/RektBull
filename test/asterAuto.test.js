@@ -378,9 +378,13 @@ test('Aster automatic trading: the grant, the checks before each order, the fees
   }
   // What counts is the approving wallet's own signature: a session another of the account's wallets signed in to (here
   // a Solana one) can pass on terms that wallet signed, and nothing it signs itself.
-  const asOther = async b => fetch(base + '/v1/aster/auto/terms', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct, { signer: 'So1anaSigner1111111111111111111111111111111' })}` }, body: JSON.stringify(b) }).then(async r => ({ status: r.status, body: await r.json() }));
+  // (The Solana wallet is linked to the account for this: a session counts only while its signer is the account's, SI-1.)
+  const SOL_SIGNER = 'So1anaSigner1111111111111111111111111111111';
+  await db.query('UPDATE accounts SET solana_wallet = $2 WHERE id = $1', [acct.id, SOL_SIGNER]);
+  const asOther = async b => fetch(base + '/v1/aster/auto/terms', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${issueToken(acct, { signer: SOL_SIGNER })}` }, body: JSON.stringify(b) }).then(async r => ({ status: r.status, body: await r.json() }));
   assert.equal((await asOther(await newTerms(true))).status, 200);
   assert.equal((await asOther(await signedTerms(stranger, { agent, limits: L2, validUntil: until, account: user.address }))).body.error, 'wrong_signer');
+  await db.query('UPDATE accounts SET solana_wallet = NULL WHERE id = $1', [acct.id]);
   // Nor can another wallet linked to the account: only the wallet that approved the key signs its terms.
   await db.query(`UPDATE aster_auto_grants SET wallet = '0x00000000000000000000000000000000000000aa' WHERE id = $1`, [g2.body.id]);
   assert.equal((await optIn({ opt_ins: ['thin'] })).body.error, 'other_wallet');
