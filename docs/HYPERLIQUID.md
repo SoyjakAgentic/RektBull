@@ -613,7 +613,9 @@ account. It starts **off**: `HL_COPY_ENABLED`, plus automatic trading itself.
   one that filled in part included; on GMX, one waiting for the copy's own
   open to execute), and the trader's positions there read (a HIP-3 dex that
   couldn't be read waits). Then what the trader holds there is copied, with
-  every check an open has. Queueing a close reads nothing of the market (HL2-3).
+  every check an open has. The wait is recorded before the close is queued,
+  and ends only once the open is queued or refused: an error in between leaves
+  it for the next read. Queueing a close reads nothing of the market (HL2-3).
 - **Stopping** (`POST /v1/hyperliquid/copy/follows/:id/stop`) is never blocked.
   Opens the follow queued and hasn't sent are cancelled; one already being sent
   is held to, as above.

@@ -8,7 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ethers } = require('ethers');
-const { DB, setup, pos } = require('./helpers/hlAudit2');
+const { DB, setup, pos, row } = require('./helpers/hlAudit2');
 const hl = require('../src/providers/hyperliquid');
 const auto = require('../src/hyperliquid/auto');
 const copy = require('../src/hyperliquid/copy');
@@ -256,4 +256,41 @@ test('#271 review: a reopen waits while its HIP-3 dex can\'t be read', { skip: !
   await copy.watch(leader);
   const { rows } = await s.db.query(`SELECT status FROM hl_copy_trades WHERE follow_id = $1 AND coin = 'xyz:TSLA' AND NOT reopen_pending`, [follow.id]);
   assert.ok(rows.some(r => r.status !== 'closed'), `the reopen is tried once xyz is read (${rows.map(r => r.status)})`);
+});
+
+test('#271 review: a reopen whose open couldn\'t be queued (not refused) is tried again on the next read', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, close } = await reopenWaiting(t);
+  await auto.tick(); // the old copy closes
+  s.held[s.wallet] = [];
+  assert.equal((await row(s, close.id)).status, 'done');
+  const real = auto.queue;
+  let failed = false;
+  auto.queue = async (...a) => { if (a[1]?.side === 'long' && !failed) { failed = true; throw new Error('connection terminated unexpectedly'); } return real(...a); };
+  t.after(() => { auto.queue = real; });
+  await copy.watch(leader); // the reopen's open fails to queue
+  assert.ok(failed);
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the reopen is copied on the next read');
+});
+
+test('#271 review: a reopen isn\'t lost when marking it fails once the retried close is queued', { skip: !DB && 'set TEST_DATABASE_URL to run' }, async t => {
+  const { s, leader, follow, tr } = await copied(t);
+  failCloseOnce(t);
+  s.held[leader] = [];
+  await copy.watch(leader);
+  s.held[leader] = [pos('BTC', 1, 65400)];
+  const q0 = s.db.query; let broke = false;
+  s.db.query = async function (sql, params) {
+    if (!broke && /SET close_retry_at = NULL/.test(sql)) { broke = true; throw new Error('connection terminated unexpectedly'); }
+    return q0.call(this, sql, params);
+  };
+  t.after(() => { s.db.query = q0; });
+  await copy.watch(leader); // the close is queued; what's written after it fails
+  s.db.query = q0;
+  assert.ok(broke);
+  assert.equal((await closesOf(s, tr)).length, 1);
+  await auto.tick();
+  s.held[s.wallet] = [];
+  await copy.watch(leader);
+  assert.equal((await opensOf(s, follow, 'long')).length, 2, 'the reopen is still copied');
 });

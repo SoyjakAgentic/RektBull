@@ -481,13 +481,14 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
     for (const { copy_id: copyId, coin, side, ...f } of retries) {
       const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyClose };
       try {
+        // Should the trader hold that coin again (a flip, or the same side reopened), that's copied once this close is done,
+        // when the old copy is no longer held (below). Marked before the close is queued, so it's never lost to a failure
+        // after (#271 review); kept too where it isn't known whether the trader holds it (a HIP-3 dex this read couldn't
+        // read), and where GMX queues the close only once the copy's own open has executed (close_wanted_at).
+        await db.query('UPDATE hl_copy_trades SET reopen_pending = $2 WHERE id = $1', [copyId, now.some(p => p.coin === coin) || unreadDex(coin)]);
         await into.copyClose(f, { coin, side }, lease);
-        // Queued, or refused (the copy says why). Queued while the trader holds that coin again (a flip, or the same side
-        // reopened): that's copied once this close is done, when the old copy is no longer held (below).
-        // Waiting too where it isn't known whether the trader holds it (a HIP-3 dex this read couldn't read), and where GMX
-        // queues the close only once the copy's own open has executed (close_wanted_at).
-        await db.query(`UPDATE hl_copy_trades SET close_retry_at = NULL, reopen_pending = ((status = 'closed' OR close_wanted_at IS NOT NULL) AND $2) WHERE id = $1`,
-          [copyId, now.some(p => p.coin === coin) || unreadDex(coin)]);
+        // Queued, or refused (the copy says why, and stays open: nothing to reopen after).
+        await db.query(`UPDATE hl_copy_trades SET close_retry_at = NULL, reopen_pending = reopen_pending AND (status = 'closed' OR close_wanted_at IS NOT NULL) WHERE id = $1`, [copyId]);
       } catch (err) {
         if (err instanceof readLease.LeaseLost) throw err;
         logger.error('copy close retry failed', { follow: f.id, coin, error: err.message });
@@ -507,15 +508,19 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
     for (const { copy_id: copyId, coin, copy_status: copyStatus, close_wanted_at: wanted, closing, ...f } of reopens) {
       deferred.add(`${f.id} ${coin}`); // not opened again below in this read
       if (closing || (copyStatus === 'open' && wanted) || unreadDex(coin)) continue;
-      await db.query('UPDATE hl_copy_trades SET reopen_pending = false WHERE id = $1', [copyId]);
+      const done = () => db.query('UPDATE hl_copy_trades SET reopen_pending = false WHERE id = $1', [copyId]);
       const p = now.find(x => x.coin === coin);
       const { rows: [open] } = await db.query(`SELECT 1 FROM hl_copy_trades WHERE follow_id = $1 AND coin = $2 AND status = 'open'`, [f.id, coin]);
-      if (copyStatus !== 'closed' || !p || open) continue;
+      if (copyStatus !== 'closed' || !p || open) { await done(); continue; } // nothing to reopen, or opened already
       const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen };
-      await into.copyOpen(f, p, lease).catch(err => {
+      // Done once the open is queued or refused (a skip is recorded); an error leaves it for the next read (#271 review).
+      try {
+        await into.copyOpen(f, p, lease);
+        await done();
+      } catch (err) {
         if (err instanceof readLease.LeaseLost) throw err;
         logger.error('copy reopen failed', { follow: f.id, coin, error: err.message });
-      });
+      }
     }
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
