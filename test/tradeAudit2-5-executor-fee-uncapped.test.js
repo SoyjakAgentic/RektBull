@@ -133,5 +133,10 @@ test('TS-5: an executor trade is lowered to the ceiling, and held while the netw
     // Its own setting, apart from the no-op's.
     process.env.EXECUTOR_MAX_FEE_GWEI_BASE = '5';
     assert.equal(ps.tradeFeeCeiling('base'), 5n * GWEI);
+    // A setting that isn't a number of gwei never turns the ceiling off (#272 review): the no-op's is used.
+    for (const bad of ['2gwei', '0', '-1', 'Infinity', 'abc']) {
+      process.env.EXECUTOR_MAX_FEE_GWEI_BASE = bad;
+      assert.equal(ps.tradeFeeCeiling('base'), 2n * GWEI, bad);
+    }
   } finally { owners.alertOwners = was; delete process.env.EXECUTOR_MAX_FEE_GWEI_BASE; }
 });

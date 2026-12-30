@@ -367,13 +367,18 @@ function noOpCeiling(chain) {
 }
 /**
  * The most the executor's own trades (budget buys and sales, meme order fills) may pay per gas, in wei:
- * EXECUTOR_MAX_FEE_GWEI_<CHAIN>, else the no-op's ceiling (trade service second audit, TS-5). 0n: no ceiling.
+ * EXECUTOR_MAX_FEE_GWEI_<CHAIN>, else the no-op's ceiling (trade service second audit, TS-5). A setting that isn't a
+ * positive number of gwei ("2gwei", "0", "Infinity") never turns the ceiling off: the no-op's is used, and it's logged
+ * (#272 review).
  */
 function tradeFeeCeiling(chain) {
-  const own = process.env[`EXECUTOR_MAX_FEE_GWEI_${String(chain).toUpperCase()}`];
+  const name = `EXECUTOR_MAX_FEE_GWEI_${String(chain).toUpperCase()}`;
+  const own = process.env[name];
   if (!own) return noOpCeiling(chain);
-  const wei = Number(own) * 1e9;
-  return Number.isFinite(wei) && wei > 0 ? BigInt(Math.round(wei)) : 0n;
+  const wei = /^\s*\d+(\.\d+)?\s*$/.test(own) ? Number(own) * 1e9 : NaN;
+  if (Number.isFinite(wei) && wei > 0) return BigInt(Math.round(wei));
+  logger.error('private send: the executor\'s fee ceiling setting isn\'t a number of gwei; the no-op\'s ceiling is used', { setting: name, value: own });
+  return noOpCeiling(chain);
 }
 
 /**

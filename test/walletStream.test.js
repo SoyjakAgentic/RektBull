@@ -76,7 +76,7 @@ test('wallet tracker on every Trade desk chain: what trades are paid in, from th
   // On Polygon, MEME bought with WPOL is a buy paid in WPOL; WPOL is never the thing traded.
   const WPOL = '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270';
   const none = async () => null;
-  const poly = await wt.tradesIn('polygon', [log(H(1), WPOL, W, POOL, 10n ** 18n), log(H(1), MEME, POOL, W, 5n)], new Set([W]), async () => ({ from: W, to: ROUTER, value: '0x0' }), none);
+  const poly = await wt.tradesIn('polygon', [log(H(1), WPOL, W, POOL, 10n ** 18n), log(H(1), MEME, POOL, W, 5n)], new Set([W]), none, async () => ({ from: W, to: ROUTER, logs: [] }));
   assert.deepEqual(poly.map(t => [t.side, t.token, t.other.token]), [['buy', MEME, WPOL]]);
   // On Arc a coin sent out with nothing back in the logs: no wrapped coin to have been unwrapped, so not a sale (and no error).
   const arc = await wt.tradesIn('arc', [log(H(2), MEME, W, POOL, 5n)], new Set([W]), none, async () => ({ from: W, to: ROUTER, logs: [] }));

@@ -165,7 +165,7 @@ last read. Per transaction and wallet, pushed or read:
 
 | What the logs show | Counted as | Extra lookup |
 | --- | --- | --- |
-| A token in and something out (a swap) | A buy of what came in, a sale of what went out, only if the wallet sent the transaction itself: anyone can move a wallet's approved tokens out and send it a coin in one transaction, so a swap it didn't send is no signal (trade service second audit, TS-1) | The transaction |
+| A token in and something out (a swap) | A buy of what came in, a sale of what went out, only if the wallet sent the transaction itself: anyone can move a wallet's approved tokens out and send it a coin in one transaction, so a swap it didn't send is no signal (trade service second audit, TS-1). A receipt that can't be read fails the read, which tries the block again: a sale is never dropped for it | The receipt (its sender; the stream has it already) |
 | Only a token in | A buy, only if the wallet sent the transaction and paid ETH or BNB with it | The transaction |
 | Only a token out | A sale, only if the wallet sent it and ETH or BNB came back: the router unwrapping WETH or WBNB (its `Withdrawal`, which also gives the amount), or four.meme's curve paying out | The receipt |
 | A token minted to the wallet or burnt from it | Not a trade (liquidity, vault or pool shares, a loan or its repayment) | None |

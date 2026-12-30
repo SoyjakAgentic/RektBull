@@ -112,10 +112,13 @@ Each service is in one of three states:
   signed is still sent again until it lands: a stop never leaves a user holding
   coins RektBull bought for them without the exits they set (docs/SNIPER.md,
   docs/BUDGET_ORDERS.md). Each sale is still held to its budget's floor onchain.
-  No admin switch stops those sales: only turning a budget service off in its
-  settings (`SNIPER_ENABLED`, `MEME_BUDGETS_ENABLED`, `DEX_BUDGETS_ENABLED`) and
-  redeploying does, which stops its confirmations and read-backs too. The user can
-  always withdraw the coins from their hold.
+  Switching off a chain's RPC endpoint in the admin panel (Services) also stops
+  them on that chain, as it stops every read there: each exit reads its position
+  through that switch, so no sale is sent and the exit is tried again each minute.
+  Turning a budget service off in its settings (`SNIPER_ENABLED`,
+  `MEME_BUDGETS_ENABLED`, `DEX_BUDGETS_ENABLED`) and redeploying stops it
+  everywhere, its confirmations and read-backs too. The user can always withdraw
+  the coins from their hold.
 
 A stop is read from the database on every pass of the trade service, so it
 takes effect within one tick. It never stops a user acting from their own
