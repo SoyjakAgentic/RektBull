@@ -728,6 +728,10 @@ The chat now records the session's wallet (`alert_channels.linked_by`, from the 
 its own (`telegram_trading.switched_on_by`); unlinking that wallet, either kind, names them in its confirmation and
 turns them off in the unlink's transaction (`walletChange.telegramEnds`, `test/telegramUnlink.test.js`). A chat or a
 switch that names no wallet counts as the unlinked wallet's.
+What a session had under way is held to it too (CodeRabbit on #276): a link code is used, its wallet checked as still
+linked and the chat linked in one transaction, and "Trade from Telegram" is switched on only after the same check, each
+under the account row's lock the unlink takes (`walletChange.signerLinked`). A code asked for before the unlink links
+nothing after it, and an enable already past the sign-in check when the unlink commits is refused.
 
 Not changed, as the audit found them sound or inherent: the challenge id is a bearer token, so a phished signature of
 RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on a domain mismatch; most Solana wallets

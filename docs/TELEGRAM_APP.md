@@ -53,6 +53,9 @@ Orders go through automatic trading (`hyperliquid/auto.js`):
     leaked key, say) names them, then turns them off with the sessions it signed
     in; what the other wallet set up stays. The Alerts page shows why, and the
     chat is linked again from the remaining wallet's session.
+  - A link code made from that wallet's session, used after the unlink, links
+    nothing, and a switch-on still under way when it lands is refused: each is
+    checked against the account's wallets under the lock the unlink takes.
 
 ## Regions
 

@@ -66,6 +66,18 @@ async function stillLinked(c, accountId, wallet) {
 }
 
 /**
+ * Whether `signer` (a session's wallet, either kind) is still one of the account's wallets, read under a lock on the
+ * account's row that the unlink's own lock waits for (#276 review). Whatever Telegram setup a session's wallet makes
+ * (a chat linked with its code, "Trade from Telegram" switched on) is checked with this in the transaction that writes
+ * it: an unlink that commits first leaves the write refused, and one that comes after finds the write and names it.
+ */
+async function signerLinked(c, accountId, signer) {
+  const { rows: [a] } = await c.query('SELECT wallet, solana_wallet FROM accounts WHERE id = $1 FOR SHARE', [accountId]);
+  const s = String(signer || '');
+  return !!s && !!a && ((!!a.wallet && s.toLowerCase() === String(a.wallet).toLowerCase()) || (!!a.solana_wallet && s === a.solana_wallet));
+}
+
+/**
  * What a wallet's sessions set up in Telegram, ended when that wallet is unlinked, either kind (sign-in audit
  * follow-up): a session counts only while its wallet is linked (middleware/auth.js), and a chat linked from one, or
  * "Trade from Telegram" switched on from one, ends with it too, so a leaked key's sessions leave nothing behind. A chat
@@ -102,4 +114,4 @@ async function endTelegram(c, accountId, found) {
 
 const CHANGED = 'Your EVM wallet was unlinked from the account while this was being approved, so RektBull recorded nothing and won\'t use its key.';
 
-module.exports = { whatEnds, end, stillLinked, telegramEnds, endTelegram, WHY, CHANGED, TELEGRAM_WHY };
+module.exports = { whatEnds, end, stillLinked, signerLinked, telegramEnds, endTelegram, WHY, CHANGED, TELEGRAM_WHY };

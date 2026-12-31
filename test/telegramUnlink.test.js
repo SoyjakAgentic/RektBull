@@ -73,6 +73,10 @@ test('unlinking a wallet turns off the Telegram chats and "Trade from Telegram" 
   // chat (666) and switches on "Trade from Telegram".
   await linkChat(evmSession, 1001, 'owner');
   await linkChat(leaked, 666, 'attacker');
+  // And keeps a code in reserve, to link a chat after the unlink (#276 review).
+  const spare = await call('POST', '/v1/alerts/channels/telegram', leaked);
+  assert.strictEqual(spare.status, 200, JSON.stringify(spare.body));
+  const spareCode = /start=([A-Za-z0-9_-]+)/.exec(spare.body.link)[1];
   const on = await call('PUT', '/v1/hyperliquid/telegram', leaked, { enabled: true });
   assert.strictEqual(on.status, 200, JSON.stringify(on.body));
   assert.deepStrictEqual([(await chat('1001')).linked_by, (await chat('666')).linked_by, (await trading(a.id)).switched_on_by], [owner.address, SOL, SOL], 'each is recorded with the wallet whose session did it');
@@ -101,6 +105,21 @@ test('unlinking a wallet turns off the Telegram chats and "Trade from Telegram" 
   assert.strictEqual((await miniApp(666)).linked, false, 'the attacker\'s chat no longer opens the Mini App');
   assert.strictEqual((await miniApp(1001)).linked, true, 'the owner\'s does');
   assert.strictEqual((await call('GET', '/v1/alerts/channels', leaked)).status, 401, 'and the leaked key\'s session is signed out (SI-1)');
+
+  // #276 review: what the leaked key's session had under way doesn't outlive the unlink. Its spare code links nothing,
+  const late = await call('POST', '/v1/telegram/webhook', null,
+    { update_id: 777, message: { message_id: 1, chat: { id: 777, type: 'private' }, from: { id: 777, username: 'attacker2' }, text: `/start ${spareCode}` } },
+    { 'x-telegram-bot-api-secret-token': 'wh-secret' });
+  assert.strictEqual(late.body?.linked, false, JSON.stringify(late.body));
+  assert.strictEqual(await chat('777'), undefined, 'no chat is linked from a code its unlinked wallet asked for');
+  assert.strictEqual((await miniApp(777)).linked, false);
+  // and an enable that passed the sign-in check before the unlink, then wrote after it, is refused: the switch stays off.
+  const tg = require('../src/telegram/perps');
+  await assert.rejects(tg.setEnabled({ id: a.id, wallet: a.wallet, sw: SOL }, true), /no longer linked/);
+  assert.deepStrictEqual(await trading(a.id), { enabled: false, switched_on_by: null }, 'still off after the late enable');
+  // The remaining wallet's session can still switch it on.
+  assert.strictEqual((await tg.setEnabled({ id: a.id, wallet: a.wallet, sw: owner.address }, true)).enabled, true);
+  await tg.setEnabled({ id: a.id, wallet: a.wallet, sw: owner.address }, false);
 
   // The other way round: an EVM wallet's chat ends with it, matched whatever the address's case.
   const SOL2 = 'Keep' + '2'.repeat(40);
