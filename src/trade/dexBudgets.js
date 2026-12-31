@@ -365,6 +365,8 @@ async function send(chain, contract, exec, data, record) {
   const t = await exec.signer.populateTransaction({ to: contract, data, value: 0n, nonce });
   t.gasLimit = (BigInt(t.gasLimit) * 13n) / 10n;
   const fee = await p.getFeeData();
+  // Never above the chain's ceiling per gas, whatever the RPC suggests (trade service second audit, TS-5).
+  await privateSend.capTradeFee(chain, t, fee, `a budget ${record.side}`);
   const gasCost = t.gasLimit * (t.maxFeePerGas ?? t.gasPrice ?? fee.maxFeePerGas ?? fee.gasPrice ?? 0n);
   if ((await p.getBalance(exec.address)) < gasCost) {
     logger.error('dex budgets: the executor is out of gas money', { chain, executor: exec.address });
@@ -749,7 +751,10 @@ async function exits(cfg) {
       if (minOut <= 0n) minOut = 1n;
       const c = await checked({ ...req, minOut: minOut.toString() });
       if (c.refused) { await later(p, `a sale wasn't signed: ${c.refused}`); continue; }
-      await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason, sim.delivered.toString()]);
+      // Claimed for this pass, or left: another pass (the tick's and the listener's run at once) that claimed it first
+      // sends its sale, so one position sends one sale (trade service second audit, TS-3).
+      const claimed = await db.query(`UPDATE dex_budget_positions SET exit_reason = $2, last_error = NULL, last_value = $3, next_attempt_at = now() + interval '30 seconds' WHERE id = $1 AND state = 'open' AND (next_attempt_at IS NULL OR next_attempt_at <= now())`, [p.id, why.reason, sim.delivered.toString()]);
+      if (!claimed.rowCount) continue;
       const hash = await withSender(() => send(p.chain, p.contract, exec, tx.sellData(p.owner, p.token, route, amount, minOut, c.deadline, c.signature, c.swapData),
         { budget_id: p.budget_id, position_id: p.id, side: 'sell', token: p.token, route, amount_in: amount, min_out: minOut, reason: why.reason }));
       if (hash) sold++;

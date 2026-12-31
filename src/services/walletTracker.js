@@ -297,6 +297,16 @@ async function tradesIn(chain, logs, walletSet, txOf, receiptOf) {
     const qOut = moves.find(([t, v]) => v < 0n && quote[t]);
     const hasIn = moves.some(([, v]) => v > 0n); const hasOut = moves.some(([, v]) => v < 0n);
     let native = null;
+    if (hasIn && hasOut) {
+      // A swap only if the wallet sent the transaction itself (trade service second audit, TS-1): anyone's contract can
+      // log a Transfer out of the wallet without moving anything, and send it a little of another coin, which would
+      // read as the wallet buying that coin, and start every automatic copy of the wallet. Read from the receipt (its
+      // `from`; the stream has it in hand already). A receipt that can't be read throws, so the read keeps its cursor
+      // and tries the block again: a followed wallet's sale is never dropped for a lookup that failed (#272 review).
+      const r = await receiptOf(e.tx);
+      if (!r) throw new Error(`the receipt of ${e.tx} couldn't be read yet`);
+      if (lower(r.from) !== e.wallet) continue;
+    }
     if (!hasOut) {
       // Only received: a buy only if the wallet sent the transaction and paid ETH or BNB with it.
       const tx = await txOf(e.tx).catch(() => null);
@@ -475,8 +485,11 @@ async function tickChain(chain, wallets, budget) {
     }
   }
   const logs = await transferLogs(chain, wallets, from, head);
-  const txOf = hash => cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
-  const receiptOf = hash => cached(`tracker:receipt:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionReceipt', [hash]));
+  // An answer of "not found" (a node behind the one that gave the logs) isn't kept: asked again, not read as nothing for
+  // ten minutes (the stream shares these keys, #272 review).
+  const orThrow = what => v => { if (!v) throw new Error(`${what} not found yet`); return v; };
+  const txOf = hash => cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]).then(orThrow('the transaction')));
+  const receiptOf = hash => cached(`tracker:receipt:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionReceipt', [hash]).then(orThrow('the receipt')));
   const found = await module.exports.tradesIn(chain, logs, new Set(wallets), txOf, receiptOf);
   const { trades } = await record(chain, found, budget, { copyBuys });
   await db.query(

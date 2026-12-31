@@ -272,8 +272,10 @@ async function execute(intent) {
   if (!TESTNETS.has(net.chainId)) {
     // Mainnet: the same token check as approve-each buys. (Test tokens have none.)
     if (intent.side === 'buy') {
-      const risk = await require('../services/dueDiligence').quickCheck({ chain: net.name, token: intent.token });
-      if (risk.incomplete || ['critical', 'high'].includes(risk.verdict)) return fail(intent, `RektBull's token check refused it (${risk.verdict})`);
+      // Refused also when the scan ran only in part (trade service second audit, TS-4), as the budgets refuse.
+      const dd = require('../services/dueDiligence');
+      const tc = dd.buyCheck(net.name, await dd.quickCheck({ chain: net.name, token: intent.token }));
+      if (!tc.ok) return fail(intent, `RektBull's token check refused it: ${tc.reason}`);
     }
   }
 

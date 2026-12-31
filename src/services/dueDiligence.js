@@ -64,4 +64,33 @@ async function quickCheck({ chain, token, ttl }) {
   };
 }
 
-module.exports = { parseTarget, scan, quickCheck, notChecked };
+// The parts of the token scan a buy RektBull decides needs to have run: a coin one of them couldn't check is refused,
+// not passed on what's left. The checks service's rule (CK2-2), now the budgets' and the sniper's too (trade service
+// second audit, TS-4). On Solana the holder concentration counts as well (a high risk over 80%, its only read of who
+// holds the coin), as do the mint and Jupiter's sell-back probe.
+const MUST_RUN = {
+  evm: { goplus: 'GoPlus', source: 'the explorer (its source)', ownership: 'the RPC (its owner and whether it can be replaced)', trading: '0x (buying it and selling it back)' },
+  solana: { mint: 'the Solana RPC (the mint)', holders: 'the Solana RPC (the largest holders)', trading: 'Jupiter (buying it and selling it back)' },
+};
+
+/** What a quickCheck result left out of the parts a buy needs, each "source: reason" (empty when they all ran). */
+function mustRunGaps(chain, risk) {
+  const want = MUST_RUN[chain === 'solana' ? 'solana' : 'evm'];
+  return (risk?.not_checked || []).filter(n => want[String(n.check).split('.')[0]]).map(n => `${want[String(n.check).split('.')[0]]}: ${n.reason}`);
+}
+
+/**
+ * The token check of a buy RektBull decides, as one check row: { ok, row, reason }. Refused when the scan couldn't run,
+ * ran only in part (mustRunGaps), or found a critical or high risk; each says why.
+ */
+function buyCheck(chain, risk, { ranNote = 'no critical or high risk' } = {}) {
+  const source = 'RektBull\'s token check';
+  if (risk.incomplete) return { ok: false, row: { check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source }, reason: `The token check couldn't run (${risk.incomplete}).` };
+  const gaps = mustRunGaps(chain, risk);
+  if (gaps.length) return { ok: false, row: { check: 'token_risk', ok: false, detail: `couldn't run in full: ${gaps.join('; ')}`, source }, reason: `The token check couldn't run in full (${gaps[0]}).` };
+  const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
+  if (bad.length) return { ok: false, row: { check: 'token_risk', ok: false, detail: bad.map(f => f.title).join('; '), source }, reason: `The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.` };
+  return { ok: true, row: { check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}, ${ranNote}`, source }, reason: null };
+}
+
+module.exports = { parseTarget, scan, quickCheck, notChecked, MUST_RUN, mustRunGaps, buyCheck };
