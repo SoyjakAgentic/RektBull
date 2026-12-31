@@ -43,44 +43,66 @@ const usd = n => `$${Number(n).toLocaleString('en-US', { maximumFractionDigits: 
 
 /* ── the switch, on the Perps page ── */
 
-/** The chats linked to an account for alerts (verified, not turned off). */
-async function chatsOf(accountId) {
-  const { rows } = await db.query(`SELECT target FROM alert_channels WHERE account_id = $1 AND kind = 'telegram' AND verified_at IS NOT NULL AND disabled_at IS NULL`, [accountId]);
-  return rows.map(r => r.target);
+/** The chats linked to an account for alerts (verified, not turned off), with their labels. */
+async function linkedChats(accountId) {
+  const { rows } = await db.query(`SELECT target, label FROM alert_channels WHERE account_id = $1 AND kind = 'telegram' AND verified_at IS NOT NULL AND disabled_at IS NULL ORDER BY created_at`, [accountId]);
+  return rows;
 }
+const chatsOf = async accountId => (await linkedChats(accountId)).map(r => r.target);
 
-async function status(accountId) {
-  const [{ rows: [t] }, chats] = await Promise.all([
-    db.query('SELECT enabled, updated_at FROM telegram_trading WHERE account_id = $1', [accountId]),
-    chatsOf(accountId),
+/**
+ * The switch, and which chats trade: only those linked when it was switched on (web audit 2, WA-1), still linked. A
+ * chat linked since gets alerts and trades only once the user switches it on again. With `chatId`, `enabled` is that
+ * chat's own.
+ */
+async function status(accountId, chatId = null) {
+  const [{ rows: [t] }, linked] = await Promise.all([
+    db.query('SELECT enabled, chats, updated_at FROM telegram_trading WHERE account_id = $1', [accountId]),
+    linkedChats(accountId),
   ]);
+  const on = new Set(t?.enabled ? t.chats : []);
+  const chats = linked.map(c => ({ label: c.label || 'Telegram', trades: on.has(c.target) }));
+  const trades = chatId == null ? chats.some(c => c.trades) : on.has(String(chatId)) && linked.some(c => c.target === String(chatId));
   return {
-    linked: chats.length > 0, enabled: !!t?.enabled && chats.length > 0, updated_at: t?.updated_at || null,
+    linked: linked.length > 0, enabled: trades, updated_at: t?.updated_at || null, chats,
     commands: ['/perps', '/long BTC 100 3x sl 5 tp 10', '/short ETH 50 2x', '/close BTC', '/stopauto'],
     risk: 'Anyone who gets into your Telegram account could open and close positions within your automatic-trading limits. They could never withdraw or transfer: RektBull\'s agent can\'t. Every open needs a tap on Confirm. Turn this off here, or send /stopauto, at any time.',
   };
 }
 
-/** Turns "Trade from Telegram" on or off (from the Perps page, signed in with the wallet). */
+/**
+ * Turns "Trade from Telegram" on or off (from the Perps page, signed in with the wallet in the last 15 minutes to turn
+ * it on). On, it trades from the chats linked now; switching it on again adds a chat linked since.
+ */
 async function setEnabled(account, enabled) {
+  const chats = enabled ? await chatsOf(account.id) : [];
   if (enabled) {
-    if (!(await chatsOf(account.id)).length) no('Link Telegram first (Connect Telegram on the AI agents page), then switch this on.');
+    if (!chats.length) no('Link Telegram first (Connect Telegram on the AI agents page), then switch this on.');
     if (!(await auto.activeGrant(account.id))) no('Telegram commands trade through automatic trading: approve RektBull\'s agent, with your limits, first.');
   }
-  await db.query(
-    `INSERT INTO telegram_trading (account_id, enabled, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`, [account.id, !!enabled]);
+  await db.tx(async c => {
+    // Switched on only while the session's wallet is still linked, checked under the account's lock the unlink takes
+    // (#276 review): an unlink that commits first leaves this refused, one after finds the switch and names it.
+    if (enabled && !(await require('../auth/walletChange').signerLinked(c, account.id, account.sw))) {
+      no('The wallet you signed in with is no longer linked to this account. Sign in again, then switch this on.');
+    }
+    await c.query(
+      // Who switched it on: unlinking that wallet switches it off (auth/walletChange.js telegramEnds).
+      `INSERT INTO telegram_trading (account_id, enabled, chats, updated_at, switched_on_by) VALUES ($1, $2, $3, now(), $4)
+       ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, chats = EXCLUDED.chats, updated_at = now(), switched_on_by = EXCLUDED.switched_on_by`,
+      [account.id, !!enabled, chats, enabled ? account.sw || null : null]);
+  });
   return status(account.id);
 }
 
 /* ── commands ── */
 
-/** The account a private chat trades for: linked, with Telegram trading on. Exactly one. */
+/** The account a private chat trades for: linked, with Telegram trading switched on for it. Exactly one. */
 async function accountFor(chatId) {
   const { rows } = await db.query(
     `SELECT a.id, a.wallet FROM alert_channels c JOIN accounts a ON a.id = c.account_id JOIN telegram_trading t ON t.account_id = a.id AND t.enabled
-     WHERE c.kind = 'telegram' AND c.target = $1 AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL`, [String(chatId)]);
-  if (!rows.length) no('Trading from Telegram is off for this chat. Switch on "Trade from Telegram" in the Automatic trading section of the Perps page on rektbull.com (this chat must be linked for alerts).');
+     WHERE c.kind = 'telegram' AND c.target = $1 AND c.verified_at IS NOT NULL AND c.disabled_at IS NULL AND c.target = ANY(t.chats)`, [String(chatId)]);
+  if (!rows.length) no('Trading from Telegram is off for this chat. Switch on "Trade from Telegram" in the Automatic trading section of the Perps page on rektbull.com (this chat must be linked for alerts first; a chat linked since it was switched on trades once it\'s switched on again).');
   if (rows.length > 1) no('This chat is linked to more than one RektBull account with Telegram trading on. Leave it on for one only.');
   if (!rows[0].wallet) no('Hyperliquid accounts belong to EVM wallets: link one to your RektBull account first.');
   return rows[0];

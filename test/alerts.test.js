@@ -85,7 +85,7 @@ test('alert channels: link, deliver, retry, switch off, unsubscribe', { skip: !D
   await t.test('push: a browser subscription; the request web-push builds is signed (VAPID) and encrypted', async () => {
     const ecdh = crypto.createECDH('prime256v1');
     ecdh.generateKeys();
-    pushSub = { endpoint: 'https://push.example.test/abc', keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
+    pushSub = { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
     assert.equal((await call('POST', '/v1/alerts/channels/push', { subscription: { endpoint: 'http://insecure' } })).status, 400);
     assert.equal((await call('POST', '/v1/alerts/channels/push', { subscription: pushSub, label: 'This browser' })).body.kind, 'push');
     const req = webpush.generateRequestDetails(pushSub, JSON.stringify({ title: 'x' }), { vapidDetails: { subject: 'mailto:a@b.c', publicKey: vapid.publicKey, privateKey: vapid.privateKey } });

@@ -234,7 +234,8 @@ router.delete('/v1/hyperliquid/auto/intents/:id', requireEvmWallet, refusal(asyn
 /* ── from Telegram (telegram/perps.js): "Trade from Telegram", switched on here, with the wallet signed in ── */
 
 router.get('/v1/hyperliquid/telegram', requireEvmWallet, refusal(async (req, res) => res.json(await require('../telegram/perps').status(req.account.id))));
-// Switching it on needs a fresh signature from a full session (sign-in audit SI-3); switching it off never does.
+// Switching it on needs a fresh signature from a full session (sign-in audit SI-3, web audit 2 WA-1:
+// it lets the chats linked now trade); switching it off never does.
 const freshToSwitchOn = (req, res, next) => (req.body?.enabled === true
   ? (req.account?.scope ? res.status(403).json({ error: 'forbidden', message: 'Switch this on at rektbull.com, signed in with your wallet.' }) : requireFreshSignIn(req, res, next))
   : next());

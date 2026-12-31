@@ -147,6 +147,10 @@ two exit rules.
 
 ## How an exit works
 
+The trade service's tick and its listener (a followed wallet's sale) can run an exit pass at the same moment; each
+claims a position atomically before it sends a sale (`next_attempt_at`, only if no other pass holds it), so one
+position sends one sale, on every chain (trade service second audit, TS-3).
+
 `budget_sell(amount, min_out, venue_data)`, sent by the position's executor:
 
 1. At most what the position holds. Coins anyone else sends to the hold don't
@@ -388,6 +392,11 @@ trading. The graduation sniper has far less to do there than on Solana.
 | A ceiling the check can multiply: `maxMcap` at most 2^128 − 1 (a "no ceiling" budget is that number) | The contract |
 | The fee: at most 1% (`FEE_BPS`), only to the fee wallet, in the quote asset, on what a buy used and what a sale brought | The contract (immutable) |
 | Which coins pass RektBull's checks, and when to sell | RektBull's trade service, not the contract; the budget screen must say so |
+
+The contract takes no checker's signature, so the trade service's checks are the only ones a buy has: a coin passes
+only if GoPlus, the explorer, the RPC's ownership read and 0x's sell-back probe all answered, with no critical or high
+risk, and a coin one of them couldn't check is refused, as the checks service refuses it (`dueDiligence.buyCheck`;
+trade service second audit, TS-4).
 
 **The quote asset.** A budget is in one asset, the one the user approves the
 contract for: WBNB on BNB Chain, and WETH or VIRTUAL on Base. Virtuals' curve

@@ -48,7 +48,7 @@ function initData(fields) {
   await db.query(`INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, 'telegram', $2, '@ada', now())`, [acct.id, String(USER.id)]);
   require('../../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
   await grantRow(db, { id: acct.id, wallet }, { user }); // with terms the same wallet signed
-  await require('../../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
+  await require('../../src/telegram/perps').setEnabled({ id: acct.id, wallet, sw: wallet }, true);
   await db.query(`INSERT INTO monitor_alerts (account_id, wallet, kind, severity, title, detail, dedupe_key) VALUES ($1, $2, 'wallet_trade', 'medium', 'Smart money bought MEME on Base: copy it for $25?', $3, 'x1')`,
     [acct.id, wallet, JSON.stringify({ link: '/trade?chain=base&token=0x' + 'ab'.repeat(20) + '&side=buy&amount=25#trade-card', copy: { usd: 25, stop_pct: 30, sell_with: true } })]);
 

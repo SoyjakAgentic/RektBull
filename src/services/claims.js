@@ -449,9 +449,13 @@ const topicAddr = t => lower('0x' + String(t).slice(26));
  * Reads the receipts of what the wallet sent and records what arrived and
  * what fee was paid. It only records; a receipt nobody can fake is the source.
  */
+const recorded = c => ({ status: c.status, received: c.received || {}, fee_paid: c.fee_paid || {}, recorded: true });
+
 async function confirm(claimId, txHashes) {
   const { rows: [c] } = await db.query('SELECT * FROM claims WHERE id = $1', [claimId]);
   if (!c) throw new ClaimRefused('No such claim.', 404);
+  // Recorded once (web audit 2, WA-3): a confirmed claim isn't read again from other transactions.
+  if (c.status === 'confirmed') return recorded(c);
   const hashes = [...new Set((Array.isArray(txHashes) ? txHashes : [txHashes]).map(String).filter(h => /^0x[0-9a-fA-F]{64}$/.test(h)))].slice(0, 10);
   if (!hashes.length) throw new ClaimRefused('Give the transaction hash(es) the wallet sent.', 400);
   const receipts = await Promise.all(hashes.map(h => rpc.evmRpc(c.chain, 'eth_getTransactionReceipt', [h]).catch(() => null)));
@@ -470,10 +474,11 @@ async function confirm(claimId, txHashes) {
     }
   }
   const claimed = Object.keys(received).length > 0;
-  await db.query(
-    `UPDATE claims SET status = $2, tx_hashes = $3, received = $4, fee_paid = $5, confirmed_at = now(), error = $6 WHERE id = $1`,
+  const { rows: [done] } = await db.query(
+    `UPDATE claims SET status = $2, tx_hashes = $3, received = $4, fee_paid = $5, confirmed_at = now(), error = $6 WHERE id = $1 AND status <> 'confirmed' RETURNING id`,
     [claimId, claimed ? 'confirmed' : 'failed', JSON.stringify(hashes), JSON.stringify(received), JSON.stringify(feePaid), claimed ? null : 'no claimed tokens arrived in these transactions'],
   );
+  if (!done) return recorded((await db.query('SELECT * FROM claims WHERE id = $1', [claimId])).rows[0]); // confirmed meanwhile
   return { status: claimed ? 'confirmed' : 'failed', received, fee_paid: feePaid, ...(claimed ? {} : { message: 'These transactions didn\'t deliver the claimed tokens.' }) };
 }
 

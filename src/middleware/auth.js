@@ -111,14 +111,15 @@ function requireFreshAdmin(req, res, next) {
   next();
 }
 /**
- * Linking or unlinking a wallet (referral audit, F5), and linking Telegram or switching on trading from it (sign-in
- * audit SI-3): a full session whose signature, from one of the account's wallets now (optionalAuth), is from the last
- * 15 minutes. A stolen session older than that can't give its holder a lasting hold on the account.
+ * Linking or unlinking a wallet (referral audit, F5), linking Telegram or switching on trading from it (sign-in
+ * audit SI-3), and adding any other place the account's alerts go (an email address, a browser; web audit 2, WA-1):
+ * a full session whose signature, from one of the account's wallets now (optionalAuth), is from the last 15 minutes.
+ * A stolen session older than that can't give its holder a lasting hold on the account.
  */
 function requireFreshSignIn(req, res, next) {
   if (!req.account) return requireAuth(req, res, next);
   if (!freshlySigned(req.account)) {
-    return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet first: this change needs a signature from the last 15 minutes.' });
+    return res.status(401).json({ error: 'sign_in_again', message: 'Sign in again with your wallet first: this change (linking a wallet, Telegram or an alert channel, or trading from Telegram) needs a signature from the last 15 minutes.' });
   }
   next();
 }
