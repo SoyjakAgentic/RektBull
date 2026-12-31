@@ -286,6 +286,8 @@ and USDT's approval behaviour on Ethereum (the router uses SafeERC20's
 
 ## 8. Changes since the November 2026 audit
 
+Which code the December 2026 second reviews covered, and what they didn't: [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md).
+
 The November 2026 audit covered the **Trade Router** (at commit `31c9c8c`)
 and the Yield Router (since removed, with automatic yield). The **Safe Module**
 was not covered. Before any deployment, the next engagement should cover:
