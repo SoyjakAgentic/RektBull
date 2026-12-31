@@ -428,7 +428,9 @@ async function copyOpen(f, p, lease = UNFENCED) {
 async function copyClose(f, p, lease = UNFENCED) {
   const { rows: [t] } = await db.query(
     `SELECT t.*, i.status AS open_status, i.filled_usd FROM hl_copy_trades t LEFT JOIN hl_auto_intents i ON i.id = t.open_intent
-     WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
+     WHERE t.follow_id = $1 AND t.coin = $2 AND t.side = $3 AND t.status = 'open'`, [f.id, p.coin, p.side]);
+  // The copy of the side the trader closed: a close seen again (watch keeps it, HL2-3) leaves a copy of the side they
+  // opened since alone (#271 review).
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
     return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
@@ -439,6 +441,7 @@ async function copyClose(f, p, lease = UNFENCED) {
       { source: 'agent', reason: `Copying ${short(f.leader)}: they closed their ${p.side} in ${p.coin}`, followId: f.id, closeOf: t.open_intent,
         inTx: fenced(lease, (c, row) => closedBy(c, t, 'close_intent', row.id, 'Closed when the trader closed.')) });
   } catch (err) {
+    // Not a refusal (a read or the database, for now): watch marks the copy to be closed on the next read (HL2-3).
     if (!(err instanceof auto.AutoRefused)) throw err;
     // The copy stays open with its stop-loss; the user is told to close it.
     await db.query(`UPDATE hl_copy_trades SET reason = $2 WHERE id = $1`, [t.id, `The trader closed, but the close couldn't be queued: ${err.message} Close it on the Perps page.`]);
@@ -466,7 +469,63 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
   const covered = new Set(l?.read_dexes || []);
   const readNow = new Set(now.dexes);
   const kept = prev.filter(p => dexOf(p.coin) && !readNow.has(dexOf(p.coin)));
+  const unreadDex = coin => !!dexOf(coin) && !readNow.has(dexOf(coin)); // what the trader holds there isn't known
   if (l?.read_at) {
+    // Copies whose trader closed but whose close couldn't be queued on an earlier read (HL2-3): tried again first, each
+    // by its own copy and side, so a trader who reopened since is copied after it (#271 review). The snapshot isn't held
+    // back for them: the other followers copy the trader's moves as they come.
+    const deferred = new Set(); // `${follow} ${coin}`: an open that waits for that follower's old copy to close (below)
+    const { rows: retries } = await db.query(
+      `SELECT f.*, a.wallet, t.id AS copy_id, t.coin, t.side FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id JOIN accounts a ON a.id = f.account_id
+       WHERE f.leader = $1 AND f.status = 'active' AND t.status = 'open' AND t.close_retry_at IS NOT NULL ORDER BY t.close_retry_at`, [leader]);
+    for (const { copy_id: copyId, coin, side, ...f } of retries) {
+      const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyClose };
+      try {
+        // Should the trader hold that coin again (a flip, or the same side reopened), that's copied once this close is done,
+        // when the old copy is no longer held (below). Marked before the close is queued, so it's never lost to a failure
+        // after (#271 review); kept too where it isn't known whether the trader holds it (a HIP-3 dex this read couldn't
+        // read), and where GMX queues the close only once the copy's own open has executed (close_wanted_at).
+        await db.query('UPDATE hl_copy_trades SET reopen_pending = $2 WHERE id = $1', [copyId, now.some(p => p.coin === coin) || unreadDex(coin)]);
+        await into.copyClose(f, { coin, side }, lease);
+        // Queued, or refused (the copy says why, and stays open: nothing to reopen after).
+        await db.query(`UPDATE hl_copy_trades SET close_retry_at = NULL, reopen_pending = reopen_pending AND (status = 'closed' OR close_wanted_at IS NOT NULL) WHERE id = $1`, [copyId]);
+      } catch (err) {
+        if (err instanceof readLease.LeaseLost) throw err;
+        logger.error('copy close retry failed', { follow: f.id, coin, error: err.message });
+      }
+    }
+    // Those opens: while the old copy is being closed, nothing is opened there for that follower. That's until the copy is
+    // closed (GMX may still be waiting to queue it) and no close of its open is on its way or of unknown outcome (the
+    // rest of one that filled in part included), and while the trader's positions there are read. Then what the trader
+    // holds there now, if anything, is copied as any open is, with every check an open has.
+    const { rows: reopens } = await db.query(
+      `SELECT f.*, a.wallet, t.id AS copy_id, t.coin, t.status AS copy_status, t.close_wanted_at,
+         EXISTS (SELECT 1 FROM hl_auto_intents i WHERE i.close_of = t.open_intent AND i.side = 'close' AND i.status IN ('queued', 'sending', 'unknown'))
+         OR EXISTS (SELECT 1 FROM aster_auto_intents i WHERE i.close_of = t.aster_open_intent AND i.side = 'close' AND i.status IN ('queued', 'sending', 'unknown'))
+         OR EXISTS (SELECT 1 FROM gmx_auto_intents i WHERE i.close_of = t.gmx_open_intent AND i.kind = 'close' AND i.status IN ('queued', 'sending', 'sent')) AS closing
+         FROM hl_copy_trades t JOIN hl_copy_follows f ON f.id = t.follow_id JOIN accounts a ON a.id = f.account_id
+        WHERE f.leader = $1 AND f.status = 'active' AND t.reopen_pending ORDER BY t.closed_at`, [leader]);
+    for (const { copy_id: copyId, coin, copy_status: status, close_wanted_at: wanted, closing, ...f } of reopens) {
+      deferred.add(`${f.id} ${coin}`); // not opened again below in this read
+      let copyStatus = status;
+      // GMX's open, whose close was waiting for it to execute, was cancelled or failed, or filled nothing: the copy is
+      // closed (nothing to close), and the reopen goes ahead (#271 review).
+      if (copyStatus === 'open' && wanted && f.venue === 'gmx' && await require('../gmx/hlCopy').closeUnopened(lease, copyId)) copyStatus = 'closed';
+      if (closing || (copyStatus === 'open' && wanted) || unreadDex(coin)) continue;
+      const done = () => db.query('UPDATE hl_copy_trades SET reopen_pending = false WHERE id = $1', [copyId]);
+      const p = now.find(x => x.coin === coin);
+      const { rows: [open] } = await db.query(`SELECT 1 FROM hl_copy_trades WHERE follow_id = $1 AND coin = $2 AND status = 'open'`, [f.id, coin]);
+      if (copyStatus !== 'closed' || !p || open) { await done(); continue; } // nothing to reopen, or opened already
+      const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen };
+      // Done once the open is queued or refused (a skip is recorded); an error leaves it for the next read (#271 review).
+      try {
+        await into.copyOpen(f, p, lease);
+        await done();
+      } catch (err) {
+        if (err instanceof readLease.LeaseLost) throw err;
+        logger.error('copy reopen failed', { follow: f.id, coin, error: err.message });
+      }
+    }
     const before = new Map(prev.map(p => [p.coin, p]));
     const after = new Map(now.map(p => [p.coin, p]));
     const closed = prev.filter(p => !kept.includes(p) && after.get(p.coin)?.side !== p.side);
@@ -489,11 +548,22 @@ async function watch(leader, { via = 'poll', times = null } = {}, lease = UNFENC
         const into = f.venue === 'aster' ? require('../aster/copy') : f.venue === 'gmx' ? require('../gmx/hlCopy') : { copyOpen, copyClose };
         // A lapsed lease ends the read (readLease): nothing more is copied or saved.
         const failed = what => err => { if (err instanceof readLease.LeaseLost) throw err; logger.error(`copy ${what} failed`, { follow: f.id, error: err.message }); };
-        for (const p of closed) await into.copyClose(f, p, lease).catch(failed(`close in ${p.coin}`));
+        // A close that couldn't be queued (not refused) is marked on the copy and tried again on the next read (above). If
+        // even that can't be written, the read ends here, unsaved: the next one sees the same change again.
+        for (const p of closed) {
+          await into.copyClose(f, p, lease).catch(async err => {
+            failed(`close in ${p.coin}`)(err);
+            const { rowCount } = await db.query(`UPDATE hl_copy_trades SET close_retry_at = COALESCE(close_retry_at, now()), reason = $4
+               WHERE follow_id = $1 AND coin = $2 AND side = $3 AND status = 'open'`,
+            [f.id, p.coin, p.side, `The trader closed, but the close couldn't be queued yet (${String(err.message).replace(/\.+$/, '')}): RektBull tries again on its next read of the trader.`]);
+            if (rowCount) deferred.add(`${f.id} ${p.coin}`); // a flip's new side waits for it (above), never skipped for it
+          });
+        }
         // What the trader held when this follow started isn't new to it, though the snapshot (shared by every follower)
         // may not have caught up with it yet. Kept until a read started after the follow has covered it (below).
         const held = new Set(f.baseline || []);
         for (const p of opened) {
+          if (deferred.has(`${f.id} ${p.coin}`)) continue;
           if (held.has(`${p.side} ${p.coin}`) || (dexOf(p.coin) && held.has(`* ${dexOf(p.coin)}`))) {
             await record(f, p, 'skipped', 'The trader held this when you started copying them: only what they open from then on is copied.').catch(err => logger.error('copy skip not recorded', { follow: f.id, error: err.message }));
             continue;

@@ -146,11 +146,31 @@ async function closeWhenDone(lease, t, why) {
   });
 }
 
+/**
+ * A copy whose close waits for its open to execute (closeWhenDone), where GMX then cancelled or failed that open, or
+ * executed it with nothing filled: nothing opened, so nothing is closed (afterDone queues a close only for what filled),
+ * and the copy is closed here, under the same lock on the open as closeWhenDone and readBack. True if it was (#271 review:
+ * a reopen waiting on it goes ahead).
+ */
+async function closeUnopened(lease, copyId) {
+  return db.tx(async c => {
+    await lease.fence(c);
+    const { rows: [t] } = await c.query(`SELECT gmx_open_intent FROM hl_copy_trades WHERE id = $1 AND status = 'open' AND close_wanted_at IS NOT NULL`, [copyId]);
+    if (!t) return false;
+    const { rows: [open] } = await c.query('SELECT status, filled_usd FROM gmx_auto_intents WHERE id = $1 FOR UPDATE', [t.gmx_open_intent]);
+    const unopened = ['failed', 'cancelled'].includes(open?.status) || (open?.status === 'done' && !(Number(open.filled_usd) > 0));
+    if (!unopened) return false; // still on its way (or filled: afterDone closes it)
+    const { rowCount } = await c.query(`UPDATE hl_copy_trades SET status = 'closed', reason = $2, closed_at = now() WHERE id = $1 AND status = 'open'`,
+      [copyId, 'The trader closed before your copy executed on GMX, and it didn\'t open, so there was nothing to close.']);
+    return rowCount > 0;
+  });
+}
+
 /** The trader closed `p` on Hyperliquid: close the follower's GMX copy, if copying opened one. */
 async function copyClose(f, p, lease = UNFENCED) {
   const { rows: [t] } = await db.query(
     `SELECT t.*, i.status AS open_status, i.filled_usd FROM hl_copy_trades t LEFT JOIN gmx_auto_intents i ON i.id = t.gmx_open_intent
-     WHERE t.follow_id = $1 AND t.coin = $2 AND t.status = 'open'`, [f.id, p.coin]);
+     WHERE t.follow_id = $1 AND t.coin = $2 AND t.side = $3 AND t.status = 'open'`, [f.id, p.coin, p.side]); // that side's copy only (#271 review)
   if (!t) return;
   if (['failed', 'cancelled'].includes(t.open_status) || (t.open_status === 'done' && !(Number(t.filled_usd) > 0))) {
     return closeCopy(lease, t.id, 'The trader closed; your copy hadn\'t opened, so there was nothing to close.');
@@ -208,4 +228,4 @@ async function closeAll(account, f) {
   return closes;
 }
 
-module.exports = { marketFor, copyOpen, copyClose, closeAll, _coinOf: coinOf, _short: short };
+module.exports = { marketFor, copyOpen, copyClose, closeAll, closeUnopened, _coinOf: coinOf, _short: short };
