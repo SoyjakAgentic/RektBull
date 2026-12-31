@@ -49,7 +49,8 @@ broadcasting it, so there's nothing to watch.
   - Bundles must tip at least 1,000 lamports, in the same transaction as the
     work, and never to a tip account taken from a lookup table.
   - The limit is one request a second from an address.
-  - There are 8 tip accounts (`getTipAccounts`), plus a tip floor
+  - There are 8 tip accounts (`getTipAccounts`; RektBull uses its pinned copy,
+    `JITO_TIP_ACCOUNTS`, never a list read at the time), plus a tip floor
     (`bundles.jito.wtf/api/v1/bundles/tip_floor`) of what landed bundles paid.
   - The limit is per region (read again 21 December 2026: "1 request per
     second per IP per region"), across 8 regional block engines. The tip floor
@@ -185,7 +186,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    the one it replaces kept (`noop_prev`: either may be the one mined, so
    each is read for a receipt). Never above the chain's ceiling
    (`NOOP_MAX_FEE_GWEI_<CHAIN>`: 60 gwei on Ethereum, 10 on BNB Chain, 2 on
-   Base, 1 on Arbitrum and Robinhood Chain by default) and only when both fees
+   Base, 1 on Arbitrum and Robinhood Chain by default; the executor's own trades
+   have the same ceiling, below) and only when both fees
    rise the 10% a node needs; at the ceiling, the owners are told (at most
    once a day per chain and nonce) how many of the executor's trades wait
    behind it, and the last one is sent as it is. This goes on for up to 2 hours,
@@ -263,7 +265,8 @@ default. Any privacy RPC can be added with `MEME_PRIVATE_SEND`.
    - **Helius Sender's staked route** (`swqos_only=true`, `mev-protect=true`).
    - If the tips would make the transaction bigger than Solana's 1,232 bytes,
      it carries Jito's alone, else Sender's alone, else none (the usual way).
-   - If Jito's tip accounts can't be read, it goes without Jito.
+   - The tip goes only to one of Jito's 8 pinned tip accounts (`JITO_TIP_ACCOUNTS`), the same list as the
+     trades users sign, never one a block engine names (trade service second audit, TS-6).
    - A tip account in a lookup table the transaction uses is masked in place
      (by the table's own address), never removed, so every other account
      keeps its index in that table: the chain reads the index.
@@ -319,7 +322,17 @@ did before this. The user's floor or limit protects them the same either way.
 Jito's or Sender's reply counts as an error there, so the Services screen shows a route that refuses every fill even
 while another lands them. What's logged or kept from Sender's reply has its URL and key taken out (the key is in
 `HELIUS_SENDER_URL`).
-Jito's tip accounts and tip floor are cached (`lib/cache`).
+Jito's tip floor is cached (`lib/cache`); its tip accounts aren't read at all (pinned, above).
+
+## The executor's fee ceiling (EVM)
+
+The executor's own trades on EVM chains (budget buys and sales, meme order fills) never pay more per gas than the
+chain's ceiling (`privateSend.capTradeFee`, trade service second audit, TS-5): `EXECUTOR_MAX_FEE_GWEI_<CHAIN>`, else
+the no-op's (`NOOP_MAX_FEE_GWEI_<CHAIN>`, 60 gwei on Ethereum, 10 on BNB Chain, 2 on Base, 1 on Arbitrum and Robinhood
+Chain). What the RPC filled in is lowered to it (a priority fee never above the most per gas), so a bad or lying
+endpoint can't drain the executor's gas money. When the node's own price now (`eth_gasPrice`) is over it, nothing is
+signed: the trade waits (budget exits included) and the owners are told, at most once a day a chain. If the fee is
+real, raising the ceiling lets them pay it.
 
 ## Trades you sign (your tip, on Solana)
 

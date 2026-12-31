@@ -28,6 +28,9 @@ test('wallet tracker: buys and sells, not transfers, from Transfer logs', async 
     [H(4)]: { from: W, to: ROUTER, value: '0x0' }, // a claim
   };
   const receipts = {
+    // Swaps: W sent them, as their receipts show (trade service second audit, TS-1).
+    [H(1)]: { from: W, to: ROUTER, logs: [] }, [H(7)]: { from: W, to: ROUTER, logs: [] },
+    [H(8)]: { from: W, to: ROUTER, logs: [] }, [H(9)]: { from: W, to: ROUTER, logs: [] },
     // Sold for ETH: the router unwrapped 0.3 WETH for it.
     [H(5)]: { from: W, to: ROUTER, logs: [{ address: WETH, topics: [WITHDRAWAL, pad(ROUTER)], data: ethers.toBeHex(3n * 10n ** 17n, 32) }] },
     [H(6)]: { from: W, to: MEME, logs: [] }, // the token's own transfer
@@ -66,7 +69,14 @@ test('wallet tracker: buys and sells, not transfers, from Transfer logs', async 
   const bsc = await tradesIn('bsc', [log(H(20), MEME, W, '0x5c952063c7fc8610ffdb798152d69f0b9550762b', 9n)], new Set([W]), txOf,
     async () => ({ from: W, to: '0x5c952063c7fc8610ffdb798152d69f0b9550762b', logs: [{ address: '0x5c952063c7fc8610ffdb798152d69f0b9550762b', topics: [ethers.id('x')], data: '0x' }] }));
   assert.deepEqual(bsc.map(t => [t.side, t.other.native, t.other.amount]), [['sell', true, null]]);
-  assert.ok(!asked.includes(H(1)) && !asked.includes(H(7)), 'a swap seen in the logs needs no extra call');
+  assert.ok(asked.includes(H(1)) && asked.includes(H(7)), 'a swap counts only once the wallet is shown to have sent it (TS-1)');
+  // A swap's receipt that can't be read: the read fails (its cursor stays, the block is read again), never a sale
+  // dropped (#272 review).
+  const swap = [log(H(30), MEME, W, POOL, 8n), log(H(30), WETH, POOL, W, 1n)];
+  await assert.rejects(tradesIn('base', swap, new Set([W]), txOf, async () => null), /couldn't be read yet/);
+  await assert.rejects(tradesIn('base', swap, new Set([W]), txOf, async () => { throw new Error('node down'); }), /node down/);
+  // Sent by someone else: not W's sale.
+  assert.deepEqual(await tradesIn('base', swap, new Set([W]), txOf, async () => ({ from: OTHER, to: ROUTER, logs: [] })), []);
 });
 
 const DB = process.env.TEST_DATABASE_URL;
