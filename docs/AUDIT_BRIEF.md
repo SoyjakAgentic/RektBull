@@ -751,3 +751,24 @@ payout chain (an attacker would need a contract at the same address there); "nev
 node's history index covering the payout's slot (operational, and the owner still acts); rounding to a millionth of a
 dollar, within the cap on shares; a referral attached before a pending fee is credited; one-level loops between two
 accounts, bounded by the fee.
+
+### Second Opus audit: the trade service's decisions (30 December 2026)
+
+A second review of the code that decides what RektBull's executor does without the user's signature on each trade:
+the copy signals (`src/services/walletTracker.js`, `walletStream.js`, `solanaTracker.js`), the coin checks before an
+automatic buy (`src/trade/memeBudgets.js`, `sniper.js`, `autonomous.js`), the exit passes of the Solana, BNB Chain and
+Base, and DEX budgets, the executor's sending (`src/trade/privateSend.js`) and the emergency stop, assuming an outsider
+who can send any wallet coins or transactions, a bad or lying RPC or block engine, and free data plans that refuse
+calls. 0 Critical, 0 High, 2 Medium, 3 Low, 2 Info. The onchain limits held throughout: nothing found lets the
+executor spend a budget beyond its limits, buy outside its venues, or send a user's coins or proceeds anywhere but to
+the user. Each finding is a regression test (`test/tradeAudit2-<n>-*.test.js`), each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| TS-1 (Medium) A copy started by a "buy" the followed wallet never made: on EVM a swap (a token in and one out) counted without checking who sent the transaction, so anyone could move a followed wallet's approved tokens and send it a coin in one transaction; on Solana any transaction touching the wallet's token accounts counted, signed by it or not. Either started automatic copy buys of a coin the attacker chose | A swap counts only if the followed wallet sent the transaction (its receipt's `from`, which the stream already has; one that can't be read fails the read, which tries again, so no sale is dropped); on Solana only a transaction the wallet signed |
+| TS-2 (Low) Deleting an account's data while one of its budgets was open | Fixed by the sign-in audit's SI-5 (#269), which refuses the deletion while a budget is open |
+| TS-3 (Low) Two exit passes at once (the tick's and the listener's) sent two sales of one position; the second reverted, at the executor's gas | Each pass claims the position atomically before it sends a sale (DEX, BNB Chain and Base, and Solana budgets) |
+| TS-4 (Medium) The coin checks before an automatic buy failed open: the BNB Chain and Base budgets (whose contract takes no checker's signature) refused a coin only when both 0x's probe and GoPlus failed, and the sniper passed a coin whose holders couldn't be read, as "low risk"; the session-key trades the same | One rule (`dueDiligence.buyCheck`, the checks service's CK2-2): a coin passes only if GoPlus, the explorer, the RPC's ownership read and 0x's probe all ran (on Solana: the mint, the largest holders and Jupiter's probe), with no critical or high risk |
+| TS-5 (Low) No ceiling on the executor's EVM fees: an RPC answering a 5,000 gwei priority fee made every budget trade and meme fill pay it, until the executor's gas money ran out (and with it the users' exits) | The fee is lowered to the chain's ceiling (`EXECUTOR_MAX_FEE_GWEI_<CHAIN>`, else the no-op's); when the node's own price is over it, nothing is signed and the owners are told |
+| TS-6 (Info) The executor's Jito tips went to whatever account the block engine's `getTipAccounts` named, kept a day | Only Jito's 8 pinned tip accounts, as the trades users sign |
+| TS-7 (Info) The admin guide said the emergency stop sends no exits, but budgets keep selling under it (by design: a stop never leaves coins without their exits) | docs/ADMIN.md says so, and what does stop them |

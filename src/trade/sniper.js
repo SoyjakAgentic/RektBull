@@ -123,11 +123,11 @@ async function checkCoin(mint, { ttl } = {}) {
     .catch(err => ({ risk: 'unknown', detail: `the bundle check couldn't run: ${err.message}`, flags: [] }));
   const flagsP = require('../services/solanaLaunches').mintFlags([mint]).catch(err => ({ [mint]: { not_checked: err.message } }));
   const symbolP = require('../checks/ahead').symbolOf('solana', mint);
-  const risk = await riskP;
-  if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
-  const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
-  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
-  if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
+  // Refused unless the mint, the largest holders and Jupiter's probe were all read (trade service second audit, TS-4):
+  // a coin whose concentration couldn't be read isn't passed as "low".
+  const tc = require('../services/dueDiligence').buyCheck('solana', await riskP);
+  checks.push(tc.row);
+  if (!tc.ok) return fail(tc.reason);
 
   const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
@@ -432,7 +432,8 @@ async function exits(cfg, execOf) {
       const posAcct = await orders.chain.accounts([p.address]).then(([a]) => (a ? op.decodePosition(orders.chain.dataOf(a)) : null));
       if (!posAcct) continue; // withdrawn or sold: reconcile settles it
       const built = await btx.sellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: posAcct.amount < amount ? posAcct.amount : amount, minOut, wrappedOut: market.venue !== 'curve', units: UNITS.sell, microLamports: price });
-      await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
+      // Claimed for this pass, or left to the pass that claimed it first (trade service second audit, TS-3).
+      if (!(await claim(p, why))) continue;
       await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: amount, min_out: minOut, reason: why.reason } });
       sold++;
     } catch (err) {
@@ -448,6 +449,15 @@ async function exits(cfg, execOf) {
  * around where the venue allows it, else the pool's newest sale), the checks service's signature of exactly this sale,
  * then dex_sell. False when it couldn't be sent now (the reason is kept on the position, and it's tried again).
  */
+/**
+ * A position claimed for one exit pass's sale, atomically: false when another pass claimed it first (its sale is on its
+ * way), so two passes at once never send two sales of it (trade service second audit, TS-3).
+ */
+async function claim(p, why) {
+  const { rowCount } = await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1 AND state = 'open' AND (next_attempt_at IS NULL OR next_attempt_at <= now())`, [p.id, why.reason]);
+  return rowCount > 0;
+}
+
 async function sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why }) {
   const later = async text => {
     await db.query(`UPDATE sol_budget_positions SET last_error = $2, next_attempt_at = now() + interval '1 minute' WHERE id = $1`, [p.id, text.slice(0, 500)]);
@@ -469,7 +479,7 @@ async function sellOnDex({ p, cfg, exec, transit, amount, minOut, minQuote, why 
   }
   const price = await orders.chain.priority(swap, UNITS.sell).catch(() => privateSend.leastPriorityPrice());
   const built = await btx.dexSellInstructions({ program: p.program, executor: exec.address, owner: p.owner, token: p.mint, tokenProgram: p.token_program, feeWallet: cfg.feeWallet, payer: posAcct.payer, swap, amount: sellAmount, minOut, units: UNITS.sell, microLamports: price, check });
-  await db.query(`UPDATE sol_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
+  if (!(await claim(p, why))) return false;
   await send({ instructions: built.instructions, cfg, exec, urgent: why.reason !== 'take_profit', tables: template.tables || [], record: { budget_id: p.budget_id, position_id: p.id, side: 'sell', mint: p.mint, amount_in: sellAmount, min_out: minOut, reason: why.reason, check_record: built.used, check_deadline: check.deadline } });
   return true;
 }

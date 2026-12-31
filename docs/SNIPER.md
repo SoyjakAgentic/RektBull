@@ -19,11 +19,14 @@ first-block sniping can't be. A coin is checked once its curve is `SNIPER_CHECK_
 
 | Check | Passes when | Source |
 |---|---|---|
-| Token check | No critical or high risk, and the check ran | RektBull's token check (`dueDiligence.quickCheck`) |
+| Token check | No critical or high risk, and the check ran in full: the mint, the largest holders and Jupiter's sell-back probe were all read (`dueDiligence.buyCheck`; trade service second audit, TS-4) | RektBull's token check (`dueDiligence.quickCheck`) |
 | Bundle and insider check | No risk at all, and the check ran | Launch Safety (`launches.forTrade`) |
 | The mint | No mint or freeze authority | Solana RPC (the program refuses those too) |
 
-A check that couldn't run fails the coin. The checks use free data plans, so at most `SNIPER_MAX_CHECKS_PER_HOUR`
+A check that couldn't run fails the coin, and so does a token check that ran only in part: a coin whose holder
+concentration couldn't be read (a free RPC plan often refuses `getTokenLargestAccounts`) isn't passed as low risk. The
+BNB Chain and Base budgets refuse the same way when GoPlus, the explorer, the RPC's ownership read or 0x's sell-back
+probe didn't answer, as the checks service does for DEX budgets (CK2-2). The checks use free data plans, so at most `SNIPER_MAX_CHECKS_PER_HOUR`
 run (60 by default), and only while some snipe budget is open.
 
 At graduation the moment matters, so only what can have changed since the check is checked again:

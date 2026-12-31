@@ -326,7 +326,7 @@ test('orders on Solana, end to end: placed, confirmed, fired, filled by the exec
   const tipIxs = decodeTx(toJito[0].body.params[0]).ixs.filter(i => i.program === op.P.system);
   const tipIx = tipIxs[0];
   assert.ok(tipIx, 'the tip is in the fill itself, so it\'s paid only if the fill lands');
-  assert.deepEqual([tipIx.accounts[0], TIPS.includes(tipIx.accounts[1])], [exec.address, true], 'from the executor to one of Jito\'s tip accounts, named in the transaction itself');
+  assert.deepEqual([tipIx.accounts[0], privateSend.JITO_TIP_ACCOUNTS.includes(tipIx.accounts[1]), TIPS.includes(tipIx.accounts[1])], [exec.address, true, false], 'from the executor to one of Jito\'s pinned tip accounts (not one the block engine named, TS-6), named in the transaction itself');
   assert.equal(tipIx.data.readBigUInt64LE(4), 50_000n, 'a stop-loss tips what most bundles that landed lately paid (the 75th percentile)');
   assert.deepEqual([tipIxs.length, tipIxs[1].accounts[0], privateSend.SENDER_TIP_ACCOUNTS.includes(tipIxs[1].accounts[1]), tipIxs[1].data.readBigUInt64LE(4)], [2, exec.address, true, 5000n], 'and Sender\'s tip, from the executor');
   assert.ok(decodeTx(toJito[0].body.params[0]).ixs.some(i => i.program === op.P.compute && i.data[0] === 3), 'with a compute-unit price (Sender refuses one without)');
