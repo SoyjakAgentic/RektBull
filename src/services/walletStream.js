@@ -439,7 +439,11 @@ async function handle(chain, txs) {
     if (!logs.length) return { trades: 0, old: old.size };
   }
   if (st.epoch !== epoch) return { trades: 0 };
-  const txOf = hash => cache.cached(`tracker:tx:${chain}:${hash}`, 600, () => rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]));
+  const txOf = hash => cache.cached(`tracker:tx:${chain}:${hash}`, 600, async () => {
+    const tx = await rpc.evmRpc(chain, 'eth_getTransactionByHash', [hash]);
+    if (!tx) throw new Error('the transaction not found yet'); // not kept as nothing (#272 review)
+    return tx;
+  });
   const found = await wt.tradesIn(chain, logs, walletSet, txOf, async hash => receipts.get(hash) || receiptOf(chain, hash));
   // Left to the tracker's own reads (its cursor never moved for these), which the leader or the polling still do.
   if (st.epoch !== epoch || require('../admin/agentStates').isOff('wallet_tracker')) return { trades: 0, stopped: true };

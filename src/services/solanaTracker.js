@@ -75,8 +75,12 @@ async function walletsWatched() {
 function tradesIn(tx, watched) {
   if (tx.failed) return [];
   const out = [];
-  const owners = new Set((tx.balances || []).map(b => b.owner).filter(o => watched.has(o)));
-  for (const w of tx.keys) if (watched.has(w)) owners.add(w);
+  // Only a wallet that signed the transaction trades in it (trade service second audit, TS-1): a token's permanent
+  // delegate can move it out of any holder's account, and anyone can send one coin in, which would read as the wallet
+  // buying it, in a transaction it never signed, and start every automatic copy of the wallet.
+  const signed = new Set(tx.signers || []);
+  const owners = new Set((tx.balances || []).map(b => b.owner).filter(o => watched.has(o) && signed.has(o)));
+  for (const w of tx.keys) if (watched.has(w) && signed.has(w)) owners.add(w);
   for (const w of owners) {
     const tokens = new Map(); // mint -> { delta, decimals }
     for (const b of tx.balances || []) if (b.owner === w) tokens.set(b.mint, { delta: (tokens.get(b.mint)?.delta || 0n) + (b.post - b.pre), decimals: b.decimals ?? null });
