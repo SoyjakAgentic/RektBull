@@ -58,7 +58,7 @@ const today = () => new Date().toISOString().slice(0, 10);
  * throws. Only where alerts are written (the API, the worker and the trade service): the checks and signing services
  * log only.
  */
-function alertOwner(stage, provider, calls, limit) {
+function alertOwner(stage, provider, calls, limit, marker) {
   if (!env.databaseUrl || env.serviceRole === 'checks' || env.serviceRole === 'signer' || !(env.adminWallets || []).length) return;
   const title = stage === 'warn'
     ? `${provider} has used 80% of today's limit (${calls} of ${limit} calls)`
@@ -67,12 +67,17 @@ function alertOwner(stage, provider, calls, limit) {
     ? `RektBull has made ${calls} of the ${limit} calls a day it allows ${provider}. At ${Math.round((1 - reserve()) * 100)}% only exits may use it; checks that need it then fall back or say they couldn't run. Raise its limit in the admin panel (Providers) if the plan allows more.`
     : `${provider} has used ${calls} of its ${limit} calls today, all but the share kept for exits (PROVIDER_EXIT_RESERVE_PCT). Checks that need it fall back to another source or say they couldn't run; an automatic buy that needs it waits.`;
   setImmediate(() => require('../alerts/owners').alertOwners({ monitorKind: 'provider_usage', source: 'RektBull provider usage' }, `provider_${stage}:${provider}`, title, text)
-    .catch(err => logger.warn('provider usage: the owner couldn\'t be alerted', { provider, error: err.message })));
+    .catch(err => {
+      logger.warn('provider usage: the owner couldn\'t be alerted', { provider, error: err.message });
+      // Not written: a call a minute from now may try again (alertOwners keeps one alert a day once one is written).
+      if (marker) setTimeout(() => warned.delete(marker), RETRY_ALERT_MS).unref();
+    }));
 }
 
 // In-process counts, so a limit check never waits on the database.
 const counts = new Map(); // `${provider}|${day}` -> calls
 const warned = new Set();
+const RETRY_ALERT_MS = 60_000;
 
 /** 'ok', 'warn' (crossed 80%) or 'blocked' (at or over the limit). */
 function level(calls, limit) {
@@ -115,14 +120,14 @@ async function track(provider, fn) {
     if (!warned.has(`${key}|reads`)) {
       warned.add(`${key}|reads`);
       logger.warn('provider kept for exits: other calls refused today', { provider, calls, limit });
-      alertOwner('reads', provider, calls, limit);
+      alertOwner('reads', provider, calls, limit, `${key}|reads`);
     }
     throw new ProviderLimitError(provider, lvl === 'blocked' ? undefined : `${provider} has used today's free-plan allowance, except what's kept for exits`);
   }
   if (lvl === 'warn' && !warned.has(key)) {
     warned.add(key);
     logger.warn('provider near its free-plan limit', { provider, calls, limit });
-    alertOwner('warn', provider, calls, limit);
+    alertOwner('warn', provider, calls, limit, key);
   }
   counts.set(key, calls + 1);
   try {

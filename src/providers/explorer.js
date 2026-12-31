@@ -20,7 +20,8 @@ const { track } = require('./usage');
 
 const EXPLORERS = [
   { name: 'etherscan', url: () => 'https://api.etherscan.io/v2/api', key: () => env.etherscanApiKey },
-  { name: 'blockscout', url: () => 'https://api.blockscout.com/v2/api', key: () => env.blockscoutApiKey },
+  // Blockscout PRO's Etherscan-style endpoint names the chain `chain_id` (docs.blockscout.com, migrating from Etherscan).
+  { name: 'blockscout', url: () => 'https://api.blockscout.com/v2/api', key: () => env.blockscoutApiKey, chainParam: 'chain_id' },
   { name: 'blockscout-public', url: chain => (EVM[chain]?.blockscout ? `https://${EVM[chain].blockscout}/api` : null), keyless: true },
 ];
 
@@ -80,8 +81,11 @@ async function explorerGet(chain, params, { timeout = 10000, only = null } = {})
     const key = ex.keyless ? null : ex.key();
     if (!ex.keyless && !key) { tried.push(`${ex.name}: no key`); continue; }
     try {
-      await pace(ex.name);
-      const data = await track(ex.name, async () => (await axios.get(url, { params: { chainid, ...params, ...(key ? { apikey: key } : {}) }, timeout })).data);
+      // Paced inside track(), so a provider switched off or out of today's calls never holds a slot.
+      const data = await track(ex.name, async () => {
+        await pace(ex.name);
+        return (await axios.get(url, { params: { [ex.chainParam || 'chainid']: chainid, ...params, ...(key ? { apikey: key } : {}) }, timeout })).data;
+      });
       if (refusedForPlan(data)) { tried.push(`${ex.name}: ${data.result || data.message}`); continue; }
       if (ex.name.startsWith('blockscout') && params.module === 'contract' && params.action === 'getsourcecode' && Array.isArray(data?.result)) {
         return { ...data, result: data.result.map(blockscoutSourceRow) };

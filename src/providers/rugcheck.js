@@ -41,7 +41,8 @@ async function read(mint) {
 
 /** What's already kept for a mint, without asking RugCheck: the summary, or null. */
 async function known(mint) {
-  if (!env.rugcheckEnabled || !isMint(mint)) return null;
+  // The admin panel's switch covers what's kept too (none in the checks service, whose settings are its own).
+  if (!env.rugcheckEnabled || !isMint(mint) || require('./usage').adminFor('rugcheck').off) return null;
   const hit = await cache.get(key(mint));
   return hit && Array.isArray(hit.risks) ? hit : null;
 }

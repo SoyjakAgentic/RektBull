@@ -12,7 +12,7 @@ answer, and what each source costs. Every flag names its source, and a part that
 | Buying it and selling it back (EVM), with its taxes | 0x's price endpoint | Every check | Free key |
 | Verified source, its name, whether it's a proxy, the owner powers by function name | The explorer (Etherscan, then Blockscout PRO, then the chain's public Blockscout) | Every check; a verified source is kept 3 days (an address's code can't change), an unverified one an hour | Free keys; see "Owner checklist" |
 | The owner, whether it's renounced, the ERC-1967 implementation | The RPC | Every check; a proxy's implementation is read from the slot every time, never kept | Your RPC plan |
-| Owner powers by selector | The deployed bytecode (RPC): the 4-byte values its code pushes, matched against the common signatures of mint, balance-setting, pause, blacklist, fee, limit and trading switches (`POWER_SIGNATURES`) | Every check; flagged only when the source can't be read (verified, the ABI says the same by name) | Your RPC plan |
+| Owner powers by selector | The deployed bytecode (RPC): the 4-byte values its code pushes, matched against the common signatures of mint, balance-setting, pause, blacklist, fee, limit and trading switches (`POWER_SIGNATURES`) | Every check; flagged only when the source can't be read: unverified, or a verified proxy whose implementation isn't (verified, the ABI says the same by name, balance-setting included) | Your RPC plan |
 | Who holds the powers (roles, Safes, timelocks) | The explorer's role logs, each confirmed with `hasRole` | When the source is verified | As above |
 | Honeypot, tax and owner-power flags, holders, LP locks | GoPlus | Every check | Keyless (see "Owner checklist") |
 | The largest holders, standing in for GoPlus's | RektBull's own read: Blockscout's holder list (the 50 largest), each holder's code and the supply from the RPC; contracts (pools, lockers, vaults) and burn addresses are left out, and the ten largest of the rest are counted | Only when GoPlus didn't answer | Blockscout PRO's free key (Etherscan serves holder lists on paid plans only) |
@@ -31,6 +31,12 @@ The owner's decision (25 December 2026): GoPlus going down doesn't stop trading.
   what GoPlus adds, RektBull reads itself: the sale back (0x), the source and its powers (the explorer), the owner and
   the proxy slot (the RPC), and the bytecode. A coin that neither GoPlus nor the stand-in could check is refused, and
   the refusal names both. The checks service's record of the buy says the stand-in was used.
+- **Where the stand-in can be read.** Blockscout serves holder lists; Etherscan's free plan doesn't. Blockscout PRO's
+  free plan covers Ethereum, Arbitrum, OP Mainnet, Polygon and most other chains, and Base only on a paid plan (until
+  then Base's public Blockscout explorer is asked, which may refuse a server). **Blockscout doesn't cover BNB Chain at
+  all**, so there the stand-in can't be read: while GoPlus doesn't answer, automatic buys on BNB Chain are refused, as
+  before. A holder source for BNB Chain (a paid BscScan plan, or another provider) would change that; it's on the
+  owner's checklist below.
 - **A trade the user signs** goes ahead on RektBull's own checks, and the Trade desk says so: "checked by RektBull only
   (GoPlus: why)", with what stood in.
 - After five GoPlus failures in a row, GoPlus is skipped for a minute (`lib/breaker.js`), so a check doesn't wait for
@@ -82,7 +88,9 @@ Checked on 31 December 2026, from each provider's own pages. Check them again be
   needs a paid plan, and the free plan doesn't cover BNB Chain, Base, OP Mainnet, Avalanche, HyperEVM or Robinhood
   Chain (those calls go to Blockscout). For launch: a paid Etherscan plan, or Blockscout alone.
 - **Blockscout PRO**: the free plan is 5 calls a second and 100,000 credits a day. An Etherscan-style call costs 20
-  credits, so about 5,000 calls a day. Base isn't on the free plan. A key is needed (free at dev.blockscout.com).
+  credits, so about 5,000 calls a day. Base isn't on the free plan, and BNB Chain isn't served at all. A key is needed
+  (free at dev.blockscout.com). Its Etherscan-style endpoint names the chain `chain_id` (Etherscan's is `chainid`).
+- **BNB Chain holders**: no free source. Until one is chosen, automatic buys on BNB Chain wait for GoPlus.
 - **GoPlus**: no free plan or limit is published for `token_security` without a key. The keyless call works today, but
   its pricing page lists it at 25 compute units a call with a key. Ask GoPlus what a commercial app's keyless use allows,
   or take a plan.

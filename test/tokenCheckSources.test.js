@@ -57,7 +57,7 @@ function sources(t, coins, { rugcheck = {} } = {}) {
       const c = coins.get(token);
       if (!c || c.goplus === 'down') throw Object.assign(new Error('Request failed with status code 429'), { response: { status: 429 } });
       if (c.goplus?.delayMs) await sleep(c.goplus.delayMs);
-      return { data: { code: 1, result: { [token]: { is_honeypot: '0', owner_change_balance: '0', hidden_owner: '0', cannot_sell_all: '0', buy_tax: '0', sell_tax: '0', is_mintable: '0', is_proxy: '0', is_blacklisted: '0', holders: [], lp_holders: [] } } } };
+      return { data: { code: 1, result: { [token]: { is_honeypot: c.goplus?.honeypot ? '1' : '0', owner_change_balance: '0', hidden_owner: '0', cannot_sell_all: '0', buy_tax: '0', sell_tax: '0', is_mintable: '0', is_proxy: '0', is_blacklisted: '0', holders: [], lp_holders: [] } } } };
     }
     if (url === 'https://api.etherscan.io/v2/api') {
       asked.source++;
@@ -69,6 +69,7 @@ function sources(t, coins, { rugcheck = {} } = {}) {
     }
     if (url === 'https://api.blockscout.com/v2/api') {
       assert.equal(q.action, 'getTokenHolders', 'only the holder list is read from Blockscout here');
+      assert.ok(q.chain_id && q.chainid === undefined, 'Blockscout PRO names the chain chain_id');
       asked.holders++;
       const c = coins.get(String(q.contractaddress).toLowerCase());
       if (!c || c.holdersDown) throw Object.assign(new Error('Request failed with status code 502'), { response: { status: 502 } });
@@ -82,6 +83,7 @@ function sources(t, coins, { rugcheck = {} } = {}) {
       asked.honeypot++;
       const c = coins.get(String(q.address).toLowerCase());
       const bad = c?.honeypot === 'honeypot';
+      if (c?.honeypot === 'unsimulated') return { data: { simulationSuccess: false, simulationError: 'no pair', honeypotResult: { isHoneypot: true, honeypotReason: 'Its owner can block sales' } } };
       return { data: { simulationSuccess: true, honeypotResult: { isHoneypot: bad, ...(bad ? { honeypotReason: 'The sale reverted' } : {}) }, simulationResult: { buyTax: 0, sellTax: bad ? 100 : 12, transferTax: 0 }, summary: { risk: bad ? 'honeypot' : 'medium' } } };
     }
     if (url.startsWith('https://api.rugcheck.xyz/v1/tokens/')) {
@@ -107,6 +109,8 @@ function sources(t, coins, { rugcheck = {} } = {}) {
     if (body.method === 'eth_call' && p0.data === '0x18160ddd') return ok(word(c?.supply ?? 1000n * E18));
     if (body.method === 'eth_getStorageAt') return ok(word(c?.proxySlot || '0'));
     if (body.method === 'eth_getCode') {
+      const slowOwner = [...coins.values()].find(x => x.ownerCodeDelayMs && x.owner === to);
+      if (slowOwner) await sleep(slowOwner.ownerCodeDelayMs);
       if (c) return ok(c.code || '0x6080');
       const impl = [...coins.values()].find(x => x.proxySlot && x.proxySlot.toLowerCase() === to);
       if (impl) return ok(impl.implCode || '0x6080');
@@ -371,4 +375,90 @@ test('the verified source is kept (an address\'s code can\'t change); a proxy\'s
   const n = asked.source;
   await tokenRisk.scanToken({ chain: 'base', token_address: coin, ttl: 300 });
   assert.equal(asked.source, n, 'both sources kept: the explorer isn\'t asked again');
+});
+
+test('CodeRabbit on #277: a verified coin\'s own setBalance is critical; a verified proxy whose implementation can\'t be read keeps the bytecode\'s powers', async t => {
+  setup(t);
+  const live = addr(); const implAddr = addr();
+  const setter = addr(); const proxy = addr();
+  sources(t, new Map([
+    [setter, { goplus: 'down', verified: true, owner: live, abi: abiOf(['function transfer(address,uint256) returns (bool)', 'function setBalance(address,uint256)']),
+      holders: [{ address: addr(), balance: 10n * E18 }] }],
+    [proxy, { goplus: 'clean', verified: true, owner: live, code: '0x6080', proxySlot: implAddr, implCode: '0x63' + sel('setBots(address[],bool)') + '00' }],
+  ]));
+  const r = await dd.quickCheck({ chain: 'base', token: setter, ttl: 300 });
+  const f = r.flags.find(x => x.id === 'power_balances');
+  assert.deepEqual([f?.severity, f?.source], ['critical', 'verified ABI']);
+  assert.deepEqual(r.stand_ins, { goplus: true });
+  assert.equal(dd.buyCheck('base', r).ok, false, 'GoPlus down and the stand-in passing: the ABI\'s balance power still refuses it');
+
+  const p = await tokenRisk.scanToken({ chain: 'base', token_address: proxy, ttl: 300 });
+  assert.equal(p.checks.source.implementation_verified, false);
+  assert.equal(p.flags.find(x => x.id === 'bytecode_blacklist')?.severity, 'high', 'the implementation\'s code is the only record of its powers');
+});
+
+test('CodeRabbit on #277: on a click, GoPlus\'s margin starts after the powers\' holders are read, and a GoPlus that lands meanwhile counts', async t => {
+  setup(t, { tokenCheckGoplusMarginMs: 20 });
+  const owner = addr(); const coin = addr();
+  sources(t, new Map([[coin, { goplus: { delayMs: 60, honeypot: true }, verified: true, owner, ownerCodeDelayMs: 150 }]]));
+  const r = await dd.quickCheck({ chain: 'base', token: coin, fast: true });
+  assert.equal(r.flags.find(x => x.id === 'honeypot')?.severity, 'critical', 'GoPlus answered while the owner was read: its honeypot counts');
+  assert.equal(r.checked_by, 'RektBull\'s own checks and GoPlus');
+});
+
+test('CodeRabbit on #277: the admin switch covers what RugCheck had kept; Honeypot.is\'s honeypot stands when its trade couldn\'t run; pacing holds no slot for a switched-off explorer; a failed owner alert is tried again', async t => {
+  setup(t, { serviceRole: 'all' });
+  const settings = require('../src/admin/settings');
+  const savedGet = settings.get;
+  t.after(() => { settings.get = savedGet; });
+  const off = new Set();
+  settings.get = k => (off.has(k) ? { off: true } : savedGet.call(settings, k));
+
+  // RugCheck: kept, then switched off.
+  const mint = 'Kept111111111111111111111111111111111111111';
+  await cache.set(`rugcheck:${mint}`, { source: 'RugCheck', risks: [{ name: 'x', level: 'danger', description: '', value: '' }] }, 600);
+  const rugcheck = require('../src/providers/rugcheck');
+  assert.ok(await rugcheck.known(mint));
+  off.add('provider:rugcheck');
+  assert.equal(await rugcheck.known(mint), null, 'switched off: what was kept isn\'t used');
+
+  // Honeypot.is: its simulation failed but it names a honeypot.
+  const hp = require('../src/providers/honeypotis');
+  const s = hp.shape({ simulationSuccess: false, honeypotResult: { isHoneypot: true, honeypotReason: 'Its owner can block sales' } });
+  assert.deepEqual([s.simulated, s.honeypot, s.honeypot_reason], [false, true, 'Its owner can block sales']);
+  assert.equal(hp.shape({ simulationSuccess: false, honeypotResult: { isHoneypot: false } }).honeypot, null, '"not a honeypot" only from a simulation');
+
+  // Pacing: Etherscan switched off; Blockscout answers at once.
+  env.explorerCallsPerSecond = { etherscan: 1, blockscout: 1000 };
+  off.add('provider:etherscan');
+  const savedAx = axios.get;
+  t.after(() => { axios.get = savedAx; });
+  axios.get = async url => ({ data: { status: '1', result: url } });
+  const t0 = Date.now();
+  await Promise.all([1, 2, 3, 4].map(() => explorer.explorerGet('ethereum', { module: 'proxy', action: 'eth_blockNumber' })));
+  assert.ok(Date.now() - t0 < 300, `four calls waited ${Date.now() - t0} ms on a switched-off explorer`);
+
+  // A failed owner alert: tried again once a minute has passed.
+  env.databaseUrl = 'postgres://stand-in'; env.adminWallets = [addr()]; env.providerDailyLimits = { stubretry: 10 };
+  const db = require('../src/config/db'); const owners = require('../src/alerts/owners');
+  const saved = { query: db.query, alert: owners.alertOwners };
+  t.after(() => { db.query = saved.query; owners.alertOwners = saved.alert; });
+  db.query = async () => ({ rows: [] });
+  let tries = 0;
+  owners.alertOwners = async () => { tries++; if (tries === 1) throw new Error('database down'); return 1; };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (let i = 0; i < 9; i++) await usage.track('stubretry', async () => 'ok');
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  assert.equal(tries, 1);
+  await assert.rejects(usage.track('stubretry', async () => 'ok'));
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  assert.equal(tries, 2, 'the reserve\'s alert is its own');
+  t.mock.timers.tick(60_000);
+  await assert.rejects(usage.track('stubretry', async () => 'ok'));
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  assert.equal(tries, 2, 'the reserve\'s alert was written: not again');
+  usage._counts.set(`stubretry|${new Date().toISOString().slice(0, 10)}`, 8);
+  await usage.track('stubretry', async () => 'ok');
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  assert.equal(tries, 3, 'the 80% alert that failed is tried again after a minute');
 });

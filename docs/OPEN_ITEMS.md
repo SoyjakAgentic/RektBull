@@ -137,7 +137,8 @@ Settings only the owner can change. Tick each when done.
       says which tips the fill carried, not which route took it.
 - [ ] The token check's data plans (docs/TOKEN_CHECKS.md, "Owner checklist", checked 31 December 2026): Etherscan's
       free plan is for personal use only, so a paid plan for launch (or Blockscout alone); a `BLOCKSCOUT_API_KEY` (its
-      free plan leaves out Base); GoPlus's terms for keyless commercial use, or a plan; Honeypot.is's written permission
+      free plan leaves out Base, and Blockscout doesn't serve BNB Chain: a holder source there, or BNB Chain's automatic
+      buys keep waiting for GoPlus); GoPlus's terms for keyless commercial use, or a plan; Honeypot.is's written permission
       before `HONEYPOT_IS_ENABLED=true`; RugCheck's confirmation that showing its summary is allowed.
 
 Code side of the same list:

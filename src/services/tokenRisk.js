@@ -73,6 +73,7 @@ const SOL_PROBE_LAMPORTS = 100_000_000n; // 0.1 SOL
  */
 const POWERS = {
   mint:      /^(mint|_?mintTo|mintFor|issue|increaseSupply)$/i,
+  balances:  /^(setBalance|setBalances|setBalanceOf)$/i,
   pause:     /^(pause|unpause|setPaused|pauseTrading|setPause)$/i,
   blacklist: /(black|block|deny)list|^(set|add|remove)Bots?$|^setBot|blacklisted|^ban/i,
   fees:      /^(set|update|change)\w*(fee|tax)/i,
@@ -158,17 +159,19 @@ async function evmSource(chain, token, ownershipP = null) {
     const abi = JSON.parse(row.ABI);
     let implementation = null;
     let implAbi = [];
+    let implementationVerified = null;
     const slotImpl = ownershipP ? (await ownershipP.catch(() => null))?.implementation : null;
     const implAddr = isAddr(slotImpl) ? slotImpl : row.Proxy === '1' && isAddr(row.Implementation) ? row.Implementation : null;
     if (implAddr) {
       implementation = implAddr.toLowerCase();
       const impl = await verifiedSource(chain, implementation).catch(() => null);
       if (impl) implAbi = JSON.parse(impl.ABI);
+      implementationVerified = !!impl;
     }
     const all = [...abi, ...implAbi];
     const fn = name => all.some(f => f.type === 'function' && f.name === name);
     return {
-      verified: true, contract_name: row.ContractName || null, proxy: row.Proxy === '1', implementation, powers: powersFromAbi(all),
+      verified: true, contract_name: row.ContractName || null, proxy: row.Proxy === '1', implementation, implementation_verified: implementationVerified, powers: powersFromAbi(all),
       access_control: fn('hasRole'), enumerable: fn('getRoleMemberCount') && fn('getRoleMember'), two_step: fn('pendingOwner'),
       role_getters: [...new Set(all.filter(f => f.type === 'function' && !(f.inputs || []).length && (f.outputs || []).length === 1 && f.outputs[0].type === 'bytes32' && /_ROLE$|^ROLE_/.test(f.name)).map(f => f.name))],
     };
@@ -382,10 +385,10 @@ function evmFlags({ source, ownership, trading, gp, holders, bytecode = {}, ownH
   if (gp.selfdestruct) add('high', 'selfdestruct', 'It can self-destruct', 'selfdestruct = 1', 'GoPlus');
 
   const p = source.powers || {};
-  const powerSev = { mint: 'high', blacklist: 'high', fees: 'medium', pause: 'medium', limits: 'medium', trading: 'medium' };
-  const powerTitle = { mint: 'New tokens can be minted', blacklist: 'Holders can be blacklisted', fees: 'Its fees or taxes can be changed', pause: 'Transfers can be paused', limits: 'Transaction or wallet limits can be changed', trading: 'Trading can be switched on or off' };
+  const powerSev = { mint: 'high', balances: 'critical', blacklist: 'high', fees: 'medium', pause: 'medium', limits: 'medium', trading: 'medium' };
+  const powerTitle = { mint: 'New tokens can be minted', balances: 'The owner may be able to change holders\' balances', blacklist: 'Holders can be blacklisted', fees: 'Its fees or taxes can be changed', pause: 'Transfers can be paused', limits: 'Transaction or wallet limits can be changed', trading: 'Trading can be switched on or off' };
   // GoPlus's reading of the same power, where it has one.
-  const goplusSays = { mint: gp.mintable, blacklist: gp.blacklist, pause: gp.pausable };
+  const goplusSays = { mint: gp.mintable, balances: gp.owner_change_balance, blacklist: gp.blacklist, pause: gp.pausable };
   // Who holds each power through a role: its own role, or the admin role that grants it.
   const roleList = holders?.roles?.list || null;
   const heldBy = k => (roleList || []).filter(r => (r.power === k || r.power === 'admin') && r.holders.length);
@@ -424,11 +427,12 @@ function evmFlags({ source, ownership, trading, gp, holders, bytecode = {}, ownH
   if (gp.lp_locked_pct !== null && gp.lp_locked_pct !== undefined && gp.lp_locked_pct < 50) {
     add(gp.lp_locked_pct < 10 ? 'high' : 'medium', 'lp_unlocked', `Only ${gp.lp_locked_pct}% of its liquidity is locked or burned`, 'Of the liquidity-pool tokens GoPlus lists.', 'GoPlus');
   }
-  // The bytecode's powers, where the source can't be read (verified, the ABI's names say the same, above).
-  if (source.verified !== true) {
+  // The bytecode's powers, where the source can't be read: unverified, or a verified proxy whose implementation's
+  // source can't be (where it can, the ABI's names say the same, above).
+  if (source.verified !== true || (source.implementation && source.implementation_verified === false)) {
     const bp = bytecode.powers || {};
-    const bSev = { ...powerSev, balances: 'critical' };
-    const bTitle = { ...powerTitle, balances: 'The owner may be able to change holders\' balances' };
+    const bSev = powerSev;
+    const bTitle = powerTitle;
     const lower = { critical: 'high', high: 'medium', medium: 'info' };
     for (const [k, sigs] of Object.entries(bp)) {
       if (!sigs.length) continue;
@@ -635,10 +639,18 @@ const timeoutAfter = (ms, value) => new Promise(r => { const t = setTimeout(() =
 async function scanEvm(chain, token, { fast = false, ttl } = {}) {
   const ownershipP = evmOwnerAndProxy(chain, token);
   const gpP = goplus(chain, token, { ttl });
-  const ownP = Promise.all([evmSource(chain, token, ownershipP), ownershipP, evmTrading(chain, token), evmBytecode(chain, token, ownershipP)]);
+  // GoPlus's answer as soon as it comes (goplus() never rejects), so one that lands while the rest finishes counts.
+  let gpLanded = null;
+  gpP.then(v => { gpLanded = v; }, () => {});
+  // RektBull's own checks, the holders of the powers included: on a click, GoPlus's margin starts once they're done.
+  const ownP = Promise.all([evmSource(chain, token, ownershipP), ownershipP, evmTrading(chain, token), evmBytecode(chain, token, ownershipP)])
+    .then(async ([source, ownership, trading, bytecode]) => {
+      const holders = source.verified ? await evmHolders(chain, token, source, ownership).catch(err => ({ not_checked: `Holders of the powers: ${err.message}` })) : null;
+      return [source, ownership, trading, bytecode, holders];
+    });
   const margin = env.tokenCheckGoplusMarginMs;
   const SLOW = { not_checked: `GoPlus didn't answer within ${margin / 1000} seconds of RektBull's own checks (still being read for the next check)`, slow: true };
-  const [[source, ownership, trading, bytecode], gp] = fast
+  let [[source, ownership, trading, bytecode, holders], gp] = fast
     ? await ownP.then(async own => [own, await Promise.race([gpP, timeoutAfter(margin, SLOW)])])
     : await Promise.all([ownP, gpP]);
   // GoPlus didn't answer (not slow on a click: failed, refused, or not covering the chain): RektBull's own holders read
@@ -652,7 +664,8 @@ async function scanEvm(chain, token, { fast = false, ttl } = {}) {
       Promise.race([require('../providers/honeypotis').check(chain, token, { ttl, timeout: Math.min(wait, 10000) }), timeoutAfter(wait, NOT_IN_TIME)]),
     ]);
   }
-  const holders = source.verified ? await evmHolders(chain, token, source, ownership).catch(err => ({ not_checked: `Holders of the powers: ${err.message}` })) : null;
+  // A slow GoPlus that answered while the stand-ins ran is used after all.
+  if (gp.slow && gpLanded && !gpLanded.not_checked) gp = gpLanded;
   const flags = evmFlags({ source, ownership, trading, gp, holders, bytecode, ownHolders: own || {}, honeypotIs: hp || {} });
   const { slow, ...gpOut } = gp;
   return {

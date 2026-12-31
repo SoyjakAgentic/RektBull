@@ -36,7 +36,7 @@ Free plans change (Etherscan changed which chains its free plan covers in
 | Blockscout PRO API | Same, for chains Etherscan's free plan won't serve | Free key | The chain's public Blockscout |
 | Public Blockscout explorers (eth., base., arbitrum., optimism., polygon.blockscout.com) | Same, last resort; rate-limited | No | — (check marked "not checked") |
 | GoPlus | Honeypot, tax, owner-power flags, holders, LP locks; its phishing site list. Skipped for a minute after five failures in a row; a Trade desk click waits for it only 1.5 seconds past our own checks (docs/TOKEN_CHECKS.md) | No | Our own checks still run, with our own read of the largest holders (Blockscout and the RPC) and, once switched on, Honeypot.is |
-| Blockscout PRO (holder lists) | The largest holders, only when GoPlus didn't answer | Free key | The chain's public Blockscout; else the check says it couldn't run |
+| Blockscout PRO (holder lists) | The largest holders, only when GoPlus didn't answer. Not Base on the free plan; not BNB Chain at all | Free key | The chain's public Blockscout; else the check says it couldn't run (BNB Chain: a buy waits for GoPlus) |
 | Honeypot.is | A simulated buy and sale on Ethereum, BNB Chain and Base, only when GoPlus didn't answer. Off (`HONEYPOT_IS_ENABLED`) until Honeypot.is permits showing its results (docs/TOKEN_CHECKS.md, "Owner checklist") | No | 0x's sale back |
 | RugCheck | A second opinion on Solana tokens, read only ahead of time (never waited for); kept 30 minutes | No | RektBull's own Solana reads |
 | Telegram Bot API | Agent alerts | Bot token (free) | The other channels |

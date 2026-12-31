@@ -20,7 +20,9 @@ const pctOf = v => (v === null || v === undefined || v === '' || !Number.isFinit
 function shape(d) {
   if (!d || typeof d !== 'object') throw new Error('Honeypot.is: no answer');
   if (d.simulationSuccess !== true) {
-    return { source: 'Honeypot.is', simulated: false, honeypot: null, buy_tax_pct: null, sell_tax_pct: null,
+    // A honeypot it reports stands even when its own trade couldn't run; "not a honeypot" counts only from a simulation.
+    return { source: 'Honeypot.is', simulated: false, honeypot: d.honeypotResult?.isHoneypot === true ? true : null,
+      honeypot_reason: d.honeypotResult?.honeypotReason ? String(d.honeypotResult.honeypotReason).slice(0, 200) : null, buy_tax_pct: null, sell_tax_pct: null,
       note: `Honeypot.is couldn't simulate a trade${d.simulationError ? ` (${String(d.simulationError).slice(0, 120)})` : ''}` };
   }
   const sim = d.simulationResult || {};
