@@ -38,6 +38,8 @@
     if (!/^0x[0-9a-fA-F]{40}$/.test(wallet())) return say('f-msg', 'Enter a wallet address (0x and 40 characters), or connect your wallet below.', 'bad');
     say('f-msg', 'Looking on six chains and checking each result onchain…');
     $('f-check').disabled = true;
+    // The last result's buttons go while the new check runs: a claim prepared from them would be for the old answer.
+    $('f-result').hidden = true;
     $('claim-card').hidden = true;
     try {
       result = await api('POST', '/v1/claims/check', { wallet: wallet() });
