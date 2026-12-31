@@ -119,7 +119,7 @@ test('the Mini App: sessions from Telegram, its own routes only, perps within th
   require('../src/hyperliquid/agentKeys').setClientForTests(fakeKms());
   t.after(() => require('../src/hyperliquid/agentKeys').setClientForTests(null));
   agent = (await grantRow(db, { id: acct.id, wallet }, { user })).address;
-  await require('../src/telegram/perps').setEnabled({ id: acct.id, wallet }, true);
+  await require('../src/telegram/perps').setEnabled({ id: acct.id, wallet, sw: wallet }, true);
   const opened = await call('POST', '/v1/tg/perps/open', LONG, tok);
   assert.equal(opened.status, 201, JSON.stringify(opened.body));
   assert.deepEqual([opened.body.intent.source, opened.body.intent.side, opened.body.intent.size_usd, opened.body.intent.leverage], ['user', 'long', 50, 2]);
