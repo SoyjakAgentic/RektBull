@@ -19,11 +19,17 @@ const L = require('../src/services/liveLaunches');
 const pad = (chain, id) => L.PADS[chain].find(p => p.id === id);
 const addr = n => '0x' + n.toString(16).padStart(40, '0');
 
-/** A stand-in chain: blocks every `spb` seconds up to `head`, and the logs in them. */
+/**
+ * A stand-in chain: blocks every `spb` seconds up to `head`, and the logs in them. Each block's time is fixed, as on a
+ * real chain: the head it starts at was mined when the stand-in was made (the real clock), each other block `spb`
+ * seconds from it, in whole seconds. So the chain's clock moves only when a test moves `head`, and two blocks read in
+ * one read always agree, however the real clock ticks between them (read from the real clock on every call, a second
+ * ticking over between the head and the block 1,000 back once made the pace 0.449 seconds, not 0.45).
+ */
 function fakeChain(spb) {
   const c = { head: 1000000, spb, logs: [], calls: [], fail: null };
-  c.now = () => Math.floor(Date.now() / 1000);
-  c.ts = n => c.now() - (c.head - n) * spb;
+  const [h0, t0] = [c.head, Math.floor(Date.now() / 1000)];
+  c.ts = n => Math.floor(t0 + (n - h0) * spb);
   c.emit = (chain, id, name, args, block) => {
     const p = pad(chain, id);
     const { data, topics } = p.iface.encodeEventLog(p.iface.getEvent(name), args);
