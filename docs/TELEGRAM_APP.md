@@ -48,6 +48,14 @@ Orders go through automatic trading (`hyperliquid/auto.js`):
   the account. Once a chat is linked, every channel of the account is told.
   - Every call checks the chat is still linked, so unlinking or `/stop` ends
     it at once.
+  - The chat is recorded as linked by the wallet the session signed in with,
+    and "Trade from Telegram" as switched on by it. Unlinking that wallet (a
+    leaked key, say) names them, then turns them off with the sessions it signed
+    in; what the other wallet set up stays. The Alerts page shows why, and the
+    chat is linked again from the remaining wallet's session.
+  - A link code made from that wallet's session, used after the unlink, links
+    nothing, and a switch-on still under way when it lands is refused: each is
+    checked against the account's wallets under the lock the unlink takes.
 
 ## Regions
 
@@ -97,6 +105,9 @@ apply as on the site (compliance/regions.js):
   - regions: a visit records the place, a blocked country is refused (451),
     closing still works, and the Telegram list blocks the app itself;
   - unlinking ends the token;
+- `test/telegramUnlink.test.js`: unlinking a wallet, either kind, names and then
+  turns off the chats its sessions linked and the switch they turned on, and
+  leaves the other wallet's chat;
   - the page's headers.
 - `test/browser/telegramApp.js` (Chromium as an iPhone, Telegram's script
   stood in for):

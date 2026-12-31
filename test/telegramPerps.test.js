@@ -75,7 +75,7 @@ test('perps from Telegram: switched on from the page, an open confirmed with a t
   const tap = (data, chat = CHAT) => channels.telegramUpdate({ 'x-telegram-bot-api-secret-token': 'hook-secret' }, { callback_query: { id: 'q', data, message: { message_id: 901, chat: { id: Number(chat) } } } });
 
   const { rows: [acct] } = await db.query('INSERT INTO accounts (wallet) VALUES ($1) RETURNING id, wallet', [wallet]);
-  const account = { id: acct.id, wallet };
+  const account = { id: acct.id, wallet, sw: wallet }; // as the route has it: a session signed in by the wallet
 
   // Off until switched on from the page, with Telegram linked and automatic trading on.
   assert.deepEqual(await message('/perps'), { ok: true, perps: true });

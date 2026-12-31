@@ -80,9 +80,18 @@ async function setEnabled(account, enabled) {
     if (!chats.length) no('Link Telegram first (Connect Telegram on the AI agents page), then switch this on.');
     if (!(await auto.activeGrant(account.id))) no('Telegram commands trade through automatic trading: approve RektBull\'s agent, with your limits, first.');
   }
-  await db.query(
-    `INSERT INTO telegram_trading (account_id, enabled, chats, updated_at) VALUES ($1, $2, $3, now())
-     ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, chats = EXCLUDED.chats, updated_at = now()`, [account.id, !!enabled, chats]);
+  await db.tx(async c => {
+    // Switched on only while the session's wallet is still linked, checked under the account's lock the unlink takes
+    // (#276 review): an unlink that commits first leaves this refused, one after finds the switch and names it.
+    if (enabled && !(await require('../auth/walletChange').signerLinked(c, account.id, account.sw))) {
+      no('The wallet you signed in with is no longer linked to this account. Sign in again, then switch this on.');
+    }
+    await c.query(
+      // Who switched it on: unlinking that wallet switches it off (auth/walletChange.js telegramEnds).
+      `INSERT INTO telegram_trading (account_id, enabled, chats, updated_at, switched_on_by) VALUES ($1, $2, $3, now(), $4)
+       ON CONFLICT (account_id) DO UPDATE SET enabled = EXCLUDED.enabled, chats = EXCLUDED.chats, updated_at = now(), switched_on_by = EXCLUDED.switched_on_by`,
+      [account.id, !!enabled, chats, enabled ? account.sw || null : null]);
+  });
   return status(account.id);
 }
 

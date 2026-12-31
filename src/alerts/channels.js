@@ -26,37 +26,39 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 const MAX_EMAIL_CONFIRMATIONS_PER_DAY = 3;
 const code = () => crypto.randomBytes(16).toString('base64url');
 
-async function newCode(accountId, kind, target, minutes) {
+async function newCode(accountId, kind, target, minutes, signer = null) {
   const c = code();
-  await db.query('INSERT INTO alert_link_codes (code, account_id, kind, target, expires_at) VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5))', [c, accountId, kind, target, minutes]);
+  await db.query('INSERT INTO alert_link_codes (code, account_id, kind, target, expires_at, signer) VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5), $6)', [c, accountId, kind, target, minutes, signer]);
   return c;
 }
 
 /** Uses a code once; returns its row or null when unknown, used or expired. */
-async function useCode(c, kind) {
-  const { rows } = await db.query(
-    `UPDATE alert_link_codes SET used_at = now() WHERE code = $1 AND kind = $2 AND used_at IS NULL AND expires_at > now() RETURNING account_id, target`,
+async function useCode(c, kind, q = db) {
+  const { rows } = await q.query(
+    `UPDATE alert_link_codes SET used_at = now() WHERE code = $1 AND kind = $2 AND used_at IS NULL AND expires_at > now() RETURNING account_id, target, signer`,
     [String(c || ''), kind],
   );
   return rows[0] || null;
 }
 
-
-async function upsertVerified(accountId, kind, target, label) {
+/** `linkedBy`: for Telegram, the wallet whose session asked for the code; unlinking that wallet turns the chat off. */
+async function upsertVerified(accountId, kind, target, label, linkedBy = null, q = db) {
   // `newly`: not linked and active before this (the snapshot `prev` reads is from before the statement).
-  const { rows } = await db.query(
+  const { rows } = await q.query(
     `WITH prev AS (SELECT 1 FROM alert_channels WHERE account_id = $1 AND kind = $2 AND target = $3 AND verified_at IS NOT NULL AND disabled_at IS NULL),
      -- a Telegram chat linked anew (removed or stopped before) trades only once "Trade from Telegram" is switched on again
      relinked AS (UPDATE telegram_trading SET chats = array_remove(chats, $3), updated_at = now()
        WHERE account_id = $1 AND $2 = 'telegram' AND $3 = ANY(chats) AND NOT EXISTS (SELECT 1 FROM prev))
-     INSERT INTO alert_channels (account_id, kind, target, label, verified_at) VALUES ($1, $2, $3, $4, now())
+     INSERT INTO alert_channels (account_id, kind, target, label, verified_at, linked_by) VALUES ($1, $2, $3, $4, now(), $5)
      ON CONFLICT (account_id, kind, target) DO UPDATE SET
        -- linked again while active: it keeps the time it was first verified (an unsent alert from before still goes to it);
        -- re-enabled after it was switched off: verified now, so alerts from while it was off aren't sent to it
        verified_at = CASE WHEN alert_channels.disabled_at IS NULL AND alert_channels.verified_at IS NOT NULL THEN alert_channels.verified_at ELSE now() END,
-       disabled_at = NULL, disabled_reason = NULL, label = COALESCE(EXCLUDED.label, alert_channels.label)
+       disabled_at = NULL, disabled_reason = NULL, label = COALESCE(EXCLUDED.label, alert_channels.label),
+       -- the latest link's wallet: only the chat itself can send its /start, so whoever linked it last holds the chat
+       linked_by = EXCLUDED.linked_by
      RETURNING *, NOT EXISTS (SELECT 1 FROM prev) AS newly`,
-    [accountId, kind, target, label],
+    [accountId, kind, target, label, linkedBy],
   );
   const { newly, ...row } = rows[0];
   // A new place getting the alerts is told on every channel (web audit 2, WA-1); a Telegram chat is told where it's
@@ -84,9 +86,15 @@ async function list(accountId) {
 }
 
 /* ── Telegram ── */
-async function startTelegram(accountId) {
+/**
+ * `signer`: the wallet the session signed in with (a full session's `sw`; the route needs one). The chat it links is
+ * recorded as linked by that wallet, so unlinking the wallet (a leaked key, say) turns the chat off with the sessions it
+ * signed in (auth/walletChange.js telegramEnds).
+ */
+async function startTelegram(accountId, signer) {
   if (!telegram.enabled()) throw new ChannelRefused('Telegram alerts are not set up on this server yet.', 503);
-  const c = await newCode(accountId, 'telegram', null, 15);
+  if (!signer) throw new ChannelRefused('Sign in with your wallet to link Telegram.', 403);
+  const c = await newCode(accountId, 'telegram', null, 15, String(signer));
   return { link: `https://t.me/${env.telegramBotUsername}?start=${c}`, expires_in_minutes: 15 };
 }
 
@@ -123,10 +131,18 @@ async function telegramUpdate(headers, update) {
   const reply = t => telegram.send(String(chatId), { text: t }).catch(() => {});
   const start = /^\/start(?:@\w+)?\s+([A-Za-z0-9_-]{10,64})$/.exec(text);
   if (start) {
-    const row = await useCode(start[1], 'telegram');
-    if (!row) { await reply('This link has expired or was already used. Open RektBull and press "Connect Telegram" again.'); return { ok: true }; }
     const who = msg.from?.username ? `@${msg.from.username}` : msg.from?.first_name || 'Telegram';
-    const linked = await upsertVerified(row.account_id, 'telegram', String(chatId), who);
+    // The code's use, the check that the wallet that asked for it is still linked, and the chat's link are one
+    // transaction under the account's lock the unlink takes (#276 review): a code asked for from a wallet unlinked
+    // since links nothing, and an unlink that comes after finds the chat and names it.
+    const { row, linked } = await db.tx(async q => {
+      const r = await useCode(start[1], 'telegram', q);
+      if (!r) return {};
+      if (!(await require('../auth/walletChange').signerLinked(q, r.account_id, r.signer))) return { row: r };
+      return { row: r, linked: await upsertVerified(r.account_id, 'telegram', String(chatId), who, r.signer, q) };
+    });
+    if (!row) { await reply('This link has expired or was already used. Open RektBull and press "Connect Telegram" again.'); return { ok: true }; }
+    if (!linked) { await reply('This link was made from a wallet that has since been unlinked from the RektBull account, so it links nothing. Open RektBull and press "Connect Telegram" again.'); return { ok: true, linked: false }; }
     await reply('Linked. RektBull will send your alerts here (your agents, and RektBull about your account). Send /stop to turn them off.');
     // The owner is told on every channel (sign-in audit SI-3): a linked chat gets the account's alerts and its Mini App.
     await accountNotice(row.account_id, 'A Telegram chat was linked to your RektBull account',

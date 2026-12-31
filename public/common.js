@@ -416,7 +416,7 @@
         }
       }
       remember(out, state.kind, state.signedAs);
-      toast(kind === 'solana' ? 'Solana wallet unlinked.' : out.ended ? 'EVM wallet unlinked, and the automatic trading it approved ended.' : 'EVM wallet unlinked.');
+      toast(`${kind === 'solana' ? 'Solana' : 'EVM'} wallet unlinked${out.ended ? ', and what it set up ended' : ''}.`);
       notify();
     } catch (err) { toast(err.message); }
   }
