@@ -64,6 +64,16 @@ const env = {
   providerDailyLimits: json('PROVIDER_DAILY_LIMITS', {}),
   // The share of each daily limit only exits may use (providers/usage.js); exits are never refused by one.
   providerExitReservePct: Number(process.env.PROVIDER_EXIT_RESERVE_PCT || 10),
+  // Calls a second to each explorer API, per process (providers/explorer.js): Etherscan's free plan allows 3, Blockscout
+  // PRO's 5; the public Blockscout explorers publish none. {"etherscan": 3, ...} replaces any of these.
+  explorerCallsPerSecond: { etherscan: 3, blockscout: 5, 'blockscout-public': 2, ...json('EXPLORER_CALLS_PER_SECOND', {}) },
+  // Token check sources (docs/TOKEN_CHECKS.md). Honeypot.is stands in for GoPlus's honeypot and tax figures on
+  // Ethereum, BNB Chain and Base when GoPlus doesn't answer; off until the owner has Honeypot.is's permission (its API
+  // terms bar making its functions available to third parties). RugCheck is read on Solana ahead of time only.
+  honeypotIsEnabled: process.env.HONEYPOT_IS_ENABLED === 'true',
+  rugcheckEnabled: process.env.RUGCHECK_ENABLED !== 'false',
+  // How long a Trade desk click waits for GoPlus once RektBull's own checks are done; the rest of its answer is kept.
+  tokenCheckGoplusMarginMs: Math.max(0, int(process.env.TOKEN_CHECK_GOPLUS_MARGIN_MS, 1500)),
 
   // Trading (approve-each now; automatic trading with session keys in milestone 2)
   tradingEnabled: process.env.TRADING_ENABLED === 'true',

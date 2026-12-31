@@ -8,6 +8,9 @@
  * budget is open, refreshed every COIN_CHECKS_AHEAD_REFRESH_S (under the market's 2-minute cache), within
  * COIN_CHECKS_AHEAD_PER_HOUR runs (the sources' free data plans). Nothing is warmed while no copy budget is open.
  *
+ * On Solana it also reads RugCheck's summary (providers/rugcheck.js), a source a check never waits for: it's read only
+ * ahead of time, here and in the background when a token is checked.
+ *
  * It decides nothing: a copy still runs every check when it fires, and the sources keep their usual cache times (the
  * token scan 6 hours, the market 2 minutes, the bundle check 30 minutes). What it saves is the wait for a source.
  *
@@ -99,10 +102,16 @@ function mark(c, now = Date.now()) {
   runs.push(now);
 }
 
-/** The coin's checks (the sniper's on Solana), run here so their sources are read now. */
+/**
+ * The coin's checks (the sniper's on Solana), run here so their sources are read now. On Solana the trade service also
+ * reads RugCheck's summary here, since a check only takes what's kept of it (providers/rugcheck.js); the checks service
+ * doesn't, so RugCheck is asked once.
+ */
 async function warmOne(c) {
   const t0 = Date.now();
+  const rc = c.chain === 'solana' && env.serviceRole !== 'checks' ? require('../providers/rugcheck').read(c.coin).catch(() => null) : null;
   const r = await require('./service').coinChecks(c.chain, c.coin);
+  await rc;
   return { ...c, passed: !!r?.passed, ms: Date.now() - t0 };
 }
 
