@@ -26,7 +26,8 @@ first-block sniping can't be. A coin is checked once its curve is `SNIPER_CHECK_
 A check that couldn't run fails the coin, and so does a token check that ran only in part: a coin whose holder
 concentration couldn't be read (a free RPC plan often refuses `getTokenLargestAccounts`) isn't passed as low risk. The
 BNB Chain and Base budgets refuse the same way when GoPlus, the explorer, the RPC's ownership read or 0x's sell-back
-probe didn't answer, as the checks service does for DEX budgets (CK2-2). The checks use free data plans, so at most `SNIPER_MAX_CHECKS_PER_HOUR`
+probe didn't answer, as the checks service does for DEX budgets (CK2-2); when GoPlus alone didn't answer, RektBull's own read of the
+largest holders stands in for it, and a coin neither could check is refused (docs/TOKEN_CHECKS.md). The checks use free data plans, so at most `SNIPER_MAX_CHECKS_PER_HOUR`
 run (60 by default), and only while some snipe budget is open.
 
 At graduation the moment matters, so only what can have changed since the check is checked again:

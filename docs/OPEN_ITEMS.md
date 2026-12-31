@@ -135,6 +135,10 @@ Settings only the owner can change. Tick each when done.
       after some fills, the admin panel's Services screen shows `helius-sender` calls and no errors (a refusal in its
       reply counts as one), and the logs have no "Helius Sender didn't take a fill". `sent_via` (`jito+sender`) only
       says which tips the fill carried, not which route took it.
+- [ ] The token check's data plans (docs/TOKEN_CHECKS.md, "Owner checklist", checked 31 December 2026): Etherscan's
+      free plan is for personal use only, so a paid plan for launch (or Blockscout alone); a `BLOCKSCOUT_API_KEY` (its
+      free plan leaves out Base); GoPlus's terms for keyless commercial use, or a plan; Honeypot.is's written permission
+      before `HONEYPOT_IS_ENABLED=true`; RugCheck's confirmation that showing its summary is allowed.
 
 Code side of the same list:
 

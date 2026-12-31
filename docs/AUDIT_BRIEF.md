@@ -607,6 +607,12 @@ Base in `contracts/test/checksAudit2.fork.test.js`. There was no Critical or Hig
 | CK2-8 (Low) The checks service's RPC URL, with its key in it, reached the user's budget screen | URLs and keys are taken out of what the checks service returns and records, and of a DEX position's `last_error` (`src/lib/scrubUrls.js`) | CK2-8 |
 | CK2-9 (Low) The room kept for exits in daily limits didn't reach the checks service | A sale's request runs inside `usage.protective` there, and so does the trade service's exit pass from its listener | CK2-9 |
 
+**Since (31 December 2026, the owner's decision of 25 December):** GoPlus has a stand-in in CK2-2's rule. When it
+doesn't answer, RektBull's own read of the largest holders (Blockscout's holder list, each holder's code and the supply
+from the RPC) takes its place; a coin neither could check is still refused, naming both (`dueDiligence.STAND_INS`,
+docs/TOKEN_CHECKS.md). The explorer, the RPC's ownership read and 0x's probe have none. `test/checksAudit2.test.js` keeps
+the refusal; `test/tokenCheckSources.test.js` the stand-in.
+
 The contract reviewer's note on pool trades: the trade service asked for 85% of its own simulation, and private
 sending was on only on BNB Chain, so on Ethereum any searcher could take up to about 15% of a trade. Both are fixed:
 the 3% gap above, and private sending on Ethereum by default (docs/PRIVATE_SEND.md).

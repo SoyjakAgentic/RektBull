@@ -20,7 +20,9 @@ so reads from one address never use it up (`src/app.js`).
 Results are cached (`lib/cache.js`):
 token scans 6 hours, market data 5 minutes, AI reports 1 hour, and GoPlus's free flags for one token 6 hours (20 a day per visitor, 100 signed in).
 
-**Check each provider's current free-plan limits and terms before launch.**
+**Check each provider's current free-plan limits and terms before launch** (the token check's sources, as checked on
+31 December 2026: docs/TOKEN_CHECKS.md, "Owner checklist"; Etherscan's free plan is for personal use only). The owner is
+alerted at 80% of any provider's daily limit, and again when only the share kept for exits is left.
 Free plans change (Etherscan changed which chains its free plan covers in
 2025), and some restrict commercial use or require attribution.
 
@@ -33,7 +35,10 @@ Free plans change (Etherscan changed which chains its free plan covers in
 | Etherscan API V2 | Verified source, ABI, role logs, token transfers | Free key | Blockscout |
 | Blockscout PRO API | Same, for chains Etherscan's free plan won't serve | Free key | The chain's public Blockscout |
 | Public Blockscout explorers (eth., base., arbitrum., optimism., polygon.blockscout.com) | Same, last resort; rate-limited | No | — (check marked "not checked") |
-| GoPlus | Honeypot, tax, owner-power flags, holders, LP locks; its phishing site list | No | Our own checks still run |
+| GoPlus | Honeypot, tax, owner-power flags, holders, LP locks; its phishing site list. Skipped for a minute after five failures in a row; a Trade desk click waits for it only 1.5 seconds past our own checks (docs/TOKEN_CHECKS.md) | No | Our own checks still run, with our own read of the largest holders (Blockscout and the RPC) and, once switched on, Honeypot.is |
+| Blockscout PRO (holder lists) | The largest holders, only when GoPlus didn't answer | Free key | The chain's public Blockscout; else the check says it couldn't run |
+| Honeypot.is | A simulated buy and sale on Ethereum, BNB Chain and Base, only when GoPlus didn't answer. Off (`HONEYPOT_IS_ENABLED`) until Honeypot.is permits showing its results (docs/TOKEN_CHECKS.md, "Owner checklist") | No | 0x's sale back |
+| RugCheck | A second opinion on Solana tokens, read only ahead of time (never waited for); kept 30 minutes | No | RektBull's own Solana reads |
 | Telegram Bot API | Agent alerts | Bot token (free) | The other channels |
 | Resend | Alert emails | Free plan, then pay per email (check current limits) | The other channels |
 | Web Push (browsers' own push services) | Browser notifications | VAPID keys (free) | The other channels |

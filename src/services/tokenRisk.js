@@ -23,12 +23,24 @@
  *       buy (0x quotes; needs ZEROEX_API_KEY, which has a free plan);
  *     - GoPlus: its honeypot, tax and owner-power flags, holders and LP
  *       holders, as a second source; where it disagrees with ours, both
- *       are reported.
+ *       are reported. Kept as long as the scan; skipped for a minute after
+ *       five failures in a row (lib/breaker.js). On a Trade desk click it's
+ *       waited for only TOKEN_CHECK_GOPLUS_MARGIN_MS once our own checks are
+ *       done (`fast`); the read goes on, and the next check has it;
+ *     - when GoPlus didn't answer: RektBull's own read of the largest holders
+ *       (Blockscout's holder list, each holder's code and the supply from the
+ *       RPC) and, where it's on, Honeypot.is's simulated buy and sale
+ *       (docs/TOKEN_CHECKS.md);
+ *     - the deployed bytecode (RPC): the function selectors of known owner
+ *       powers in its code (and its implementation's), flagged when the
+ *       source can't be read; verified, the ABI says the same, by name.
  *   Solana:
  *     - mint and freeze authority; Token-2022 extensions (transfer fee,
  *       permanent delegate, transfer hook, frozen-by-default accounts);
  *     - the 20 largest holders;
- *     - a sell straight back after a small buy (Jupiter).
+ *     - a sell straight back after a small buy (Jupiter);
+ *     - RugCheck's risk summary, only if it was read ahead of time
+ *       (providers/rugcheck.js; added by dueDiligence.quickCheck).
  * A check that couldn't run says why (no key, chain not covered). Every flag
  * carries a severity and its source; the verdict is the worst flag, and is
  * "incomplete" when the checks that decide sellability didn't run.
@@ -40,6 +52,8 @@ const { explorerGet } = require('../providers/explorer');
 const rpc = require('../providers/rpc');
 const { EVM } = require('../providers/chains');
 const { track } = require('../providers/usage');
+const cache = require('../lib/cache');
+const breaker = require('../lib/breaker');
 
 const NATIVE = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 const DEAD = new Set(['0x0000000000000000000000000000000000000000', '0x000000000000000000000000000000000000dead']);
@@ -105,11 +119,23 @@ async function evmTrading(chain, token) {
   }
 }
 
-/** The verified ABI (and the implementation's, for a proxy), or null. */
+const SOURCE_VERIFIED_TTL = 3 * 86400; // an address's code can't change, so neither can its verified source
+const SOURCE_UNVERIFIED_TTL = 3600; // it may be verified later
+
+/**
+ * The verified ABI (and the implementation's, for a proxy), or null. Kept 3 days once verified (the code at an
+ * address can't change; a proxy's implementation is read from the RPC at every scan, not kept), an hour when not.
+ */
 async function verifiedSource(chain, address) {
+  const key = `explorer:source:${chain}:${String(address).toLowerCase()}`;
+  const hit = await cache.get(key);
+  if (hit && typeof hit === 'object' && 'row' in hit) return hit.row;
   const data = await explorerGet(chain, { module: 'contract', action: 'getsourcecode', address });
-  const row = Array.isArray(data?.result) ? data.result[0] : null;
-  if (!row || !row.SourceCode || !row.ABI || /not verified/i.test(row.ABI)) return null;
+  const raw = Array.isArray(data?.result) ? data.result[0] : null;
+  if (!raw) return null; // no record at all: read as unverified, as before, and not kept
+  const row = !raw.SourceCode || !raw.ABI || /not verified/i.test(raw.ABI) ? null
+    : { SourceCode: '(kept)', ABI: raw.ABI, ContractName: raw.ContractName || '', Proxy: raw.Proxy, Implementation: raw.Implementation || '' };
+  await cache.set(key, { row }, row ? SOURCE_VERIFIED_TTL : SOURCE_UNVERIFIED_TTL);
   return row;
 }
 
@@ -123,15 +149,19 @@ function powersFromAbi(abi) {
   return out;
 }
 
-async function evmSource(chain, token) {
+// ownershipP: the RPC's read of the owner and the ERC-1967 slot; a proxy's implementation is the slot's now, the
+// explorer's record only where the slot is empty (another kind of proxy).
+async function evmSource(chain, token, ownershipP = null) {
   try {
     const row = await verifiedSource(chain, token);
     if (!row) return { verified: false };
     const abi = JSON.parse(row.ABI);
     let implementation = null;
     let implAbi = [];
-    if (row.Proxy === '1' && isAddr(row.Implementation)) {
-      implementation = row.Implementation.toLowerCase();
+    const slotImpl = ownershipP ? (await ownershipP.catch(() => null))?.implementation : null;
+    const implAddr = isAddr(slotImpl) ? slotImpl : row.Proxy === '1' && isAddr(row.Implementation) ? row.Implementation : null;
+    if (implAddr) {
+      implementation = implAddr.toLowerCase();
       const impl = await verifiedSource(chain, implementation).catch(() => null);
       if (impl) implAbi = JSON.parse(impl.ABI);
     }
@@ -173,14 +203,29 @@ async function evmOwnerAndProxy(chain, token) {
 const flag = v => (v === '1' ? true : v === '0' ? false : null);
 const num = v => (v === undefined || v === null || v === '' ? null : Number(v));
 
-/** GoPlus's token security report, cut to what the scan uses. */
-async function goplus(chain, token) {
+const GOPLUS_TIMEOUT_MS = 12000;
+
+/**
+ * GoPlus's token security report, cut to what the scan uses, or { not_checked: why }. Never throws. An answer is kept
+ * as long as the scan asking (`ttl`), so a scan cut short on a click leaves it for the next one; callers asking at once
+ * share one call (lib/cache.js). Skipped while the breaker is open (five failures in a row; lib/breaker.js).
+ */
+async function goplus(chain, token, { ttl = 6 * 3600 } = {}) {
   const id = EVM_CHAINS[chain].goplus;
   if (!id) return { not_checked: 'GoPlus does not cover this chain' };
   try {
-    const data = await track('goplus', async () => (await axios.get(`https://api.gopluslabs.io/api/v1/token_security/${id}`, { params: { contract_addresses: token }, timeout: 12000 })).data);
+    return await cache.cached(`goplus:token:${ttl}:${chain}:${token.toLowerCase()}`, ttl, () => goplusRead(id, token));
+  } catch (err) {
+    return { not_checked: err.notChecked || `GoPlus: ${err.message}` };
+  }
+}
+
+/** One read of GoPlus's report; throws (nothing kept) when there's none. */
+async function goplusRead(id, token) {
+  {
+    const data = await breaker.call('goplus', () => track('goplus', async () => (await axios.get(`https://api.gopluslabs.io/api/v1/token_security/${id}`, { params: { contract_addresses: token }, timeout: GOPLUS_TIMEOUT_MS })).data));
     const r = data?.result?.[token.toLowerCase()];
-    if (!r) return { not_checked: `GoPlus has no report for it${data?.message ? ` (${data.message})` : ''}` };
+    if (!r) throw Object.assign(new Error('no report'), { notChecked: `GoPlus has no report for it${data?.message ? ` (${data.message})` : ''}` });
     const supply = num(r.total_supply);
     const share = h => {
       const bal = num(h.balance);
@@ -219,13 +264,97 @@ async function goplus(chain, token) {
       top_holders: holders.slice(0, 10),
       creator_address: /^0x[0-9a-fA-F]{40}$/.test(String(r.creator_address || '')) ? r.creator_address.toLowerCase() : null,
     };
+  }
+}
+
+// ── RektBull's own reads where GoPlus is missing, and the bytecode ───────────
+
+/**
+ * Owner powers by function selector, for code whose source can't be read: the common signatures of each power in
+ * POWERS. A selector in the code says the function exists, not who may call it. `mint(address)` is left out: it's
+ * also a pool's own function, which a token may call.
+ */
+const POWER_SIGNATURES = {
+  mint: ['mint(address,uint256)', 'mint(uint256)', 'mintTo(address,uint256)', 'issue(uint256)', 'issue(address,uint256)', 'increaseSupply(uint256)'],
+  balances: ['setBalance(address,uint256)', 'setBalances(address[],uint256[])'],
+  pause: ['pause()', 'unpause()', 'setPaused(bool)', 'pauseTrading()', 'setPause(bool)'],
+  blacklist: ['blacklist(address)', 'blacklistAddress(address,bool)', 'addToBlacklist(address)', 'setBlacklist(address,bool)', 'addBlacklist(address)',
+    'setBlacklisted(address,bool)', 'setBots(address[],bool)', 'addBots(address[])', 'blockBots(address[])', 'setBot(address,bool)', 'blockAddress(address)'],
+  fees: ['setFee(uint256)', 'setFees(uint256,uint256)', 'setTaxFee(uint256)', 'setBuyFee(uint256)', 'setSellFee(uint256)', 'setTax(uint256)',
+    'setTaxes(uint256,uint256)', 'updateFees(uint256,uint256)', 'setBuyTax(uint256)', 'setSellTax(uint256)', 'updateBuyFees(uint256,uint256,uint256)', 'updateSellFees(uint256,uint256,uint256)'],
+  limits: ['setMaxTxAmount(uint256)', 'setMaxWalletSize(uint256)', 'setMaxWallet(uint256)', 'setMaxTxPercent(uint256)', 'updateMaxTxnAmount(uint256)', 'updateMaxWalletAmount(uint256)'],
+  trading: ['enableTrading()', 'openTrading()', 'setTradingEnabled(bool)', 'startTrading()', 'setTrading(bool)'],
+};
+const SELECTORS = new Map(Object.entries(POWER_SIGNATURES).flatMap(([k, sigs]) => sigs.map(sig => [ethers.id(sig).slice(2, 10), { power: k, sig }])));
+
+/** The 4-byte values code pushes (PUSH4's operands), read as opcodes so no other push's data is taken for one. */
+function pushedSelectors(code) {
+  const hex = String(code || '').replace(/^0x/, '');
+  const out = new Set();
+  for (let i = 0; i < hex.length; i += 2) {
+    const op = parseInt(hex.slice(i, i + 2), 16);
+    if (op >= 0x60 && op <= 0x7f) {
+      const n = op - 0x5f;
+      if (n === 4 && i + 10 <= hex.length) out.add(hex.slice(i + 2, i + 10).toLowerCase());
+      i += n * 2;
+    }
+  }
+  return out;
+}
+
+/** The owner powers whose selectors are in a token's deployed code (and its ERC-1967 implementation's): RPC. */
+async function evmBytecode(chain, token, ownershipP) {
+  try {
+    const code = await evmRpc(chain, 'eth_getCode', [token, 'latest']);
+    if (code === undefined) return { not_checked: 'no RPC for this chain' };
+    if (typeof code !== 'string' || code === '0x') return { not_checked: 'RPC: no code at this address' };
+    const impl = (await ownershipP.catch(() => null))?.implementation;
+    const implCode = isAddr(impl) ? await evmRpc(chain, 'eth_getCode', [impl, 'latest']).catch(() => null) : null;
+    const found = new Set([...pushedSelectors(code), ...(typeof implCode === 'string' ? pushedSelectors(implCode) : [])]);
+    const powers = Object.fromEntries(Object.keys(POWER_SIGNATURES).map(k => [k, []]));
+    for (const sel of found) { const hit = SELECTORS.get(sel); if (hit) powers[hit.power].push(hit.sig); }
+    return { source: 'bytecode (RPC)', powers, ...(isAddr(impl) && typeof implCode !== 'string' ? { incomplete: 'the implementation\'s code couldn\'t be read' } : {}) };
   } catch (err) {
-    return { not_checked: `GoPlus: ${err.message}` };
+    return { not_checked: `RPC: ${err.message}` };
+  }
+}
+
+const OWN_HOLDERS_LISTED = 50;
+const TOTAL_SUPPLY = '0x18160ddd';
+
+/**
+ * RektBull's own read of who holds a coin, standing in for GoPlus's: Blockscout's list of the largest holders, each
+ * one's code from the RPC (a contract is a pool, a locker or a vault, not a holder who can sell; a burn address is
+ * left out too), and the supply from the RPC. The ten largest of the rest, as a share of the supply.
+ */
+async function ownHolders(chain, token, { timeout = 10000 } = {}) {
+  try {
+    const [list, supplyRaw] = await Promise.all([
+      require('../providers/explorer').tokenHolders(chain, token, { limit: OWN_HOLDERS_LISTED, timeout }),
+      evmRpc(chain, 'eth_call', [{ to: token, data: TOTAL_SUPPLY }, 'latest']),
+    ]);
+    if (supplyRaw === undefined) return { not_checked: 'no RPC for this chain' };
+    const supply = supplyRaw && supplyRaw !== '0x' ? BigInt(supplyRaw.slice(0, 66)) : 0n;
+    if (!(supply > 0n)) return { not_checked: 'RPC: its supply couldn\'t be read' };
+    if (!list.length) return { not_checked: 'Blockscout listed no holders' };
+    const people = [];
+    for (const h of list) {
+      if (people.length >= 10) break;
+      if (DEAD.has(h.address)) continue;
+      const code = await evmRpc(chain, 'eth_getCode', [h.address, 'latest']);
+      if (typeof code !== 'string') return { not_checked: 'RPC: a holder\'s code couldn\'t be read' };
+      if (code !== '0x' && !/^0xef0100/i.test(code)) continue; // a contract (a 7702-delegated wallet is still one key)
+      people.push({ address: h.address, share: Number(BigInt(h.balance) * 1_000_000n / supply) / 1_000_000 });
+    }
+    const top = Math.round(people.reduce((s, h) => s + h.share, 0) * 10000) / 100;
+    return { source: 'RektBull\'s own read: Blockscout\'s holder list, each holder\'s code and the supply from the RPC', listed: list.length, top10_people_pct: top, top_holders: people };
+  } catch (err) {
+    return { not_checked: `${err.name === 'ExplorerError' || /explorer|holders on/i.test(err.message) ? 'Blockscout' : 'RPC'}: ${err.message}` };
   }
 }
 
 /** The flags from an EVM scan's checks. */
-function evmFlags({ source, ownership, trading, gp, holders }) {
+function evmFlags({ source, ownership, trading, gp, holders, bytecode = {}, ownHolders: own = {}, honeypotIs: hp = {} }) {
   const flags = [];
   const add = (severity, id, title, evidence, from) => flags.push({ id, severity, title, evidence, source: from });
   const ownerLive = ownership.renounced === false;
@@ -295,13 +424,43 @@ function evmFlags({ source, ownership, trading, gp, holders }) {
   if (gp.lp_locked_pct !== null && gp.lp_locked_pct !== undefined && gp.lp_locked_pct < 50) {
     add(gp.lp_locked_pct < 10 ? 'high' : 'medium', 'lp_unlocked', `Only ${gp.lp_locked_pct}% of its liquidity is locked or burned`, 'Of the liquidity-pool tokens GoPlus lists.', 'GoPlus');
   }
+  // The bytecode's powers, where the source can't be read (verified, the ABI's names say the same, above).
+  if (source.verified !== true) {
+    const bp = bytecode.powers || {};
+    const bSev = { ...powerSev, balances: 'critical' };
+    const bTitle = { ...powerTitle, balances: 'The owner may be able to change holders\' balances' };
+    const lower = { critical: 'high', high: 'medium', medium: 'info' };
+    for (const [k, sigs] of Object.entries(bp)) {
+      if (!sigs.length) continue;
+      // Renounced ownership ends an owner-only power, but unread code may give it to someone else: one step lower.
+      const sev = ownership.renounced ? lower[bSev[k]] : bSev[k];
+      add(sev, `bytecode_${k}`, `${bTitle[k]} (seen in its code)`, `Selectors in its deployed code: ${sigs.join(', ')}. The source can't be read, so who may call them is unknown.${ownership.renounced ? ' Ownership is renounced.' : ''}`, 'bytecode (RPC)');
+    }
+  }
+  // RektBull's own holders read, where GoPlus didn't answer.
+  if (own.top10_people_pct !== null && own.top10_people_pct !== undefined) {
+    if (own.top10_people_pct > 50) add('high', 'concentration', `The top holders (excluding contracts and burns) hold ${own.top10_people_pct}%`, `Of the ${own.listed} largest holders Blockscout lists.`, 'Blockscout / RPC');
+    else if (own.top10_people_pct > 30) add('medium', 'concentration', `The top holders (excluding contracts and burns) hold ${own.top10_people_pct}%`, `Of the ${own.listed} largest holders Blockscout lists.`, 'Blockscout / RPC');
+  }
+  // Honeypot.is, where GoPlus didn't answer and it's on.
+  if (hp.honeypot === true) add('critical', 'honeypot', 'Honeypot.is reports a honeypot', hp.honeypot_reason || 'Its simulated sale failed.', 'Honeypot.is');
+  const hpTax = Math.max(hp.buy_tax_pct ?? 0, hp.sell_tax_pct ?? 0);
+  if (!gp.source && hpTax > Math.max(trading.buy_tax_pct ?? 0, trading.sell_tax_pct ?? 0)) {
+    if (hpTax > 10) add('high', 'tax', `It taxes trades: ${hp.buy_tax_pct ?? 0}% to buy, ${hp.sell_tax_pct ?? 0}% to sell`, 'Honeypot.is\'s simulated trade (higher than 0x\'s).', 'Honeypot.is');
+    else if (hpTax > 5) add('medium', 'tax', `It taxes trades: ${hp.buy_tax_pct ?? 0}% to buy, ${hp.sell_tax_pct ?? 0}% to sell`, 'Honeypot.is\'s simulated trade (higher than 0x\'s).', 'Honeypot.is');
+  }
   if (ownership.renounced) add('info', 'renounced', 'Ownership is renounced', `owner() is ${ownership.owner}.`, 'RPC');
-  return flags;
+  // One flag an id: where two sources raise the same one (a tax), the more severe is kept.
+  const byId = new Map();
+  for (const f of flags) if (!byId.has(f.id) || RANK[f.severity] > RANK[byId.get(f.id).severity]) byId.set(f.id, f);
+  return [...byId.values()];
 }
 
-/** Where our checks and GoPlus disagree, both are said. */
-function disagreements(trading, gp) {
+/** Where our checks and GoPlus (or Honeypot.is, standing in for it) disagree, both are said. */
+function disagreements(trading, gp, hp = {}) {
   const out = [];
+  if (trading.sellable === true && hp.honeypot === true) out.push('0x could sell it straight back, but Honeypot.is calls it a honeypot: it may block sells only for some holders or after a delay.');
+  if (trading.sellable === false && hp.honeypot === false) out.push('Honeypot.is doesn\'t call it a honeypot, but 0x found no way to sell it back: the pool may be too thin.');
   if (trading.sellable === true && gp.honeypot === true) out.push('0x could sell it straight back, but GoPlus calls it a honeypot: it may block sells only for some holders or after a delay.');
   if (trading.sellable === false && gp.honeypot === false) out.push('GoPlus doesn\'t call it a honeypot, but 0x found no way to sell it back: the pool may be too thin.');
   for (const side of ['buy', 'sell']) {
@@ -466,11 +625,42 @@ function holderFlags(holders, add) {
   }
 }
 
-async function scanEvm(chain, token) {
-  const [source, ownership, trading, gp] = await Promise.all([evmSource(chain, token), evmOwnerAndProxy(chain, token), evmTrading(chain, token), goplus(chain, token)]);
+const timeoutAfter = (ms, value) => new Promise(r => { const t = setTimeout(() => r(value), ms); t.unref?.(); });
+
+/**
+ * fast (a Trade desk click): GoPlus is waited for only TOKEN_CHECK_GOPLUS_MARGIN_MS once RektBull's own checks are done;
+ * its read goes on and is kept for the next check. The stand-ins, when GoPlus didn't answer, get the same margin.
+ * ttl: how long GoPlus's and Honeypot.is's answers are kept (the scan's own).
+ */
+async function scanEvm(chain, token, { fast = false, ttl } = {}) {
+  const ownershipP = evmOwnerAndProxy(chain, token);
+  const gpP = goplus(chain, token, { ttl });
+  const ownP = Promise.all([evmSource(chain, token, ownershipP), ownershipP, evmTrading(chain, token), evmBytecode(chain, token, ownershipP)]);
+  const margin = env.tokenCheckGoplusMarginMs;
+  const SLOW = { not_checked: `GoPlus didn't answer within ${margin / 1000} seconds of RektBull's own checks (still being read for the next check)`, slow: true };
+  const [[source, ownership, trading, bytecode], gp] = fast
+    ? await ownP.then(async own => [own, await Promise.race([gpP, timeoutAfter(margin, SLOW)])])
+    : await Promise.all([ownP, gpP]);
+  // GoPlus didn't answer (not slow on a click: failed, refused, or not covering the chain): RektBull's own holders read
+  // and Honeypot.is stand in.
+  let own = null, hp = null;
+  if (gp.not_checked && !gp.slow && EVM_CHAINS[chain].goplus) {
+    const wait = fast ? margin + 1000 : 15000;
+    const NOT_IN_TIME = { not_checked: `no answer within ${wait / 1000} seconds` };
+    [own, hp] = await Promise.all([
+      Promise.race([ownHolders(chain, token, { timeout: Math.min(wait, 10000) }), timeoutAfter(wait, NOT_IN_TIME)]),
+      Promise.race([require('../providers/honeypotis').check(chain, token, { ttl, timeout: Math.min(wait, 10000) }), timeoutAfter(wait, NOT_IN_TIME)]),
+    ]);
+  }
   const holders = source.verified ? await evmHolders(chain, token, source, ownership).catch(err => ({ not_checked: `Holders of the powers: ${err.message}` })) : null;
-  const flags = evmFlags({ source, ownership, trading, gp, holders });
-  return { checks: { source, ownership, trading, goplus: gp, ...(holders ? { holders } : {}) }, flags, disagreements: disagreements(trading, gp), incomplete: !!(trading.not_checked && gp.not_checked) };
+  const flags = evmFlags({ source, ownership, trading, gp, holders, bytecode, ownHolders: own || {}, honeypotIs: hp || {} });
+  const { slow, ...gpOut } = gp;
+  return {
+    checks: { source, ownership, trading, goplus: gpOut, bytecode, ...(own ? { own_holders: own } : {}), ...(hp && !/is off/.test(hp.not_checked || '') ? { honeypot_is: hp } : {}), ...(holders ? { holders } : {}) },
+    flags, disagreements: disagreements(trading, gp, hp || {}),
+    incomplete: !!(trading.not_checked && gp.not_checked && !(hp && hp.simulated)),
+    goplus_slow: !!slow,
+  };
 }
 
 // ── Solana ─────────────────────────────────────────────────────────────────
@@ -555,14 +745,14 @@ async function scanSolana(mint) {
 const RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
 /** The full scan of one token. Never throws for a check that fails; it says so. */
-async function scanToken({ chain, token_address }) {
+async function scanToken({ chain, token_address, fast = false, ttl }) {
   chain = String(chain || '').toLowerCase();
   if (!SCAN_CHAINS.includes(chain)) return { error: `chain must be one of: ${SCAN_CHAINS.join(', ')}.` };
   const token = String(token_address || '').trim();
   if (chain === 'solana' ? !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(token) : !isAddr(token)) {
     return { error: chain === 'solana' ? 'token_address must be a Solana mint address.' : 'token_address must be a contract address (0x and 40 hex characters).' };
   }
-  const out = chain === 'solana' ? await scanSolana(token) : await scanEvm(chain, token.toLowerCase());
+  const out = chain === 'solana' ? await scanSolana(token) : await scanEvm(chain, token.toLowerCase(), { fast, ttl });
   out.flags.sort((a, b) => RANK[b.severity] - RANK[a.severity]);
   const worst = out.flags.find(f => f.severity !== 'info');
   const verdict = worst ? worst.severity : (out.incomplete ? 'incomplete' : 'low');
@@ -573,8 +763,9 @@ async function scanToken({ chain, token_address }) {
     flags: out.flags,
     disagreements: out.disagreements,
     checks: out.checks,
+    ...(out.goplus_slow ? { goplus_slow: true } : {}),
     note: 'Each flag names its source. A clean scan is not proof of safety: it checks known patterns, not intent.',
   };
 }
 
-module.exports = { scanToken, goplus, DEAD, SCAN_CHAINS, EVM_CHAINS, POWERS, powersFromAbi, evmFlags, disagreements, rolePower, KNOWN_ROLES, ROLE_GRANTED, ROLE_REVOKED };
+module.exports = { scanToken, goplus, ownHolders, evmBytecode, pushedSelectors, POWER_SIGNATURES, SELECTORS, verifiedSource, DEAD, SCAN_CHAINS, EVM_CHAINS, POWERS, powersFromAbi, evmFlags, disagreements, rolePower, KNOWN_ROLES, ROLE_GRANTED, ROLE_REVOKED };

@@ -68,8 +68,11 @@ async function coinChecks(chain, coin) {
   const riskP = require('../services/dueDiligence').quickCheck({ chain, token: coin, ttl: env.checksCoinScanTtlSeconds }).catch(err => ({ incomplete: err.message }));
   const launchP = require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
   const risk = await riskP;
-  // Refused unless GoPlus, the explorer, the RPC's ownership read and 0x's probe all ran (CK2-2; dueDiligence.MUST_RUN).
-  const tc = require('../services/dueDiligence').buyCheck(chain, risk, { ranNote: 'no critical or high risk (GoPlus, the explorer, the RPC and 0x each answered)' });
+  // Refused unless GoPlus (or, when it didn't answer, RektBull's own read of the largest holders standing in for it), the
+  // explorer, the RPC's ownership read and 0x's probe all ran (CK2-2; dueDiligence.MUST_RUN and STAND_INS).
+  const tc = require('../services/dueDiligence').buyCheck(chain, risk, { ranNote: risk.stand_ins?.goplus
+    ? `no critical or high risk (GoPlus didn't answer: RektBull's own read of the largest holders stood in; the explorer, the RPC and 0x each answered)`
+    : 'no critical or high risk (GoPlus, the explorer, the RPC and 0x each answered)' });
   checks.push(tc.row);
   if (!tc.ok) return { passed: false, checks, reason: tc.reason };
   const launch = await launchP;

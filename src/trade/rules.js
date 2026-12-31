@@ -286,7 +286,8 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
       : chainName === 'base' ? timer.time('virtuals_controls', require('./virtualsControls').isAgentToken(readView, token)
         .then(yes => (yes ? readVirtuals(token, wallet) : null), err => ({ unknown: err.message }))) : null;
     const [riskR, launchR, quoteR, backR, virtualsR] = await Promise.allSettled([
-      timer.time('token_check', dd.quickCheck({ chain: chainName, token })),
+      // A click doesn't wait on a slow GoPlus once RektBull's own checks are done (docs/TOKEN_CHECKS.md, "On a click").
+      timer.time('token_check', dd.quickCheck({ chain: chainName, token, fast: true })),
       // A token under a week old also gets the bundle and insider check (services/launches.js).
       timer.time('bundle_check', require('../services/launches').forTrade({ chain: chainName, token })),
       quoteP,
@@ -310,7 +311,8 @@ async function prepare({ accountId, wallet, chain: chainName, side, token, base:
       ...virtualsBuyRisks(chainName, virtualsP && take(virtualsR), pad, checks),
     ];
     const acked = acknowledge(acknowledgeRisks, high);
-    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}`, flags: risk.flags, acknowledged: acked });
+    // Who checked it: GoPlus and RektBull's own checks, or RektBull's own alone, saying why GoPlus is missing.
+    checks.push({ check: 'token_risk', ok: true, detail: `verdict ${risk.verdict}${risk.checked_by && !/and GoPlus$/.test(risk.checked_by) ? `, ${risk.checked_by}` : ''}`, flags: risk.flags, acknowledged: acked, ...(risk.checked_by ? { checked_by: risk.checked_by } : {}) });
     if (launch.young) {
       checks.push(launch.risk === 'unknown'
         ? { check: 'bundle', ok: false, detail: `the bundle check couldn't run (${launch.detail}); you confirmed going ahead without it`, flags: [] }

@@ -8,6 +8,10 @@
  * cover every chain; when it refuses one for plan reasons, or has used its
  * daily allowance, the call goes to Blockscout. Blockscout's getsourcecode
  * reply is rewritten into Etherscan's shape so callers read one format.
+ *
+ * Each explorer's calls are paced in this process, at most EXPLORER_CALLS_PER_SECOND a second (Etherscan's free plan
+ * allows 3, Blockscout PRO's 5): a call waits for its turn rather than being refused for going too fast. Each call also
+ * counts against the explorer's daily limit (providers/usage.js), which alerts the owner at 80%.
  */
 const axios = require('axios');
 const env = require('../config/env');
@@ -23,6 +27,19 @@ const EXPLORERS = [
 const UNVERIFIED = 'Contract source code not verified';
 
 class ExplorerError extends Error {}
+
+// The next time each explorer may be called, in this process (ms). A call takes the next free slot, 1/rate apart.
+const nextSlot = new Map();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+/** Waits for this explorer's next turn (EXPLORER_CALLS_PER_SECOND). */
+async function pace(name, now = Date.now()) {
+  const rate = Number(env.explorerCallsPerSecond?.[name]);
+  if (!(rate > 0)) return;
+  const gap = 1000 / rate;
+  const at = Math.max(now, nextSlot.get(name) || 0);
+  nextSlot.set(name, at + gap);
+  if (at > now) await sleep(at - now);
+}
 
 /** A reply that means "this explorer won't serve this", not "no data". */
 function refusedForPlan(data) {
@@ -48,17 +65,22 @@ function blockscoutSourceRow(row = {}) {
   };
 }
 
-/** GET the explorer API on a chain; returns { status, message, result } in Etherscan's shape. */
-async function explorerGet(chain, params, { timeout = 10000 } = {}) {
+/**
+ * GET the explorer API on a chain; returns { status, message, result } in Etherscan's shape. `only`: the explorers to
+ * try (by name), for a call only some of them serve.
+ */
+async function explorerGet(chain, params, { timeout = 10000, only = null } = {}) {
   const chainid = EVM[chain]?.chainId;
   if (!chainid) throw new ExplorerError(`no explorer covers ${chain}`);
   const tried = [];
   for (const ex of EXPLORERS) {
+    if (only && !only.includes(ex.name)) continue;
     const url = ex.url(chain);
     if (!url) continue;
     const key = ex.keyless ? null : ex.key();
     if (!ex.keyless && !key) { tried.push(`${ex.name}: no key`); continue; }
     try {
+      await pace(ex.name);
       const data = await track(ex.name, async () => (await axios.get(url, { params: { chainid, ...params, ...(key ? { apikey: key } : {}) }, timeout })).data);
       if (refusedForPlan(data)) { tried.push(`${ex.name}: ${data.result || data.message}`); continue; }
       if (ex.name.startsWith('blockscout') && params.module === 'contract' && params.action === 'getsourcecode' && Array.isArray(data?.result)) {
@@ -117,4 +139,23 @@ async function blockAt(chain, unixSeconds) {
   });
 }
 
-module.exports = { explorerGet, explorerLogs, blockAt, blockscoutSourceRow, refusedForPlan, ExplorerError, UNVERIFIED };
+/**
+ * A token's largest holders, from Blockscout (Etherscan serves its holder list on paid plans only): up to `limit`
+ * { address, balance } (balance a decimal string, in the token's smallest unit), largest first. Throws when no
+ * Blockscout answered, or answered with no list.
+ */
+async function tokenHolders(chain, token, { limit = 50, timeout = 10000 } = {}) {
+  const data = await module.exports.explorerGet(chain, { module: 'token', action: 'getTokenHolders', contractaddress: token, page: 1, offset: limit },
+    { timeout, only: ['blockscout', 'blockscout-public'] });
+  if (!Array.isArray(data?.result)) throw new ExplorerError(`holders on ${chain}: ${typeof data?.result === 'string' ? data.result : data?.message || 'no answer'}`);
+  const rows = data.result
+    .filter(r => /^0x[0-9a-fA-F]{40}$/.test(String(r?.address || '')) && /^[0-9]+$/.test(String(r?.value ?? '')))
+    .map(r => ({ address: String(r.address).toLowerCase(), balance: String(r.value) }));
+  // Blockscout lists them largest first; sorted here too, so nothing rests on that.
+  rows.sort((a, b) => (BigInt(b.balance) > BigInt(a.balance) ? 1 : BigInt(b.balance) < BigInt(a.balance) ? -1 : 0));
+  return rows.slice(0, limit);
+}
+
+const _resetPace = () => nextSlot.clear();
+
+module.exports = { tokenHolders, pace, _resetPace, explorerGet, explorerLogs, blockAt, blockscoutSourceRow, refusedForPlan, ExplorerError, UNVERIFIED };
