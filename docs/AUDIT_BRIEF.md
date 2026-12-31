@@ -772,3 +772,19 @@ the user. Each finding is a regression test (`test/tradeAudit2-<n>-*.test.js`), 
 | TS-5 (Low) No ceiling on the executor's EVM fees: an RPC answering a 5,000 gwei priority fee made every budget trade and meme fill pay it, until the executor's gas money ran out (and with it the users' exits) | The fee is lowered to the chain's ceiling (`EXECUTOR_MAX_FEE_GWEI_<CHAIN>`, else the no-op's); when the node's own price is over it, nothing is signed and the owners are told |
 | TS-6 (Info) The executor's Jito tips went to whatever account the block engine's `getTipAccounts` named, kept a day | Only Jito's 8 pinned tip accounts, as the trades users sign |
 | TS-7 (Info) The admin guide said the emergency stop sends no exits, but budgets keep selling under it (by design: a stop never leaves coins without their exits) | docs/ADMIN.md says so, and what does stop them |
+
+### Second Opus audit: the web surface and the Aster relay (30 December 2026)
+
+A second review of every route (`src/routes/*.js`, `src/app.js` and its middleware: ownership of every id, sign-in and
+admin checks, input, SSRF, XSS in the pages, leaks, CSRF and CORS, the signing service's routes, Telegram's webhook and
+the Mini App) and of the Aster relay (`src/aster/relay.js`: the allowlist, smuggled parameters, fee rates, another
+account's keys, an open proxy over RektBull's address), assuming an attacker with a copy of a user's session token (not
+their wallet), many accounts, or none. 0 Critical, 0 High, 1 Medium, 0 Low, 2 Info. Every handler held to the
+signed-in account; the relay relays only its 16 endpoints, with RektBull's builder and rates, never a withdrawal,
+transfer or spot call. Each finding is a regression test in `test/webAudit2.test.js`, each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| WA-1 (Medium) A copied session, however old, linked the thief's own Telegram chat and switched on "Trade from Telegram". The chat then traded the account's Hyperliquid automatic grant within its terms (`/long`, `/short`, `/close`, the Mini App's fresh tokens) long after the session expired, and the owner was never told | Linking an alert channel (Telegram, email, push) and switching on "Trade from Telegram" need a signature from the last 15 minutes (`requireFreshSignIn`), as linking a wallet does (F5); switching off never does. A newly linked channel tells the owner, in the inbox and on every channel, at critical so no channel's threshold holds it back (`accountNotice`, as sign-in audit SI-3 does for Telegram). Telegram trading trades only from the chats linked when it was switched on (`telegram_trading.chats`, migration 119); the Perps page lists them |
+| WA-2 (Info) A push subscription could name any `https://` host, so alerts (encrypted with the caller's keys) could be pointed at any server, and the worker posted to any host named | Only the browsers' own push services (FCM, Mozilla's, Apple's, WNS); adding one needs a fresh signature and tells the owner (WA-1) |
+| WA-3 (Info) `POST /v1/claims/:id/confirm` read any transactions named for a claim already confirmed, so anyone with its id could mark it failed | A confirmed claim is recorded once: confirming it again returns what was recorded |

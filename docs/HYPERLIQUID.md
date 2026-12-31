@@ -423,10 +423,19 @@ positions, within the user's automatic-trading limits. Code:
 - **Off until switched on.** "Trade from Telegram", in the Automatic trading
   section of the Perps page (`PUT /v1/hyperliquid/telegram`), needs:
   - a Telegram chat linked for alerts;
-  - automatic trading on.
+  - automatic trading on;
+  - a signature from the user's wallet in the last 15 minutes (switching it off
+    never needs one).
 
   Before it's switched on, the page says that anyone who gets into the user's
   Telegram could trade within those limits, though never withdraw.
+- **Only the chats it was switched on for.** It trades from the chats linked
+  when it was switched on (`telegram_trading.chats`, migration 119), while
+  they stay linked. A chat linked since gets alerts, and trades only once the
+  user switches it on again, as does a chat removed or stopped (`/stop`) and
+  then linked again; the Perps page lists which chats trade. Linking a
+  chat (like any alert channel) also needs a fresh signature, and tells the
+  owner in the inbox and on every channel (web audit 2, WA-1).
 - **Every open asks for a tap on Confirm.** It's good for 60 seconds and used
   once (`telegram_pending`, migration 049). It's checked again on the tap.
   Closing needs no confirmation: it's a way out.

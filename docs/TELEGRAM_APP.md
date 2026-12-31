@@ -35,6 +35,10 @@ Orders go through automatic trading (`hyperliquid/auto.js`):
 - **The account.** It's the one this Telegram user linked for alerts (a
   private chat's id is the user's id). With no linked account, or more than
   one, the page says how to fix it and gives no token.
+- **Trading.** Opening a position from the Mini App needs "Trade from
+  Telegram" switched on for this chat (docs/HYPERLIQUID.md, "From Telegram"):
+  a chat linked after it was switched on sees alerts and positions, and
+  trades only once the user switches it on again. Closing is never held back.
 - **The Telegram token** (scope `telegram`, 12 hours):
   - It works on `/v1/tg/*` only. It can't sign in to the site, change settings,
     link wallets, switch on its own trading, or delete data.
