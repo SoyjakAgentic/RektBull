@@ -58,10 +58,6 @@ async function recordOrRefuse(d) {
   );
 }
 
-// The parts of the token scan the checks service signs only once they've run: a coin GoPlus, the explorer, the RPC's
-// ownership read or 0x's sell-back probe couldn't check is refused, not passed on what's left (the checks audit, CK2-2).
-const MUST_RUN = { goplus: 'GoPlus', source: 'the explorer (its source)', ownership: 'the RPC (its owner and whether it can be replaced)', trading: '0x (buying it and selling it back)' };
-
 /** The coin's checks (the sniper's, each naming its source), run here: { passed, checks, reason }. */
 async function coinChecks(chain, coin) {
   // A Solana buy too is signed only on a scan at most CHECKS_COIN_SCAN_TTL_SECONDS old (CK2-4, #238 review).
@@ -72,19 +68,10 @@ async function coinChecks(chain, coin) {
   const riskP = require('../services/dueDiligence').quickCheck({ chain, token: coin, ttl: env.checksCoinScanTtlSeconds }).catch(err => ({ incomplete: err.message }));
   const launchP = require('../services/launches').forTrade({ chain, token: coin }).catch(err => ({ risk: 'unknown', detail: err.message }));
   const risk = await riskP;
-  if (risk.incomplete) {
-    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' });
-    return { passed: false, checks, reason: `The token check couldn't run (${risk.incomplete}).` };
-  }
-  const gaps = (risk.not_checked || []).filter(n => MUST_RUN[String(n.check).split('.')[0]]);
-  if (gaps.length) {
-    const named = gaps.map(n => `${MUST_RUN[String(n.check).split('.')[0]]}: ${n.reason}`);
-    checks.push({ check: 'token_risk', ok: false, detail: `couldn't run in full: ${named.join('; ')}`, source: 'RektBull\'s token check' });
-    return { passed: false, checks, reason: `The token check couldn't run in full (${named[0]}).` };
-  }
-  const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
-  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk (GoPlus, the explorer, the RPC and 0x each answered)`, source: 'RektBull\'s token check' });
-  if (bad.length) return { passed: false, checks, reason: `The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.` };
+  // Refused unless GoPlus, the explorer, the RPC's ownership read and 0x's probe all ran (CK2-2; dueDiligence.MUST_RUN).
+  const tc = require('../services/dueDiligence').buyCheck(chain, risk, { ranNote: 'no critical or high risk (GoPlus, the explorer, the RPC and 0x each answered)' });
+  checks.push(tc.row);
+  if (!tc.ok) return { passed: false, checks, reason: tc.reason };
   const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') return { passed: false, checks, reason: launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.` };

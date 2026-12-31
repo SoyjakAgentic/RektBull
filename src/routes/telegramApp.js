@@ -42,7 +42,7 @@ router.get('/v1/tg/home', telegramOnly, handled(async (req, res) => {
   const [ov, trading, { rows: alerts }] = await Promise.all([
     // A visit from the user's own device: where they are, for their automatic orders (as on the Perps page).
     auto.overview(account, { place: regions.placeOf(req) }),
-    tgPerps.status(account.id),
+    tgPerps.status(account.id, account.tg),
     db.query(`SELECT id, kind, severity, title, detail, created_at FROM monitor_alerts WHERE account_id = $1 ORDER BY created_at DESC LIMIT 20`, [account.id]),
   ]);
   let positions = null; let positionsError = null; let source = null;
@@ -71,8 +71,8 @@ router.get('/v1/tg/home', telegramOnly, handled(async (req, res) => {
 /** Opens a position: "Trade from Telegram" on, both Hyperliquid region lists (from the user's own device), confirmed in the app. */
 router.post('/v1/tg/perps/open', telegramOnly, handled(async (req, res) => {
   const account = req.account;
-  if (!(await tgPerps.status(account.id)).enabled) {
-    return res.status(409).json({ error: 'telegram_trading_off', message: 'Trading from Telegram is off. Switch on "Trade from Telegram" in the Automatic trading section of the Perps page on rektbull.com.' });
+  if (!(await tgPerps.status(account.id, account.tg)).enabled) {
+    return res.status(409).json({ error: 'telegram_trading_off', message: 'Trading from Telegram is off for this chat. Switch on "Trade from Telegram" in the Automatic trading section of the Perps page on rektbull.com (a chat linked since it was switched on trades once it\'s switched on again).' });
   }
   regions.refuseAutoIfBlocked(req, 'hyperliquid');
   await services.refuseIfPaused('perps');

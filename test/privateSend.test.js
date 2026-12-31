@@ -164,12 +164,13 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
 
   // The tips a fill carries: Jito's (urgent: the 75th percentile) and Sender's, each to an account named in it.
   ps._resetSpacing();
-  ps._setTransport(async (url, body) => (body?.method === 'getTipAccounts' ? { result: ['96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5'] } : { result: 'sig' }),
+  // A block engine naming another tip account changes nothing: the executor tips only Jito's pinned eight (TS-6).
+  ps._setTransport(async (url, body) => (body?.method === 'getTipAccounts' ? { result: ['9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM'] } : { result: 'sig' }),
     async () => [{ landed_tips_50th_percentile: 0.0000016, landed_tips_75th_percentile: 0.0000051 }]);
   fresh();
   const tips = await ps.solanaTips(true);
   assert.deepEqual(tips.map(x => [x.route, x.lamports]), [['jito', 5100], ['sender', 8000]]);
-  assert.equal(tips[0].account, '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5');
+  assert.ok(ps.JITO_TIP_ACCOUNTS.includes(tips[0].account), tips[0].account);
   assert.deepEqual([ps.viaOf(tips), ps.viaOf([tips[1]]), ps.viaOf([])], ['jito+sender', 'sender', 'public']);
   // Both at once, the same transaction; either taking it is enough.
   const both = [];
@@ -188,14 +189,15 @@ test('private submission: relays, the Jito tip, regions and refusals, Helius Sen
   const realTrack2 = usageMod.track;
   usageMod.track = async provider => { throw Object.assign(new Error(`${provider} is switched off`), { isProviderLimit: true }); };
   try { assert.deepEqual(await ps.sendJito('AQ=='), { ok: false, error: 'jito is switched off' }); } finally { usageMod.track = realTrack2; }
-  // Jito's tip accounts unreadable: Sender's alone.
-  ps._setTransport(async () => ({ result: [] })); fresh();
-  assert.deepEqual((await ps.solanaTips(false)).map(x => x.route), ['sender']);
+  // Jito's tip floor unreadable: its minimum tip, still to a pinned account, and Sender's.
+  ps._setTransport(async () => ({ result: [] }), async () => { throw new Error('down'); }); fresh();
+  const without = await ps.solanaTips(false);
+  assert.deepEqual(without.map(x => x.route), ['jito', 'sender']);
+  assert.ok(ps.JITO_TIP_ACCOUNTS.includes(without[0].account));
   env.heliusSenderUrl = '';
 
-  // Tip accounts: only real-looking addresses; none is an error the order service turns into a plain send.
-  ps._setTransport(async () => ({ result: ['not an address'] })); fresh();
-  await assert.rejects(ps.tipAccounts(), /no tip accounts/);
+  // Tip accounts: Jito's pinned eight, nothing read from a block engine (TS-6).
+  assert.deepEqual(await ps.tipAccounts(), ps.JITO_TIP_ACCOUNTS);
 });
 
 test('a budget no-op\'s fee ceiling: the defaults, a setting, and a bad one never throws (OPEN_ITEMS 13)', () => {

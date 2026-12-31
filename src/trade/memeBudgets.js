@@ -321,6 +321,8 @@ async function send(chain, contract, exec, data, record) {
   const t = await exec.signer.populateTransaction({ to: contract, data, value: 0n, nonce });
   t.gasLimit = (BigInt(t.gasLimit) * 13n) / 10n;
   const fee = await p.getFeeData();
+  // Never above the chain's ceiling per gas, whatever the RPC suggests (trade service second audit, TS-5).
+  await privateSend.capTradeFee(chain, t, fee, `a budget ${record.side}`);
   const gasCost = t.gasLimit * (t.maxFeePerGas ?? t.gasPrice ?? fee.maxFeePerGas ?? fee.gasPrice ?? 0n);
   if ((await p.getBalance(exec.address)) < gasCost) {
     logger.error('meme budgets: the executor is out of gas money', { chain, executor: exec.address });
@@ -426,11 +428,11 @@ async function checkCoin(chain, token, check) {
     if (t.error) return fail(`Virtuals' taxes on it couldn't be read (${t.error}).`);
     if (w.length) return fail(`Virtuals has changed its controls on it: ${virtuals.describe(w)}.`);
   }
-  const risk = await riskP;
-  if (risk.incomplete) { checks.push({ check: 'token_risk', ok: false, detail: `couldn't run: ${risk.incomplete}`, source: 'RektBull\'s token check' }); return fail(`The token check couldn't run (${risk.incomplete}).`); }
-  const bad = (risk.flags || []).filter(f => f.severity === 'critical' || f.severity === 'high');
-  checks.push({ check: 'token_risk', ok: !bad.length, detail: bad.length ? bad.map(f => f.title).join('; ') : `verdict ${risk.verdict}, no critical or high risk`, source: 'RektBull\'s token check' });
-  if (bad.length) return fail(`The token check found ${bad[0].severity === 'critical' ? 'a critical' : 'a high'} risk: ${bad[0].title}.`);
+  // Refused unless GoPlus, the explorer, the RPC's ownership read and 0x's probe all ran, as the checks service refuses
+  // (trade service second audit, TS-4): this contract takes no checker's signature, so this is the only check.
+  const tc = require('../services/dueDiligence').buyCheck(chain, await riskP);
+  checks.push(tc.row);
+  if (!tc.ok) return fail(tc.reason);
   const launch = await launchP;
   checks.push({ check: 'bundle', ok: launch.risk === 'ok', detail: launch.detail, source: 'Launch Safety (bundles and insiders)' });
   if (launch.risk !== 'ok') return fail(launch.risk === 'unknown' ? `The bundle check couldn't run (${launch.detail}).` : `The bundle check found a risk: ${(launch.flags || [])[0]?.title || launch.detail}.`);
@@ -813,7 +815,10 @@ async function exits(cfg) {
       }
       const slipped = valueNet * BigInt(10_000 - env.sniperSlippageBps) / 10_000n;
       const minOut = slipped > floor ? slipped : floor;
-      await db.query(`UPDATE meme_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1`, [p.id, why.reason]);
+      // Claimed for this pass, or left to the pass that claimed it first (trade service second audit, TS-3): the re-read
+      // under the sender compares the onchain position, which doesn't change until a sale lands.
+      const claimed = await db.query(`UPDATE meme_budget_positions SET exit_reason = $2, last_error = NULL, next_attempt_at = now() + interval '30 seconds' WHERE id = $1 AND state = 'open' AND (next_attempt_at IS NULL OR next_attempt_at <= now())`, [p.id, why.reason]);
+      if (!claimed.rowCount) continue;
       const hash = await withSender(async () => {
         // The position inspected, still the one in that slot (a buy since, a position ended and another begun, isn't sold
         // on what was read for this one): read again under the sender, or left for the next pass.
