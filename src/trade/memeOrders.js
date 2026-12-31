@@ -1241,6 +1241,11 @@ async function attempt(row, cfg, exec) {
   const t = await signer.populateTransaction({ ...call, value: 0n, ...(nonce === undefined ? {} : { nonce }) });
   t.gasLimit = (BigInt(t.gasLimit) * 13n) / 10n;
   const fee = await p.getFeeData();
+  // Never above the chain's ceiling per gas, whatever the RPC suggests (trade service second audit, TS-5).
+  try { await privateSend.capTradeFee(row.chain, t, fee, 'a meme order\'s fill'); } catch (err) {
+    if (!err.feeCeiling) throw err;
+    return later(err.message, RETRY_MS.failed);
+  }
   const gasCost = t.gasLimit * (t.maxFeePerGas ?? t.gasPrice ?? fee.maxFeePerGas ?? fee.gasPrice ?? 0n);
   if ((await p.getBalance(exec.address)) < gasCost) {
     logger.error('meme orders: the executor is out of gas money', { chain: row.chain, executor: exec.address });

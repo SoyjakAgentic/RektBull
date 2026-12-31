@@ -733,3 +733,65 @@ Not changed, as the audit found them sound or inherent: the challenge id is a be
 RektBull's message signs the victim in for the phisher (EIP-4361 wallets warn on a domain mismatch; most Solana wallets
 don't check); the link message doesn't name the account, which is no worse than that; Telegram launch data can be
 replayed within its hour; Hyperliquid copy follows outlive a deletion, idle with no grant.
+
+### Second Opus audit: referral payouts (29 December 2026)
+
+A second review of the referral payouts (`src/rewards/payouts.js`, `src/rewards/referrals.js`, the fee crediting that
+feeds them, the admin payout controls), after the five rounds of 2-3 December and the removal of the paid services on
+26-27 December, assuming an attacker with many accounts and wallets who can race requests, or a stolen user or admin
+session. 0 Critical, 0 High, 0 Medium, 1 Low, 4 Info. The payout path held: each fee is credited once, cash never
+exceeds the fee, withdrawals are serialized per account and checked again against earnings at send, a payout goes only
+to the account's current 48-hour-linked wallet, which signed for it, it is signed and recorded before it's broadcast,
+and no admin route names a destination. Since the cleanup, cash comes only from fees on results (no sold product is
+left in `SOURCES`). Each finding is a regression test in `test/payoutsAudit2.test.js`, each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| PO-1 (Low) For about a minute after each start, the trade service ran on the environment's defaults, not the owner's settings: payouts up to the default all-accounts limit ($10,000) went out with no limit alert, and fees were credited Points at the default rate | The payout job reads the all-accounts limit from the database before each payout, as the pause and the blocks are read. The worker and the trade service load the settings before their jobs start, and don't start if they can't |
+| PO-2 (Info) A withdrawal's asset could be a name from Object's prototype (`constructor`): queued, never payable, its amount reserved until cancelled | Only the listed assets (`Object.hasOwn`), and the table takes only those (migration 117) |
+| PO-3 (Info) A payout was marked paid or failed on any endpoint, the keyless public fallback included, and failed on a revert in the head block, while "never landed" needs our own endpoint and 12 blocks of depth | Paid or failed only on RektBull's own endpoint; a revert counts 12 blocks deep. With no endpoint of our own, the payout is only broadcast again, and after 30 minutes the owner is told it's stuck |
+| PO-4 (Info) The pause was read once per pass, so a pause made during a pass let the rest of it (up to 10 payouts) go out | Read again just before each payout is signed |
+| PO-5 (Info) A blocked wallet's check counted as "not blocked" if its read failed | The error stops the payout; it's tried again in 2 minutes |
+
+Not changed, as the audit found them sound or out of reach: a smart wallet's withdrawal signature is checked on the
+payout chain (an attacker would need a contract at the same address there); "never landed" on Solana relies on our
+node's history index covering the payout's slot (operational, and the owner still acts); rounding to a millionth of a
+dollar, within the cap on shares; a referral attached before a pending fee is credited; one-level loops between two
+accounts, bounded by the fee.
+
+### Second Opus audit: the trade service's decisions (30 December 2026)
+
+A second review of the code that decides what RektBull's executor does without the user's signature on each trade:
+the copy signals (`src/services/walletTracker.js`, `walletStream.js`, `solanaTracker.js`), the coin checks before an
+automatic buy (`src/trade/memeBudgets.js`, `sniper.js`, `autonomous.js`), the exit passes of the Solana, BNB Chain and
+Base, and DEX budgets, the executor's sending (`src/trade/privateSend.js`) and the emergency stop, assuming an outsider
+who can send any wallet coins or transactions, a bad or lying RPC or block engine, and free data plans that refuse
+calls. 0 Critical, 0 High, 2 Medium, 3 Low, 2 Info. The onchain limits held throughout: nothing found lets the
+executor spend a budget beyond its limits, buy outside its venues, or send a user's coins or proceeds anywhere but to
+the user. Each finding is a regression test (`test/tradeAudit2-<n>-*.test.js`), each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| TS-1 (Medium) A copy started by a "buy" the followed wallet never made: on EVM a swap (a token in and one out) counted without checking who sent the transaction, so anyone could move a followed wallet's approved tokens and send it a coin in one transaction; on Solana any transaction touching the wallet's token accounts counted, signed by it or not. Either started automatic copy buys of a coin the attacker chose | A swap counts only if the followed wallet sent the transaction (its receipt's `from`, which the stream already has; one that can't be read fails the read, which tries again, so no sale is dropped); on Solana only a transaction the wallet signed |
+| TS-2 (Low) Deleting an account's data while one of its budgets was open | Fixed by the sign-in audit's SI-5 (#269), which refuses the deletion while a budget is open |
+| TS-3 (Low) Two exit passes at once (the tick's and the listener's) sent two sales of one position; the second reverted, at the executor's gas | Each pass claims the position atomically before it sends a sale (DEX, BNB Chain and Base, and Solana budgets) |
+| TS-4 (Medium) The coin checks before an automatic buy failed open: the BNB Chain and Base budgets (whose contract takes no checker's signature) refused a coin only when both 0x's probe and GoPlus failed, and the sniper passed a coin whose holders couldn't be read, as "low risk"; the session-key trades the same | One rule (`dueDiligence.buyCheck`, the checks service's CK2-2): a coin passes only if GoPlus, the explorer, the RPC's ownership read and 0x's probe all ran (on Solana: the mint, the largest holders and Jupiter's probe), with no critical or high risk |
+| TS-5 (Low) No ceiling on the executor's EVM fees: an RPC answering a 5,000 gwei priority fee made every budget trade and meme fill pay it, until the executor's gas money ran out (and with it the users' exits) | The fee is lowered to the chain's ceiling (`EXECUTOR_MAX_FEE_GWEI_<CHAIN>`, else the no-op's); when the node's own price is over it, nothing is signed and the owners are told |
+| TS-6 (Info) The executor's Jito tips went to whatever account the block engine's `getTipAccounts` named, kept a day | Only Jito's 8 pinned tip accounts, as the trades users sign |
+| TS-7 (Info) The admin guide said the emergency stop sends no exits, but budgets keep selling under it (by design: a stop never leaves coins without their exits) | docs/ADMIN.md says so, and what does stop them |
+
+### Second Opus audit: the web surface and the Aster relay (30 December 2026)
+
+A second review of every route (`src/routes/*.js`, `src/app.js` and its middleware: ownership of every id, sign-in and
+admin checks, input, SSRF, XSS in the pages, leaks, CSRF and CORS, the signing service's routes, Telegram's webhook and
+the Mini App) and of the Aster relay (`src/aster/relay.js`: the allowlist, smuggled parameters, fee rates, another
+account's keys, an open proxy over RektBull's address), assuming an attacker with a copy of a user's session token (not
+their wallet), many accounts, or none. 0 Critical, 0 High, 1 Medium, 0 Low, 2 Info. Every handler held to the
+signed-in account; the relay relays only its 16 endpoints, with RektBull's builder and rates, never a withdrawal,
+transfer or spot call. Each finding is a regression test in `test/webAudit2.test.js`, each failing before its fix.
+
+| Finding | What changed |
+|---|---|
+| WA-1 (Medium) A copied session, however old, linked the thief's own Telegram chat and switched on "Trade from Telegram". The chat then traded the account's Hyperliquid automatic grant within its terms (`/long`, `/short`, `/close`, the Mini App's fresh tokens) long after the session expired, and the owner was never told | Linking an alert channel (Telegram, email, push) and switching on "Trade from Telegram" need a signature from the last 15 minutes (`requireFreshSignIn`), as linking a wallet does (F5); switching off never does. A newly linked channel tells the owner, in the inbox and on every channel, at critical so no channel's threshold holds it back (`accountNotice`, as sign-in audit SI-3 does for Telegram). Telegram trading trades only from the chats linked when it was switched on (`telegram_trading.chats`, migration 119); the Perps page lists them |
+| WA-2 (Info) A push subscription could name any `https://` host, so alerts (encrypted with the caller's keys) could be pointed at any server, and the worker posted to any host named | Only the browsers' own push services (FCM, Mozilla's, Apple's, WNS); adding one needs a fresh signature and tells the owner (WA-1) |
+| WA-3 (Info) `POST /v1/claims/:id/confirm` read any transactions named for a claim already confirmed, so anyone with its id could mark it failed | A confirmed claim is recorded once: confirming it again returns what was recorded |

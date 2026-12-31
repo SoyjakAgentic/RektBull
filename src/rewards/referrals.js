@@ -28,9 +28,12 @@ const refused = (msg, status = 400, code = 'referral_refused') => Object.assign(
 /* ── Limits ───────────────────────────────────────────────────────────── */
 
 const LIMIT_KEYS = ['user_daily_usd', 'payout_daily_usd', 'review_usd', 'flag_daily_usd'];
-/** The withdrawal limits: the admin panel's (`referrals` setting) over the environment's defaults. */
-function limits() {
-  const s = require('../admin/settings').get('referrals') || {};
+/**
+ * The withdrawal limits: the admin panel's (`referrals` setting) over the environment's defaults. `saved` is that setting
+ * as read straight from the database, where a stale copy mustn't count (the payout job's all-accounts limit: PO-1).
+ */
+function limits(saved) {
+  const s = (saved === undefined ? require('../admin/settings').get('referrals') : saved) || {};
   const pick = (k, d) => (Number(s[k]) > 0 ? Number(s[k]) : d);
   return {
     user_daily_usd: pick('user_daily_usd', env.referralUserDailyUsd),
@@ -210,7 +213,7 @@ async function destination(accountId, asset) {
 
 /** Step 1: the message the receiving wallet signs. Nothing is reserved until it's signed. */
 async function prepareWithdrawal(account, { asset, amount_usd: amountIn } = {}) {
-  const a = payouts.ASSETS[asset];
+  const a = Object.hasOwn(payouts.ASSETS, asset) ? payouts.ASSETS[asset] : null; // never a name from Object's prototype (PO-2)
   if (!a) throw refused(`asset must be one of: ${Object.keys(payouts.ASSETS).join(', ')}.`);
   if (!payouts.configured(asset)) throw refused(`Withdrawals in ${a.label} aren't open yet.`, 409, 'payouts_not_ready');
   const code = await codeFor(account.id);
